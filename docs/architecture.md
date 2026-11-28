@@ -6,9 +6,9 @@ Uvibe follows a feature-first modular monolith with pragmatic Clean Architecture
 
 `uvibe.bootstrap.api` is the API composition root. It loads `uvibe.config.Settings`, configures the standard-library JSON logger in `uvibe.infrastructure.observability`, and binds the operational HTTP routes. The lifespan marks the process ready after initialization and clears readiness at shutdown. Readiness covers this lifecycle because the implemented endpoints need no external services.
 
-The `uvibe` distribution uses the `src` layout and Astral's `uv_build` backend, which supports building an ordinary Python package without adding a runtime dependency. The CPython patch, uv version, and container image digests are pinned. Production and development dependency groups resolve through the same `uv.lock`.
+The `uvibe` distribution uses the `src` layout and Astral's `uv_build` backend, which supports building an ordinary Python package without adding a runtime dependency. The CPython patch, uv version, and container image digests are pinned. Production and development dependency groups resolve through the same `uv.lock`. The API image installs only the production environment and removes the Python base image's package-installation tools from the runtime filesystem.
 
-FastAPI provides ASGI application composition and OpenAPI. Uvicorn serves HTTP. Pydantic Settings validates configuration. The selected FastAPI series precedes the mandatory `opentelemetry-api` dependency introduced in 0.142. Revisit this boundary when updating dependencies and when telemetry is approved. [FastAPI release metadata](https://pypi.org/pypi/fastapi/0.142.0/).
+FastAPI provides ASGI application composition and OpenAPI. Uvicorn serves HTTP. Pydantic Settings validates configuration. The base FastAPI 0.165 distribution pulls in `opentelemetry-api` as a framework dependency. FastAPI's automatic exporter setup requires an opt-in, and Uvibe ships without the SDK or exporters. [FastAPI package metadata](https://pypi.org/project/fastapi/0.165.0/), [FastAPI telemetry configuration](https://fastapi.tiangolo.com/advanced/opentelemetry/).
 
 Compose provides PostgreSQL 18 for local development with a persistent volume and a private network. The package includes `psycopg[binary]` for compatibility with the intended persistence stack. Its CPython 3.14 wheels cover Apple silicon macOS and glibc Linux on ARM64 and x86-64, and bundle libpq. This makes installs independent of a host compiler, libpq headers, or distribution-specific libpq packages. Bundled libraries receive fixes through wheel updates. Reassess Psycopg's system-linked C installation before deployment if system-level libpq patching is required. [Psycopg installation guide](https://www.psycopg.org/psycopg3/docs/basic/install.html), [binary wheel metadata](https://pypi.org/project/psycopg-binary/3.3.9/#files).
 
@@ -34,11 +34,13 @@ The current Import Linter contract allows bootstrap to depend on configuration a
 
 The API will validate and accept requests, invoke application use cases, and return job status or artifact access when applicable. The Worker Runtime will consume durable jobs and use the same feature modules for processing and state transitions. Persistence will use PostgreSQL, with migrations introduced alongside an actual schema. Private storage will hold generated artifacts under application ownership. The exact queue protocol, transaction boundaries, retry policy, and storage provider require separate validation.
 
-Procrastinate is the preferred queue candidate. Evaluate persistence, transactional enqueue, retries, idempotency, crash recovery, and operational fit with the supported Python and PostgreSQL versions before adoption. Celery, Redis, RabbitMQ, SQLAlchemy, Alembic, yt-dlp, FFmpeg, FFprobe, OpenTelemetry, external identity providers, and cloud object storage SDKs are deferred. The foundation contains the API runtime and local database infrastructure.
+Procrastinate is the preferred queue candidate. Evaluate persistence, transactional enqueue, retries, idempotency, crash recovery, and operational fit with the supported Python and PostgreSQL versions before adoption. Celery, Redis, RabbitMQ, SQLAlchemy, Alembic, yt-dlp, FFmpeg, FFprobe, telemetry instrumentation and exporters, external identity providers, and cloud object storage SDKs are deferred. The foundation contains the API runtime and local database infrastructure.
 
 ## Security responsibilities
 
 The current API uses validated environment settings, production defaults that hide documentation, generic framework error responses, and lifecycle logs that carry no request content. The standard launch commands disable request access logging and proxy-header trust. The API container runs with a non-root UID, and Compose gives it a read-only filesystem and loopback host binding. CI requires read-only repository access.
+
+The API currently joins the default Compose network for its loopback-published HTTP port. PostgreSQL joins the internal database network and publishes no host port. When a use case introduces persistence or durable jobs, decide which API and Worker Runtime connections it needs and grant database access and outbound network access separately.
 
 Future capabilities need controls at the boundaries that own the risk.
 

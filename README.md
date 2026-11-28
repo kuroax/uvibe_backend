@@ -45,20 +45,34 @@ Regenerate `uv.lock` with `uv lock` when changing dependencies. Review the diff 
 
 ## Local containers
 
-Run these commands on a new checkout. Add the generated PostgreSQL password to `.env` before starting Compose. Keep that password for the lifetime of the development volume.
+On a new checkout, create a private `.env` from the template and set `POSTGRES_PASSWORD` to a random development password. Keep the same password for the lifetime of the development volume. Skip initial setup when `.env` already contains a valid password.
 
 ```sh
-cp -n .env.example .env
-# On first setup, put this command's output in POSTGRES_PASSWORD in .env.
-openssl rand -hex 24
+(
+  umask 077
+  set -C
+  password=$(openssl rand -hex 24) &&
+    sed "s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=$password/" .env.example > .env
+)
 docker compose config --quiet
-docker compose up --build --wait
+docker compose up --build --wait --wait-timeout 90
+curl --fail http://127.0.0.1:8000/health/live
 curl --fail http://127.0.0.1:8000/health/ready
-docker compose exec db psql -U uvibe -d uvibe -c 'SELECT 1;'
-docker compose down
+docker compose exec -T db sh -ec \
+  'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version(), current_database(), current_user;"'
+docker compose stop
 ```
 
-Compose uses `.env` for interpolation and passes the relevant variables to each service. PostgreSQL requires `POSTGRES_PASSWORD` and initializes the `uvibe` user and database on a fresh volume. Its credentials persist with the volume. PostgreSQL stays on an internal Docker network with no published host port. The API uses a loopback host port and runs independently of the database. `docker compose down` preserves database data.
+Compose uses `.env` for interpolation and passes `POSTGRES_PASSWORD` to the database container for initialization. Operators with Docker access can inspect container environment values, so use this setup only for local development. PostgreSQL 18.7 uses the digest-pinned Debian Trixie image. A fresh volume initializes the `uvibe` development user and database. The named volume mounts at `/var/lib/postgresql` and stores the cluster under `18/docker`. PostgreSQL stays on an internal Docker network with no published host port. The API publishes a loopback port and uses a separate network. Stopping Compose preserves database data. [Official PostgreSQL image](https://hub.docker.com/_/postgres).
+
+If Compose Bake requests a filesystem entitlement for the checkout path, build the same API image directly from the repository root and start Compose with it.
+
+```sh
+docker buildx build --load --tag uvibe-api:latest .
+docker compose up --no-build --wait --wait-timeout 90
+```
+
+To verify production documentation settings locally, start the same services with `UVIBE_ENVIRONMENT=production docker compose up --no-build --wait --wait-timeout 90`. Both health endpoints should return `200`, and `/docs`, `/redoc`, and `/openapi.json` should return `404`. The container workflow has been exercised on Linux ARM64. The pinned image indexes and lockfile also cover Linux x86-64, which still requires a runtime check on that platform.
 
 ## Repository layout
 

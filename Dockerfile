@@ -14,6 +14,9 @@ RUN uv sync --locked --no-dev --no-build --no-editable
 FROM python-base AS runtime
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# Dependency installation uses uv in the build stage. Remove the base image's pip tooling.
+RUN python -m pip uninstall --yes pip \
+    && rm -rf /usr/local/lib/python3.14/ensurepip
 COPY --from=build /app/.venv /app/.venv
 USER 10001:10001
 EXPOSE 8000

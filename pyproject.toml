@@ -9,8 +9,7 @@ description = "Uvibe's backend application for authorized multimedia workflows."
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
-    # FastAPI 0.142 made opentelemetry-api a required dependency.
-    "fastapi>=0.141,<0.142",
+    "fastapi>=0.165,<0.166",
     "psycopg[binary]>=3.3.9,<3.4",
     "pydantic>=2.14.4,<3",
     "pydantic-settings>=2.16.3,<3",
