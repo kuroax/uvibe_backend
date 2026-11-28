@@ -1,0 +1,72 @@
+[build-system]
+requires = ["uv_build==0.13.10"]
+build-backend = "uv_build"
+
+[project]
+name = "uvibe"
+version = "0.1.0"
+description = "Uvibe's backend application for authorized multimedia workflows."
+readme = "README.md"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    # FastAPI 0.142 made opentelemetry-api a required dependency.
+    "fastapi>=0.141,<0.142",
+    "psycopg[binary]>=3.3.9,<3.4",
+    "pydantic>=2.14.4,<3",
+    "pydantic-settings>=2.16.3,<3",
+    "uvicorn>=0.54,<0.55",
+]
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.16.2,<3",
+    "import-linter>=2.17,<3",
+    "mypy>=2.4.1,<3",
+    "pytest>=9.2,<10",
+    "pytest-cov>=7.1,<8",
+    "ruff>=0.17.6,<0.18",
+]
+
+[tool.uv]
+required-version = "==0.13.10"
+prerelease = "disallow"
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64' and implementation_name == 'cpython'",
+    "sys_platform == 'linux' and platform_machine == 'aarch64' and implementation_name == 'cpython'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64' and implementation_name == 'cpython'",
+]
+required-environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101"] # pytest uses assert statements for test expectations.
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib", "--strict-config", "--strict-markers"]
+
+[tool.coverage.run]
+branch = true
+source = ["uvibe"]
+
+[tool.importlinter]
+root_package = "uvibe"
+
+[[tool.importlinter.contracts]]
+name = "Bootstrap composes independent configuration and infrastructure"
+type = "layers"
+layers = ["uvibe.bootstrap", "uvibe.config | uvibe.infrastructure"]

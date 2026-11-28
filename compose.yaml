@@ -1,0 +1,48 @@
+name: uvibe
+
+services:
+  api:
+    build: .
+    environment:
+      UVIBE_ENVIRONMENT: ${UVIBE_ENVIRONMENT:-local}
+      UVIBE_LOG_LEVEL: ${UVIBE_LOG_LEVEL:-INFO}
+    ports:
+      - "127.0.0.1:8000:8000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - /app/.venv/bin/python
+        - -c
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready', timeout=2).close()"
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  db:
+    image: postgres:18.6-trixie@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+    environment:
+      POSTGRES_DB: uvibe
+      POSTGRES_USER: uvibe
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your local .env file}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    networks:
+      - database
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+networks:
+  database:
+    internal: true
+
+volumes:
+  pgdata:
