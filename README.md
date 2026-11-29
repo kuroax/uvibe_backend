@@ -1,6 +1,6 @@
 # Uvibe Backend
 
-Uvibe acquires, inspects, converts, and delivers multimedia that users own, are authorized to use, or can legally download. The current backend includes durable conversion jobs and a fixed trusted local workload. The frontend has its own repository and lifecycle.
+Uvibe acquires, inspects, converts, and delivers multimedia that users own, are authorized to use, or can legally download. The current backend includes durable conversion jobs and fixed trusted local multimedia profiles. The frontend has its own repository and lifecycle.
 
 ## Requirements
 
@@ -14,6 +14,7 @@ Create a private `.env` from `.env.example`. Set a different random password for
 ```sh
 docker compose config --quiet
 docker buildx build --load --tag uvibe-api:latest .
+docker buildx build --load --target worker --tag uvibe-worker:latest .
 docker compose up --no-build -d --wait db
 docker compose run --rm --no-deps provision
 docker compose run --rm --no-deps migrate
@@ -27,13 +28,30 @@ Buildx works around Compose Bake filesystem entitlement failures without changin
 curl --fail-with-body -i http://127.0.0.1:8000/conversions \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: my-first-conversion' \
-  --data '{"repetitions":3}'
+  --data '{"operation":"extract-mp3","fixture":"av-mp4"}'
 curl --fail http://127.0.0.1:8000/conversions/JOB_ID
 curl --fail http://127.0.0.1:8000/conversions/JOB_ID/result
 curl --fail -X POST http://127.0.0.1:8000/conversions/JOB_ID/cancel
 ```
 
-Submission returns `202` and a `Location` header. Reuse the same idempotency key and payload to retrieve the same job. Reusing that key with different parameters returns `409`. Unknown jobs return `404`. Result retrieval returns `409` before publication, `200` while available, and `410` after expiration. A successful conversion retains its `succeeded` state after expiry and drops its result link. Database or committed artifact errors return `503`. Temporary storage admission failures return `503` with `Retry-After`. Requests accept 1–1024 repetitions and a body of at most 1 KiB. Local Swagger is available at `/docs`.
+Submission returns `202` and a `Location` header. Reuse the same idempotency key and payload to retrieve the same job. Reusing that key with different parameters returns `409`. Unknown jobs return `404`. Result retrieval returns `409` before publication, `200` while available, and `410` after expiration. A successful conversion retains its `succeeded` state after expiry and drops its result link. Database or committed artifact errors return `503`. Temporary storage admission failures return `503` with `Retry-After`. The request body limit is 1 KiB. The existing `{"repetitions":3}` workload still accepts 1–1024 repetitions. Local Swagger is available at `/docs`.
+
+| Operation | Fixture | Download |
+| --- | --- | --- |
+| `extract-mp3` | `av-mp4` | Mono 16 kHz MP3 extracted from AAC audio |
+| `wav-to-mp3` | `tone-wav` | Mono 16 kHz MP3 encoded from PCM |
+| `remux-mp4` | `av-mkv` | MP4 with the source H.264 and AAC streams copied |
+| `transcode-mp4` | `av-mkv` | MP4 with H.264 and AAC encoded from the fixture |
+
+`video-mp4` is a video-only fixture for verifying the unsupported-media outcome. Requests with unknown profiles or fixtures, extra arguments, paths or URLs receive `422`. An accepted job can fail with `unsupported_media` if its known fixture and profile are incompatible. Use the result URL to download the verified artifact. Artifacts are limited to 64 KiB.
+
+For an existing stack, stop the old API, Worker and Maintenance before applying the migration and starting the newly built images. Keep the database and artifact volumes. To inspect native tool provenance in the local worker image, run
+
+```sh
+docker compose run --rm --no-deps --entrypoint /usr/bin/ffmpeg worker -version
+docker compose run --rm --no-deps --entrypoint /usr/bin/ffprobe worker -version
+```
+
 
 Set `UVIBE_ENVIRONMENT=production` and `UVIBE_TRUSTED_JOBS=false` to verify the routes are unavailable in production mode. Keep the host binding on loopback for the unauthenticated local interface.
 
@@ -51,7 +69,7 @@ Set `UVIBE_ENVIRONMENT=production` and `UVIBE_TRUSTED_JOBS=false` to verify the 
 | `UVIBE_MAX_RESERVED_BYTES` | `16777216` | Shared logical byte budget. Keep the same value across the submitter and coordinator. |
 | `UVIBE_STORAGE_HEADROOM_BYTES` | `67108864` | Filesystem free-space margin for admission and processing. Keep the same value across the runtimes. |
 | `UVIBE_LEASE_SECONDS` | `20` | Business running lease |
-| `UVIBE_EXECUTION_SECONDS` | `15` | Worker processing deadline |
+| `UVIBE_EXECUTION_SECONDS` | `15` | One wall deadline for media probing, conversion and verification |
 
 API readiness checks the database and queue schema. Liveness reports whether the API can serve HTTP. Compose probes the worker and coordinator without HTTP servers. Logs include the request, job, generation, and outcome. Use `docker compose logs worker maintenance` to inspect execution and recovery.
 
@@ -84,8 +102,9 @@ uv run --locked pytest
 uv build
 uv audit --locked
 docker buildx build --load --tag uvibe-durable-check:local .
+docker buildx build --load --target worker --tag uvibe-multimedia-check:local .
 docker buildx build --load --target verification --tag uvibe-durable-tests:local .
 UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s tests/integration/test_durable_containers.py
 ```
 
-The container suite creates and tears down a uniquely named project, credentials, and volumes. Run it against a local Docker daemon. The verification image contains tests and development dependencies. The final runtime target contains the installed application and production dependencies. [Architecture](docs/architecture.md), [Durable processing ADR](docs/adr/0001-durable-processing.md), [Artifact storage ADR](docs/adr/0002-local-artifact-lifecycle.md), [Repository instructions](AGENTS.md).
+The container suite creates and tears down a uniquely named project, credentials, and volumes. Run it against a local Docker daemon. The verification image contains tests and development dependencies. The default runtime serves API and Maintenance. The worker target adds the signed native packages and generated local fixtures. [Architecture](docs/architecture.md), [Durable processing ADR](docs/adr/0001-durable-processing.md), [Artifact storage ADR](docs/adr/0002-local-artifact-lifecycle.md), [Native multimedia ADR](docs/adr/0003-native-multimedia.md), [Repository instructions](AGENTS.md).

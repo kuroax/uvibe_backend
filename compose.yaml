@@ -63,6 +63,10 @@ services:
 
   worker:
     <<: *background
+    image: ${UVIBE_WORKER_IMAGE:-uvibe-worker:latest}
+    build:
+      context: .
+      target: worker
     cap_add: [SETUID, SETGID, KILL]
     environment:
       <<: *settings

@@ -59,7 +59,7 @@ async def worker_health(pool: AsyncConnectionPool) -> None:
                     WHERE last_heartbeat > statement_timestamp() - interval '15 seconds' LIMIT 1
                 """,
                 )
-                await one(conn, "SELECT id FROM uvibe.jobs LIMIT 1")
+                await one(conn, "SELECT operation, fixture FROM uvibe.jobs LIMIT 1")
             if active is not None:
                 publish_health()
         except DatabaseUnavailable:

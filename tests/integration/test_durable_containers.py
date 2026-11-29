@@ -88,9 +88,19 @@ class Project:
         )
 
     def http(
-        self, path: str, *, method: str = "GET", key: str | None = None, repetitions: int = 3
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        key: str | None = None,
+        repetitions: int = 3,
+        media: dict[str, str] | None = None,
     ) -> tuple[int, bytes]:
-        body = json.dumps({"repetitions": repetitions}).encode() if key else None
+        body = (
+            json.dumps(media if media is not None else {"repetitions": repetitions}).encode()
+            if key
+            else None
+        )
         req = Request(
             f"http://127.0.0.1:{self.port}{path}",
             method=method,
@@ -106,8 +116,8 @@ class Project:
         except OSError:
             return 0, b""
 
-    def submit(self, key: str) -> UUID:
-        code, data = self.http("/conversions", method="POST", key=key)
+    def submit(self, key: str, media: dict[str, str] | None = None) -> UUID:
+        code, data = self.http("/conversions", method="POST", key=key, media=media)
         assert code == 202, (code, data)
         record = json.loads(data)
         assert record["state"] == "queued"
@@ -153,6 +163,7 @@ def project(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Project]:
     env = os.environ | {key: secrets.token_hex(24) for key in keys}
     env |= {
         "UVIBE_IMAGE": os.getenv("UVIBE_IMAGE", "uvibe-durable-check:local"),
+        "UVIBE_WORKER_IMAGE": os.getenv("UVIBE_WORKER_IMAGE", "uvibe-multimedia-check:local"),
         "UVIBE_ENVIRONMENT": "local",
         "UVIBE_HTTP_PORT": str(port_number),
         "UVIBE_TRUSTED_JOBS": "true",
@@ -171,6 +182,7 @@ def project(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Project]:
             "Applied queue 3.12.0",
             "Applied business 001",
             "Applied business 002",
+            "Applied business 003",
         ]
         eventually(lambda: sandbox.http("/health/ready")[0], lambda code: code == 200)
         code, data = sandbox.http("/conversions", method="POST", key="pending-storage-audit")
@@ -303,10 +315,14 @@ def test_durable_http_and_permissions(project: Project) -> None:
 
 def test_http_expiration_preserves_conversion_history(project: Project) -> None:
     project.compose("up", "--no-build", "-d", "--wait", "worker", "maintenance")
-    job = project.submit("lifecycle-http")
+    job = project.submit("lifecycle-http", {"operation": "wav-to-mp3", "fixture": "tone-wav"})
     path = f"/conversions/{job}"
-    assert eventually(lambda: project.state(job), lambda value: value == "succeeded") == "succeeded"
-    assert project.http(f"{path}/result") == (200, BLOCK * 3)
+    assert (
+        eventually(lambda: project.state(job), lambda value: value in {"succeeded", "failed"})
+        == "succeeded"
+    )
+    code, output = project.http(f"{path}/result")
+    assert code == 200 and 0 < len(output) <= 65536
     before = json.loads(project.http(path)[1])
     project.compose("stop", "worker", "maintenance")
     project.sql(f"""
@@ -359,7 +375,7 @@ def test_existing_schema_upgrade_preserves_retained_artifacts(project: Project) 
     finally:
         project.env["UVIBE_IMAGE"] = previous_image
     command = ("run", "--rm", "--no-deps", "-e", "UVIBE_DATABASE_NAME=uvibe_upgrade", "migrate")
-    assert project.compose(*command) == "Applied business 002"
+    assert project.compose(*command) == "Applied business 002\nApplied business 003"
     assert not project.compose(*command)
     assert project.sql(r"""
         \connect uvibe_upgrade
@@ -372,7 +388,8 @@ def test_existing_schema_upgrade_preserves_retained_artifacts(project: Project) 
 
 @pytest.mark.parametrize("after_commit", [False, True], ids=["before-commit", "before-queue-ack"])
 def test_confirmed_worker_crash(project: Project, after_commit: bool) -> None:
-    job = project.submit(f"crash-{after_commit}")
+    media = {"operation": "remux-mp4", "fixture": "av-mkv"}
+    job = project.submit(f"crash-{after_commit}", None if after_commit else media)
     relation = "uvibe_queue.procrastinate_jobs" if after_commit else "uvibe.artifacts"
     event = "UPDATE" if after_commit else "INSERT"
     when = "WHEN (NEW.status = 'succeeded')" if after_commit else ""
@@ -401,9 +418,12 @@ def test_confirmed_worker_crash(project: Project, after_commit: bool) -> None:
         boundary = project.sql(f"SELECT boundary_id FROM uvibe.attempts WHERE job_id='{job}';")
         artifact = project.sql(f"SELECT artifact_id FROM uvibe.attempts WHERE job_id='{job}';")
         old_dispatch = project.sql(f"SELECT dispatch_id FROM uvibe.attempts WHERE job_id='{job}';")
-        assert project.compose(
-            "exec", "-T", "worker", "stat", "-c", "%s", f"/state/objects/{UUID(artifact).hex}"
-        ) == str(len(BLOCK) * 3)
+        size = int(
+            project.compose(
+                "exec", "-T", "worker", "stat", "-c", "%s", f"/state/objects/{UUID(artifact).hex}"
+            )
+        )
+        assert size == len(BLOCK) * 3 if after_commit else 0 < size <= 65536
         assert project.http(f"/conversions/{job}/result")[0] == (200 if after_commit else 409)
         project.kill_main(worker)
     finally:
@@ -469,14 +489,22 @@ def test_confirmed_worker_crash(project: Project, after_commit: bool) -> None:
         project.compose("up", "--no-build", "-d", "--wait", "worker")
         eventually(lambda: project.state(job), lambda value: value == "succeeded")
         project.compose("stop", "worker")
-    assert project.http(f"/conversions/{job}/result") == (200, BLOCK * 3)
+    status, content = project.http(f"/conversions/{job}/result")
+    assert status == 200
+    if after_commit:
+        assert content == BLOCK * 3
+    else:
+        assert content[4:8] == b"ftyp"
+        assert project.sql(f"SELECT count(*) FROM uvibe.artifacts WHERE id='{artifact}';") == "0"
     assert project.sql(f"SELECT count(*) FROM uvibe.artifacts WHERE job_id='{job}';") == "1"
 
 
 def test_real_database_adapters_and_linux_supervisor(project: Project) -> None:
     project.compose("stop", "worker", "maintenance")
-    image = project.env["UVIBE_IMAGE"]
-    project.env["UVIBE_IMAGE"] = os.getenv("UVIBE_VERIFICATION_IMAGE", "uvibe-durable-tests:local")
+    image = project.env["UVIBE_WORKER_IMAGE"]
+    project.env["UVIBE_WORKER_IMAGE"] = os.getenv(
+        "UVIBE_VERIFICATION_IMAGE", "uvibe-durable-tests:local"
+    )
     try:
         output = project.compose(
             "run",
@@ -500,6 +528,7 @@ def test_real_database_adapters_and_linux_supervisor(project: Project) -> None:
             "tests/integration/test_postgres_jobs.py",
             "tests/integration/test_linux_supervisor.py",
             "tests/integration/test_storage_lifecycle.py",
+            "tests/integration/test_multimedia_linux.py",
         )
         print(output)
         name = project.name + "-namespace-probe"
@@ -530,7 +559,7 @@ def test_real_database_adapters_and_linux_supervisor(project: Project) -> None:
         finally:
             project.docker("rm", "-f", container)
     finally:
-        project.env["UVIBE_IMAGE"] = image
+        project.env["UVIBE_WORKER_IMAGE"] = image
 
 
 def test_default_production_does_not_mount_trusted_routes(project: Project) -> None:
@@ -540,3 +569,94 @@ def test_default_production_does_not_mount_trusted_routes(project: Project) -> N
     assert project.http("/health/ready")[0] == 200
     assert project.http("/conversions", method="POST", key="disabled")[0] == 404
     assert project.http("/docs")[0] == 404
+    media = {"operation": "wav-to-mp3", "fixture": "tone-wav"}
+    assert project.http("/conversions", method="POST", key="disabled-media", media=media)[0] == 404
+
+
+def test_trusted_multimedia_profiles(project: Project) -> None:
+    project.env.update(UVIBE_ENVIRONMENT="local", UVIBE_TRUSTED_JOBS="true")
+    project.compose("up", "--no-build", "-d", "--wait", "api", "worker", "maintenance")
+    for service in ("api", "maintenance"):
+        project.compose(
+            "exec",
+            "-T",
+            service,
+            "/bin/sh",
+            "-ec",
+            "test ! -e /usr/bin/ffmpeg; test ! -e /usr/bin/ffprobe; test ! -e /opt/uvibe/fixtures; "
+            "test ! -e /app/tests; test ! -e /app/.venv/bin/pytest",
+        )
+    project.compose(
+        "exec",
+        "-T",
+        "worker",
+        "/bin/sh",
+        "-ec",
+        "test ! -e /app/tests; test ! -e /app/.venv/bin/pytest; test ! -e /app/experiments",
+    )
+    cases = (
+        ("extract-mp3", "av-mp4", "mp4", "audio/mpeg"),
+        ("wav-to-mp3", "tone-wav", "wav", "audio/mpeg"),
+        ("remux-mp4", "av-mkv", "mkv", "video/mp4"),
+        ("transcode-mp4", "av-mkv", "mkv", "video/mp4"),
+    )
+
+    def cpu_usage() -> int:
+        stats = project.compose("exec", "-T", "worker", "cat", "/sys/fs/cgroup/cpu.stat")
+        return int(stats.splitlines()[0].split()[1])
+
+    for operation, fixture, extension, content_type in cases:
+        media = {"operation": operation, "fixture": fixture}
+        input_path = f"/opt/uvibe/fixtures/{fixture}.{extension}"
+        input_size = int(project.compose("exec", "-T", "worker", "stat", "-c", "%s", input_path))
+        before = cpu_usage()
+        job = project.submit(operation, media)
+        state = eventually(
+            lambda job=job: project.state(job), lambda value: value in {"succeeded", "failed"}
+        )
+        assert state == "succeeded", project.http(f"/conversions/{job}")[1]
+        cpu_usec = cpu_usage() - before
+        peak = project.compose("exec", "-T", "worker", "cat", "/sys/fs/cgroup/memory.peak")
+        with urlopen(  # noqa: S310 - Fixed loopback test port and route.
+            f"http://127.0.0.1:{project.port}/conversions/{job}/result", timeout=5
+        ) as response:
+            content = response.read()
+            assert response.headers.get_content_type() == content_type
+            assert "conversion." in response.headers["Content-Disposition"]
+        assert 0 < len(content) <= 65536
+        assert project.sql(f"SELECT sha256 FROM uvibe.artifacts WHERE job_id='{job}';") == (
+            hashlib.sha256(content).hexdigest()
+        )
+        logs = project.compose("logs", "--no-log-prefix", "worker")
+        verification = next(
+            json.loads(line)
+            for line in logs.splitlines()
+            if f'"job_id": "{job}"' in line and '"multimedia_verified"' in line
+        )
+        print(
+            f"{operation} input_bytes={input_size} output_bytes={len(content)} "
+            f"processing_ms={verification['duration_ms']} worker_cpu_usec={cpu_usec} "
+            f"worker_cumulative_peak_bytes={peak}"
+        )
+        assert project.http("/conversions", method="POST", key=operation, media=media)[0] == 202
+        assert (
+            project.http(
+                "/conversions", method="POST", key=operation, media=media | {"fixture": "video-mp4"}
+            )[0]
+            == 409
+        )
+
+    for payload in (
+        {"operation": "arbitrary", "fixture": "av-mp4"},
+        {"operation": "extract-mp3", "fixture": "/etc/passwd"},
+        {"operation": "extract-mp3", "fixture": "https://example.invalid/external.mp4"},
+        {"operation": "extract-mp3", "fixture": "av-mp4", "args": "-filter_complex"},
+        {"operation": "extract-mp3", "fixture": "av-mp4", "source_url": "https://example.invalid"},
+    ):
+        assert project.http("/conversions", method="POST", key="invalid", media=payload)[0] == 422
+    job = project.submit("no-audio", {"operation": "extract-mp3", "fixture": "video-mp4"})
+    assert eventually(lambda: project.state(job), lambda value: value == "failed") == "failed"
+    assert json.loads(project.http(f"/conversions/{job}")[1])["failure"] == "unsupported_media"
+    assert project.http(f"/conversions/{job}/result")[0] == 409
+    assert project.sql(f"SELECT count(*) FROM uvibe.attempts WHERE job_id='{job}';") == "1"
+    project.compose("stop", "worker", "maintenance")

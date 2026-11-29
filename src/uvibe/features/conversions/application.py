@@ -7,7 +7,7 @@ from typing import BinaryIO, Protocol
 from uuid import UUID
 
 from uvibe.features.artifacts.application import Artifact, InvalidArtifact
-from uvibe.features.conversions.domain import Attempt, Dispatch, Failure, Job
+from uvibe.features.conversions.domain import Attempt, Dispatch, Failure, Job, Operation, Workload
 
 logger = logging.getLogger(__name__)
 Checkpoint = Callable[[], Awaitable[bool]]
@@ -39,6 +39,7 @@ class ResultExpired(Exception):
 class Download:
     artifact: Artifact
     stream: BinaryIO
+    operation: Operation | None = None
 
 
 @dataclass(frozen=True)
@@ -53,7 +54,7 @@ class ProcessingFailed(Exception):
 
 
 class JobStore(Protocol):
-    async def submit(self, key: str, repetitions: int) -> Job: ...
+    async def submit(self, key: str, workload: Workload) -> Job: ...
     async def get(self, job_id: UUID) -> Job | None: ...
     async def open_result(self, job_id: UUID, opener: OpenArtifact) -> Download | None: ...
     async def cancel(self, job_id: UUID) -> Job | None: ...
@@ -72,8 +73,8 @@ class Processor(Protocol):
 class Conversions:
     store: JobStore
 
-    async def submit(self, key: str, repetitions: int) -> Job:
-        return await self.store.submit(key, repetitions)
+    async def submit(self, key: str, workload: Workload) -> Job:
+        return await self.store.submit(key, workload)
 
     async def status(self, job_id: UUID) -> Job | None:
         return await self.store.get(job_id)

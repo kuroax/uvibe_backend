@@ -29,12 +29,21 @@ from uvibe.features.conversions.application import (
     PreparedResult,
     ResultExpired,
 )
-from uvibe.features.conversions.domain import Attempt, Dispatch, Failure, State
+from uvibe.features.conversions.domain import (
+    Attempt,
+    Dispatch,
+    Failure,
+    Fixture,
+    MediaRequest,
+    Operation,
+    State,
+)
 from uvibe.features.conversions.maintenance import Maintenance
 from uvibe.features.conversions.persistence import PostgresJobs, one
 from uvibe.features.conversions.presentation import ArtifactResponse
 from uvibe.features.conversions.processing import TrustedProcessor
 from uvibe.infrastructure.database.connections import database
+from uvibe.infrastructure.multimedia.ffmpeg import FFmpeg, open_fixture
 from uvibe.infrastructure.queue import Queue
 
 pytestmark = pytest.mark.skipif(
@@ -133,8 +142,9 @@ def test_concurrent_admission_uses_one_transactional_byte_budget() -> None:
             initial = await ledger(api)
             limited = replace(api, max_reserved_bytes=initial + ATTEMPT_BYTES)
             prefix = str(uuid4())
+            media = MediaRequest(Operation.WAV_TO_MP3, Fixture.TONE_WAV)
             results = await asyncio.gather(
-                *(limited.submit(f"{prefix}-{index}", 1) for index in range(8)),
+                *(limited.submit(f"{prefix}-{index}", media) for index in range(8)),
                 return_exceptions=True,
             )
             accepted = [job for job in results if not isinstance(job, BaseException)]
@@ -142,7 +152,7 @@ def test_concurrent_admission_uses_one_transactional_byte_budget() -> None:
             assert sum(isinstance(result, CapacityExceeded) for result in results) == 7
             assert await ledger(api) == initial + ATTEMPT_BYTES
             accepted_key = f"{prefix}-{results.index(accepted[0])}"
-            assert (await limited.submit(accepted_key, 1)).id == accepted[0].id
+            assert (await limited.submit(accepted_key, media)).id == accepted[0].id
             async with api.transaction() as conn:
                 assert (
                     await one(
@@ -158,7 +168,7 @@ def test_concurrent_admission_uses_one_transactional_byte_budget() -> None:
             assert recycled and recycled.state == State.CANCELLED
             await maintenance.pass_once()
             assert await ledger(api) <= initial
-            assert (await limited.submit(f"{prefix}-after-cleanup", 1)).state == State.QUEUED
+            assert (await limited.submit(f"{prefix}-after-cleanup", media)).state == State.QUEUED
 
     asyncio.run(run())
 
@@ -362,9 +372,9 @@ def test_bounded_tmpfs_exhaustion_does_not_publish(tmp_path: Path) -> None:
                 limited = replace(api, storage_space=storage.space, storage_headroom_bytes=0)
                 with pytest.raises(CapacityExceeded):
                     await limited.submit(str(uuid4()), 1)
-                await ExecuteConversion(worker, TrustedProcessor(storage, 5, 0), uuid4()).run(
-                    reference
-                )
+                await ExecuteConversion(
+                    worker, TrustedProcessor(storage, 5, 0, FFmpeg(), open_fixture), uuid4()
+                ).run(reference)
                 status = await api.get(job.id)
                 assert status.state == State.RETRYABLE
                 assert status.failure == Failure.STORAGE and status.artifact is None
@@ -389,9 +399,9 @@ def test_storage_errors_leave_no_committed_reference(operation: str, monkeypatch
             if operation == "create":
                 storage.staging.chmod(0o500)
                 try:
-                    await ExecuteConversion(worker, TrustedProcessor(storage, 5, 0), uuid4()).run(
-                        reference
-                    )
+                    await ExecuteConversion(
+                        worker, TrustedProcessor(storage, 5, 0, FFmpeg(), open_fixture), uuid4()
+                    ).run(reference)
                 finally:
                     storage.staging.chmod(0o700)
                 assert not storage.stage(artifact_id).exists()

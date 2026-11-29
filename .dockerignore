@@ -12,3 +12,5 @@
 **/.env*
 **/*.pem
 **/*.key
+!docker/
+!docker/trusted-fixtures.sh

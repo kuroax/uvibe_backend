@@ -26,13 +26,17 @@ class ProcessResult:
     forced: bool
     stdout: bytes
     stderr: bytes
+    stdout_truncated: bool
 
 
-async def drain(stream: asyncio.StreamReader) -> bytes:
+async def drain(stream: asyncio.StreamReader, retain: int) -> tuple[bytes, bool]:
     saved = bytearray()
+    truncated = False
     while chunk := await stream.read(8192):
-        saved.extend(chunk[: RETAINED_BYTES - len(saved)])
-    return bytes(saved)
+        remaining = retain - len(saved)
+        saved.extend(chunk[:remaining])
+        truncated |= len(chunk) > remaining
+    return bytes(saved), truncated
 
 
 def live_group(group: int) -> bool:
@@ -84,20 +88,32 @@ async def supervise(
     checkpoint: Callable[[], Awaitable[bool]],
     deadline_seconds: float,
 ) -> ProcessResult:
+    return await supervise_command(
+        (sys.executable, "-I", str(script), str(output_fd), *arguments),
+        (output_fd,),
+        checkpoint,
+        deadline_seconds,
+    )
+
+
+async def supervise_command(
+    command: tuple[str, ...],
+    descriptors: tuple[int, ...],
+    checkpoint: Callable[[], Awaitable[bool]],
+    deadline_seconds: float,
+    *,
+    stdout_limit: int = RETAINED_BYTES,
+) -> ProcessResult:
     start = asyncio.get_running_loop().time()
     launcher = asyncio.create_task(
         asyncio.create_subprocess_exec(
-            sys.executable,
-            "-I",
-            str(script),
-            str(output_fd),
-            *arguments,
+            *command,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env={"LANG": "C.UTF-8"},
             cwd="/",
-            pass_fds=(output_fd,),
+            pass_fds=descriptors,
             user=CHILD_UID,
             group=CHILD_UID,
             extra_groups=[],
@@ -118,7 +134,7 @@ async def supervise(
 
     if child.stdout is None or child.stderr is None:
         abort_boundary()
-    drains = asyncio.gather(drain(child.stdout), drain(child.stderr))
+    drains = asyncio.gather(drain(child.stdout, stdout_limit), drain(child.stderr, RETAINED_BYTES))
 
     def quiescent() -> bool:
         return child.returncode is not None and not live_group(child.pid) and drains.done()
@@ -179,7 +195,7 @@ async def supervise(
             if drains.done() and not drains.cancelled():
                 drains.exception()
 
-    stdout, stderr = await drains
+    (stdout, truncated), (stderr, _) = await drains
     if child.returncode is None:
         abort_boundary()
-    return ProcessResult(child.returncode, reason, forced, stdout, stderr)
+    return ProcessResult(child.returncode, reason, forced, stdout, stderr, truncated)

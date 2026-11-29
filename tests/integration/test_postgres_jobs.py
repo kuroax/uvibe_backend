@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import time
 from dataclasses import replace
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -22,10 +23,24 @@ from uvibe.features.conversions.application import (
     IdempotencyConflict,
     PreparedResult,
 )
-from uvibe.features.conversions.domain import Dispatch, Failure, State
+from uvibe.features.conversions.domain import (
+    Dispatch,
+    Failure,
+    Fixture,
+    MediaRequest,
+    Operation,
+    State,
+)
 from uvibe.features.conversions.maintenance import Maintenance
+from uvibe.features.conversions.media import Container
 from uvibe.features.conversions.persistence import one
 from uvibe.infrastructure.database.connections import conninfo, database
+from uvibe.infrastructure.multimedia.ffmpeg import (
+    FFMPEG,
+    execute,
+    input_options,
+    open_fixture,
+)
 from uvibe.infrastructure.queue import Queue
 
 pytestmark = pytest.mark.skipif(
@@ -392,6 +407,107 @@ def test_database_controls_running_process(action: str, tmp_path: Path) -> None:
             assert not live_group(marker["pid"])
             await worker.exited(owner)
             assert (await api.get(job.id)).artifact is None
+            await api.cancel(job.id)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["cancel", "recover"])
+def test_database_revokes_actual_ffmpeg(action: str, tmp_path: Path) -> None:
+    async def run() -> None:
+        api_cfg, worker_cfg, maintenance_cfg = map(settings, ("api", "worker", "maintenance"))
+        queue = Queue()
+        storage = PrivateStorage(tmp_path)
+        storage.initialize()
+        async with (
+            database(api_cfg, "uvibe_api") as api_pool,
+            database(worker_cfg, "uvibe_worker") as worker_pool,
+            database(maintenance_cfg, "uvibe_maintenance") as maintenance_pool,
+            queue.app.open_async(pool=maintenance_pool),
+        ):
+            api = job_store(api_pool, queue, api_cfg)
+            worker = job_store(worker_pool, queue, worker_cfg)
+            recovery = job_store(maintenance_pool, queue, maintenance_cfg)
+            media = MediaRequest(Operation.REMUX_MP4, Fixture.AV_MKV)
+            job = await api.submit(str(uuid4()), media)
+            async with worker.transaction() as conn:
+                ref = await one(
+                    conn, "SELECT dispatch_id FROM uvibe.attempts WHERE job_id=%s", job.id
+                )
+            assert ref
+            owner = await worker.claim(Dispatch(job.id, 1, ref["dispatch_id"]), uuid4())
+            assert owner
+            running = asyncio.Event()
+            changed = asyncio.Event()
+            active_pid = None
+
+            async def checkpoint() -> bool:
+                nonlocal active_pid
+                children = Path(f"/proc/self/task/{os.getpid()}/children").read_text().split()
+                for child in children:
+                    try:
+                        if Path(f"/proc/{child}/comm").read_text().strip() == "ffmpeg":
+                            active_pid = int(child)
+                            running.set()
+                            await changed.wait()
+                            break
+                    except FileNotFoundError:
+                        continue
+                return await worker.renew(owner)
+
+            async def revoke() -> None:
+                await asyncio.wait_for(running.wait(), 3)
+                if action == "cancel":
+                    cancelled = await api.cancel(job.id)
+                    assert cancelled and cancelled.state == State.CANCELLED
+                else:
+                    async with recovery.transaction() as conn:
+                        await conn.execute(
+                            "UPDATE uvibe.jobs SET next_check_at=now() WHERE id=%s", (job.id,)
+                        )
+                    coordinator = Maintenance(recovery, storage)
+                    assert await coordinator.recover_one()
+                changed.set()
+
+            with (
+                open_fixture(Fixture.AV_MKV) as source,
+                storage.output(owner.artifact_id) as target,
+            ):
+                result, _ = await asyncio.gather(
+                    execute(
+                        FFMPEG,
+                        (
+                            "-nostdin",
+                            "-n",
+                            "-re",
+                            *input_options(source, Container.MKV),
+                            "-map",
+                            "0",
+                            "-c",
+                            "copy",
+                            "-f",
+                            "mp4",
+                            "-fd",
+                            str(target),
+                            "fd:",
+                        ),
+                        (source, target),
+                        checkpoint,
+                        time.monotonic() + 5,
+                        output_bytes=65536,
+                    ),
+                    revoke(),
+                )
+            assert result is None and active_pid is not None
+            assert not Path(f"/proc/{active_pid}").exists()
+            obsolete = PreparedResult(
+                Artifact(owner.artifact_id, 1, "0" * 64),
+                lambda: pytest.fail("revoked attempt installed output"),
+            )
+            assert not await worker.publish(owner, obsolete)
+            await worker.exited(owner)
+            current = await api.get(job.id)
+            assert current and current.artifact is None
             await api.cancel(job.id)
 
     asyncio.run(run())

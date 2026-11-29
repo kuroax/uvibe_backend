@@ -22,7 +22,7 @@ from uvibe.features.conversions.application import (
     ResultExpired,
     ResultPending,
 )
-from uvibe.features.conversions.domain import Failure, Job, State
+from uvibe.features.conversions.domain import Failure, Fixture, Job, MediaRequest, Operation, State
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/conversions", tags=["Conversions"])
@@ -32,6 +32,12 @@ DOWNLOAD_TIMEOUT_SECONDS = 30
 class SubmitConversion(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     repetitions: int = Field(default=1, ge=1, le=1024)
+
+
+class SubmitMediaConversion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fixture: Fixture
+    operation: Operation
 
 
 class ConversionStatus(BaseModel):
@@ -80,7 +86,7 @@ async def lookup(request: Request, job_id: UUID) -> Job:
 async def submit(
     request: Request,
     response: Response,
-    body: SubmitConversion,
+    body: SubmitConversion | SubmitMediaConversion,
     key: Annotated[
         str,
         Header(
@@ -89,7 +95,12 @@ async def submit(
     ],
 ) -> ConversionStatus:
     try:
-        job = await service(request).submit(key, body.repetitions)
+        workload = (
+            body.repetitions
+            if isinstance(body, SubmitConversion)
+            else MediaRequest(body.operation, body.fixture)
+        )
+        job = await service(request).submit(key, workload)
     except IdempotencyConflict:
         raise HTTPException(
             status_code=409, detail="Idempotency key conflicts with prior request"
@@ -122,12 +133,19 @@ async def cancel(request: Request, job_id: UUID) -> ConversionStatus:
 class ArtifactResponse(StreamingResponse):
     def __init__(self, download: Download) -> None:
         self.stream = download.stream
+        match download.operation:
+            case Operation.EXTRACT_MP3 | Operation.WAV_TO_MP3:
+                media_type, extension = "audio/mpeg", "mp3"
+            case Operation.REMUX_MP4 | Operation.TRANSCODE_MP4:
+                media_type, extension = "video/mp4", "mp4"
+            case None:
+                media_type, extension = "application/octet-stream", "txt"
         super().__init__(
             chunks(self.stream),
-            media_type="application/octet-stream",
+            media_type=media_type,
             headers={
                 "Content-Length": str(download.artifact.size),
-                "Content-Disposition": 'attachment; filename="conversion.txt"',
+                "Content-Disposition": f'attachment; filename="conversion.{extension}"',
             },
         )
 

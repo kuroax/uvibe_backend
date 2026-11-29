@@ -24,6 +24,31 @@ class Failure(StrEnum):
     INTEGRITY = "invalid_output"
     STALLED = "attempt_stalled"
     DISPATCH = "dispatch_unavailable"
+    UNSUPPORTED = "unsupported_media"
+    RESOURCE = "resource_exhausted"
+
+
+class Operation(StrEnum):
+    EXTRACT_MP3 = "extract-mp3"
+    WAV_TO_MP3 = "wav-to-mp3"
+    REMUX_MP4 = "remux-mp4"
+    TRANSCODE_MP4 = "transcode-mp4"
+
+
+class Fixture(StrEnum):
+    AV_MP4 = "av-mp4"
+    VIDEO_MP4 = "video-mp4"
+    AV_MKV = "av-mkv"
+    TONE_WAV = "tone-wav"
+
+
+@dataclass(frozen=True)
+class MediaRequest:
+    operation: Operation
+    fixture: Fixture
+
+
+type Workload = int | MediaRequest
 
 
 @dataclass(frozen=True)
@@ -49,7 +74,7 @@ class Attempt:
     dispatch: Dispatch
     token: UUID
     artifact_id: UUID
-    repetitions: int
+    workload: Workload
 
 
 def recovery_reason(

@@ -129,6 +129,14 @@ class PrivateStorage:
                 finally:
                     os.close(fd)
 
+    @contextmanager
+    def candidate(self, artifact_id: UUID) -> Iterator[BinaryIO]:
+        with self.location(staged=True) as staging, directory_fd(artifact_id.hex, staging) as stage:
+            with os.fdopen(os.open("output", OPEN_READ, dir_fd=stage), "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise InvalidArtifact
+                yield source
+
     def prepare(self, artifact: Artifact) -> None:
         with self.location(staged=True) as staging, directory_fd(artifact.id.hex, staging) as stage:
             with (

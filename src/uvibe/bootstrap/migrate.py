@@ -70,6 +70,11 @@ def migration_scripts() -> tuple[tuple[str, str, str], ...]:
         ("queue", QUEUE_VERSION, queue),
         ("business", "001", business + "\n" + grants),
         ("business", "002", lifecycle),
+        (
+            "business",
+            "003",
+            files("uvibe.infrastructure.database").joinpath("003_media_profiles.sql").read_text(),
+        ),
     )
 
 

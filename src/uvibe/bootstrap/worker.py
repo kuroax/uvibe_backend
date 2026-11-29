@@ -15,6 +15,7 @@ from uvibe.features.conversions.application import ExecuteConversion
 from uvibe.features.conversions.domain import Dispatch
 from uvibe.features.conversions.processing import TrustedProcessor
 from uvibe.infrastructure.database.connections import database
+from uvibe.infrastructure.multimedia.ffmpeg import FFmpeg, open_fixture
 from uvibe.infrastructure.observability.logging import configure_logging
 from uvibe.infrastructure.queue import QUEUE, Queue
 
@@ -55,7 +56,13 @@ async def run(settings: Settings) -> None:
         await pool.wait(timeout=5)
         conversion = ExecuteConversion(
             job_store(pool, queue, settings),
-            TrustedProcessor(storage, settings.execution_seconds, settings.storage_headroom_bytes),
+            TrustedProcessor(
+                storage,
+                settings.execution_seconds,
+                settings.storage_headroom_bytes,
+                FFmpeg(),
+                open_fixture,
+            ),
             boundary,
         )
         logger.info("worker_started", extra={"boundary_id": boundary})

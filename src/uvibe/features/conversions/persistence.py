@@ -26,7 +26,17 @@ from uvibe.features.conversions.application import (
     ResultExpired,
     ResultPending,
 )
-from uvibe.features.conversions.domain import Attempt, Dispatch, Failure, Job, State
+from uvibe.features.conversions.domain import (
+    Attempt,
+    Dispatch,
+    Failure,
+    Fixture,
+    Job,
+    MediaRequest,
+    Operation,
+    State,
+    Workload,
+)
 from uvibe.infrastructure.database.connections import translate_database_error
 from uvibe.infrastructure.queue import Queue
 
@@ -37,6 +47,12 @@ logger = logging.getLogger(__name__)
 
 def as_dispatch(row: DictRow) -> Dispatch:
     return Dispatch(row["job_id"], row["generation"], row["dispatch_id"])
+
+
+def as_workload(row: DictRow) -> Workload:
+    if row["repetitions"] is not None:
+        return int(row["repetitions"])
+    return MediaRequest(Operation(row["operation"]), Fixture(row["fixture"]))
 
 
 def as_job(row: DictRow) -> Job:
@@ -204,12 +220,12 @@ class PostgresJobs:
             (job_id, generation, queue_id, uuid4()),
         )
 
-    async def submit(self, key: str, repetitions: int) -> Job:
+    async def submit(self, key: str, workload: Workload) -> Job:
         async with self.transaction() as conn:
             await self.lock_admission(conn)
             existing = await self.fetch_job(conn, key=key)
             if existing is not None:
-                if existing["repetitions"] != repetitions:
+                if as_workload(existing) != workload:
                     raise IdempotencyConflict
                 return as_job(existing)
             if not await self.has_capacity(conn):
@@ -218,12 +234,14 @@ class PostgresJobs:
             row = await one(
                 conn,
                 """INSERT INTO uvibe.jobs
-                    (id, idempotency_key, repetitions, state, generation,
+                    (id, idempotency_key, repetitions, operation, fixture, state, generation,
                      attempt_limit, next_check_at)
-                   VALUES (%s, %s, %s, 'queued', 1, %s, clock_timestamp()) RETURNING *""",
+                   VALUES (%s, %s, %s, %s, %s, 'queued', 1, %s, clock_timestamp()) RETURNING *""",
                 job_id,
                 key,
-                repetitions,
+                workload if isinstance(workload, int) else None,
+                workload.operation.value if isinstance(workload, MediaRequest) else None,
+                workload.fixture.value if isinstance(workload, MediaRequest) else None,
                 self.max_attempts,
             )
             if row is None:
@@ -272,7 +290,12 @@ class PostgresJobs:
                     raise RuntimeError("committed result reference missing")
                 if not job.result_available:
                     raise ResultExpired
-                download = Download(job.artifact, opener(job.artifact))
+                workload = as_workload(row)
+                download = Download(
+                    job.artifact,
+                    opener(job.artifact),
+                    workload.operation if isinstance(workload, MediaRequest) else None,
+                )
         except BaseException:
             if download is not None:
                 download.stream.close()
@@ -313,7 +336,7 @@ class PostgresJobs:
             await advance_job(
                 conn, dispatch.job_id, State.RUNNING, recheck_seconds=self.lease_seconds
             )
-            return Attempt(dispatch, token, row["reserved_artifact"], row["repetitions"])
+            return Attempt(dispatch, token, row["reserved_artifact"], as_workload(row))
 
     async def renew(self, attempt: Attempt) -> bool:
         async with self.transaction() as conn:
@@ -401,6 +424,8 @@ class PostgresJobs:
                     AND has_schema_privilege('uvibe_queue', 'USAGE')
                     AND has_table_privilege('uvibe.jobs', 'SELECT')
                     AND has_table_privilege('uvibe.jobs', 'INSERT')
+                    AND has_column_privilege('uvibe.jobs', 'operation', 'SELECT,INSERT')
+                    AND has_column_privilege('uvibe.jobs', 'fixture', 'SELECT,INSERT')
                     AND has_table_privilege('uvibe.attempts', 'INSERT')
                     AND has_table_privilege('uvibe.artifacts', 'SELECT')
                     AND has_table_privilege('uvibe.storage_accounting', 'SELECT')
