@@ -10,7 +10,8 @@ readme = "README.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "fastapi>=0.165,<0.166",
-    "psycopg[binary]>=3.3.9,<3.4",
+    "procrastinate==3.12.0",
+    "psycopg[binary,pool]>=3.3.9,<3.4",
     "pydantic>=2.14.4,<3",
     "pydantic-settings>=2.16.3,<3",
     "uvicorn>=0.54,<0.55",
@@ -48,6 +49,7 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B", "S"]
 
 [tool.ruff.lint.per-file-ignores]
+"tests/integration/test_durable_containers.py" = ["S607", "S608"] # Fixed Docker CLI and generated SQL identifiers.
 "tests/**/*.py" = ["S101"] # pytest uses assert statements for test expectations.
 
 [tool.mypy]
@@ -66,6 +68,37 @@ source = ["uvibe"]
 root_package = "uvibe"
 
 [[tool.importlinter.contracts]]
-name = "Bootstrap composes independent configuration and infrastructure"
+name = "Bootstrap is the outer boundary and configuration is independent"
 type = "layers"
-layers = ["uvibe.bootstrap", "uvibe.config | uvibe.infrastructure"]
+layers = ["uvibe.bootstrap", "uvibe.infrastructure : uvibe.features", "uvibe.config"]
+
+[[tool.importlinter.contracts]]
+name = "Domain uses public artifact metadata and stays independent of adapters"
+type = "forbidden"
+source_modules = ["uvibe.features.conversions.domain", "uvibe.features.artifacts.application"]
+forbidden_modules = [
+    "uvibe.bootstrap", "uvibe.config", "uvibe.infrastructure",
+    "uvibe.features.conversions.application", "uvibe.features.artifacts.storage",
+]
+
+[[tool.importlinter.contracts]]
+name = "Conversion use cases do not depend on their adapters"
+type = "forbidden"
+source_modules = ["uvibe.features.conversions.application"]
+forbidden_modules = [
+    "uvibe.bootstrap", "uvibe.config", "uvibe.infrastructure",
+    "uvibe.features.conversions.persistence", "uvibe.features.conversions.presentation",
+    "uvibe.features.conversions.processing", "uvibe.features.artifacts.storage",
+]
+
+[[tool.importlinter.contracts]]
+name = "Artifacts remain independent of conversions"
+type = "forbidden"
+source_modules = ["uvibe.features.artifacts"]
+forbidden_modules = ["uvibe.features.conversions"]
+
+[[tool.importlinter.contracts]]
+name = "Conversions use the public artifact contract"
+type = "forbidden"
+source_modules = ["uvibe.features.conversions"]
+forbidden_modules = ["uvibe.features.artifacts.storage"]

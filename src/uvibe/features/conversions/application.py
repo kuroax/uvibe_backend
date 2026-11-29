@@ -1,0 +1,116 @@
+"""Use cases and execution ports for durable conversions."""
+
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Protocol
+from uuid import UUID
+
+from uvibe.features.artifacts.application import Artifact, InvalidArtifact
+from uvibe.features.conversions.domain import Attempt, Dispatch, Failure, Job
+
+logger = logging.getLogger(__name__)
+Checkpoint = Callable[[], Awaitable[bool]]
+Install = Callable[[], None]
+
+
+class IdempotencyConflict(Exception):
+    pass
+
+
+class CapacityExceeded(Exception):
+    pass
+
+
+class DatabaseUnavailable(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class PreparedResult:
+    metadata: Artifact
+    install: Install
+
+
+class ProcessingFailed(Exception):
+    def __init__(self, failure: Failure) -> None:
+        self.failure = failure
+
+
+class JobStore(Protocol):
+    async def submit(self, key: str, repetitions: int) -> Job: ...
+    async def get(self, job_id: UUID) -> Job | None: ...
+    async def cancel(self, job_id: UUID) -> Job | None: ...
+    async def claim(self, dispatch: Dispatch, boundary: UUID) -> Attempt | None: ...
+    async def renew(self, attempt: Attempt) -> bool: ...
+    async def fail(self, attempt: Attempt, failure: Failure, *, retryable: bool) -> bool: ...
+    async def publish(self, attempt: Attempt, result: PreparedResult) -> bool: ...
+    async def exited(self, attempt: Attempt) -> None: ...
+
+
+class Processor(Protocol):
+    async def prepare(self, attempt: Attempt, checkpoint: Checkpoint) -> PreparedResult | None: ...
+
+
+@dataclass
+class Conversions:
+    store: JobStore
+
+    async def submit(self, key: str, repetitions: int) -> Job:
+        return await self.store.submit(key, repetitions)
+
+    async def status(self, job_id: UUID) -> Job | None:
+        return await self.store.get(job_id)
+
+    async def cancel(self, job_id: UUID) -> Job | None:
+        return await self.store.cancel(job_id)
+
+
+@dataclass
+class ExecuteConversion:
+    store: JobStore
+    processor: Processor
+    boundary: UUID
+
+    async def run(self, dispatch: Dispatch) -> None:
+        fields = {"job_id": dispatch.job_id, "generation": dispatch.generation}
+        attempt = await self.store.claim(dispatch, self.boundary)
+        if attempt is None:
+            logger.info("claim_rejected", extra=fields)
+            return
+        logger.info("attempt_claimed", extra=fields)
+
+        async def checkpoint() -> bool:
+            return await self.store.renew(attempt)
+
+        try:
+            result = await self.processor.prepare(attempt, checkpoint)
+            if result is not None:
+                applied = await self.store.publish(attempt, result)
+                logger.info(
+                    "publication_committed" if applied else "publication_revoked", extra=fields
+                )
+        except (InvalidArtifact, OSError, ProcessingFailed) as exc:
+            match exc:
+                case InvalidArtifact():
+                    failure = Failure.INTEGRITY
+                case OSError():
+                    failure = Failure.STORAGE
+                case ProcessingFailed():
+                    failure = exc.failure
+            applied = await self.store.fail(
+                attempt, failure, retryable=failure in {Failure.STORAGE, Failure.PROCESS}
+            )
+            logger.warning(
+                "attempt_failed" if applied else "failure_revoked",
+                extra={**fields, "outcome": failure},
+            )
+        except DatabaseUnavailable:
+            logger.warning("attempt_database_unavailable", extra=fields)
+        finally:
+            # The processor guarantees quiescence on return or exception. If it cannot,
+            # the dedicated worker exits without passing through this block.
+            try:
+                await self.store.exited(attempt)
+            except DatabaseUnavailable:
+                logger.warning("exit_receipt_unavailable", extra=fields)

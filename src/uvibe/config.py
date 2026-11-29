@@ -1,7 +1,9 @@
 """Typed settings for the application's implemented capabilities."""
 
-from typing import Literal
+from pathlib import Path
+from typing import Literal, Self
 
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -14,3 +16,27 @@ class Settings(BaseSettings):
 
     environment: Literal["local", "test", "production"] = "production"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+
+    trusted_jobs: bool = False
+    database_host: str = "db"
+    database_port: int = Field(default=5432, ge=1, le=65535)
+    database_name: str = "uvibe"
+    database_password: SecretStr | None = None
+    storage_root: Path = Path("/state")
+    max_reserved_attempts: int = Field(default=128, ge=2, le=4096)
+    max_attempts: int = Field(default=3, ge=1, le=5)
+    lease_seconds: int = Field(default=20, ge=8, le=300)
+    execution_seconds: int = Field(default=15, ge=1, le=120)
+    retention_seconds: int = Field(default=3600, ge=0, le=604800)
+
+    @model_validator(mode="after")
+    def validate_runtime(self) -> Self:
+        if self.trusted_jobs and self.environment != "local":
+            raise ValueError("trusted jobs require local mode")
+        if self.database_password is not None and not self.database_password.get_secret_value():
+            raise ValueError("database password cannot be empty")
+        if self.trusted_jobs and self.database_password is None:
+            raise ValueError("trusted jobs require a database password")
+        if not self.storage_root.is_absolute():
+            raise ValueError("storage root must be absolute")
+        return self

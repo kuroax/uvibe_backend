@@ -7,17 +7,33 @@ from datetime import UTC, datetime
 
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
-        return json.dumps(
-            {
-                "timestamp": datetime.fromtimestamp(record.created, UTC).isoformat(),
-                "level": record.levelname,
-                "logger": record.name,
-                "event": record.getMessage(),
-            }
-        )
+        event: dict[str, str | int | bool] = {
+            "timestamp": datetime.fromtimestamp(record.created, UTC).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "event": record.getMessage(),
+        }
+        for field in (
+            "request_id",
+            "job_id",
+            "generation",
+            "boundary_id",
+            "outcome",
+            "duration_ms",
+            "forced",
+            "affected_attempts",
+        ):
+            value = getattr(record, field, None)
+            if value is not None:
+                event[field] = value if isinstance(value, (bool, int)) else str(value)
+        return json.dumps(event)
 
 
 def configure_logging(level: str) -> None:
+    for name in ("procrastinate", "psycopg.pool"):
+        dependency = logging.getLogger(name)
+        dependency.handlers = [logging.NullHandler()]
+        dependency.propagate = False
     logger = logging.getLogger("uvibe")
     logger.setLevel(level)
     logger.propagate = False

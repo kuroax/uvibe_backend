@@ -1,34 +1,74 @@
 # Uvibe Backend
 
-Uvibe is an independent backend for acquiring, inspecting, processing, converting, and delivering multimedia that the user owns, is authorized to use, or can legally download. The current foundation provides API health checks, environment configuration, logging, and a repeatable engineering workflow. The frontend has its own repository and lifecycle.
+Uvibe acquires, inspects, converts, and delivers multimedia that users own, are authorized to use, or can legally download. The current backend includes durable conversion jobs and a fixed trusted local workload. The frontend has its own repository and lifecycle.
 
 ## Requirements
 
-- CPython 3.14.10 and uv 0.13.10. [Install uv](https://docs.astral.sh/uv/getting-started/installation/).
-- The supported development host is Apple silicon macOS. The lockfile also covers glibc Linux on x86-64 and ARM64.
-- Docker Engine with a current Docker Compose plugin for the container workflow. On macOS, install and start [Docker Desktop for Apple silicon](https://docs.docker.com/desktop/setup/install/mac-install/).
+- Standard CPython 3.14.10 and uv 0.13.10. [Install uv](https://docs.astral.sh/uv/getting-started/installation/).
+- Docker Engine with Compose and Buildx. Local verification uses Apple silicon macOS and Linux ARM64 containers. The lockfile also covers glibc Linux on x86-64. [Docker Desktop for Apple silicon](https://docs.docker.com/desktop/setup/install/mac-install/).
 
-## Local API
+## Start the local runtimes
+
+Create a private `.env` from `.env.example`. Set a different random password for each blank variable, for example using `openssl rand -hex 24`. With an existing `.env`, keep its PostgreSQL bootstrap password and add the four new role passwords. Set `UVIBE_TRUSTED_JOBS=true` and `UVIBE_ENVIRONMENT=local` to enable the local workload.
 
 ```sh
-uv python install
-uv sync --locked
-UVIBE_ENVIRONMENT=local uv run --locked uvicorn uvibe.bootstrap.api:create_app \
-  --factory --lifespan on --no-access-log --no-proxy-headers
+docker compose config --quiet
+docker buildx build --load --tag uvibe-api:latest .
+docker compose up --no-build -d --wait db
+docker compose run --rm --no-deps provision
+docker compose run --rm --no-deps migrate
+docker compose up --no-build -d --wait api worker maintenance
+curl --fail http://127.0.0.1:8000/health/ready
 ```
 
-Uvicorn listens on `127.0.0.1:8000` by default. `GET /health/live` returns `200` and `{"status":"live"}` when the process can serve HTTP. `GET /health/ready` returns `200` and `{"status":"ready"}` during the active application lifespan and `503` otherwise. The probes require only the API process. Local mode exposes Swagger UI at `/docs` and its schema at `/openapi.json`.
+Buildx works around Compose Bake filesystem entitlement failures without changing Docker security settings. The `provision` command creates the roles and schemas and applies the credentials from `.env`. The `migrate` command can be repeated. Use `docker compose up --no-build -d --wait api` for the API alone after setup. Compose publishes the API on loopback and PostgreSQL only joins the internal database network. Docker operators can inspect environment values. Keep credentials and artifacts local.
 
-| Variable | Default | Accepted values and effect |
+```sh
+curl --fail-with-body -i http://127.0.0.1:8000/conversions \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: my-first-conversion' \
+  --data '{"repetitions":3}'
+curl --fail http://127.0.0.1:8000/conversions/JOB_ID
+curl --fail http://127.0.0.1:8000/conversions/JOB_ID/result
+curl --fail -X POST http://127.0.0.1:8000/conversions/JOB_ID/cancel
+```
+
+Submission returns `202` and a `Location` header. Reuse the same idempotency key and payload to retrieve the same job. Reusing that key with different parameters returns `409`. A request for an existing job without a committed result returns `409`. Unknown jobs return `404`. An unavailable database, storage admission capacity, or an unavailable committed artifact returns `503`. Requests accept 1–1024 repetitions and a body of at most 1 KiB. Local Swagger is available at `/docs`.
+
+Set `UVIBE_ENVIRONMENT=production` and `UVIBE_TRUSTED_JOBS=false` to verify the routes are unavailable in production mode. Keep the host binding on loopback for the unauthenticated local interface.
+
+| Configuration | Default | Meaning |
 | --- | --- | --- |
-| `UVIBE_ENVIRONMENT` | `production` | `local`, `test`, `production`. Swagger UI and OpenAPI are exposed only in `local`. |
-| `UVIBE_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`. Applies to the application namespace. |
+| `UVIBE_ENVIRONMENT` | `production` in Python, `local` in Compose | Local mode enables Swagger and permits explicit trusted-workload enablement |
+| `UVIBE_TRUSTED_JOBS` | `false` | Mounts the local conversion routes and enables Worker and Maintenance |
+| `UVIBE_LOG_LEVEL` | `INFO` | Structured application log level |
+| `UVIBE_HTTP_PORT` | `8000` | Compose loopback port |
+| `UVIBE_DATABASE_PASSWORD` | Required for database-backed operation | Compose maps each runtime's individual password to this setting |
+| `UVIBE_RETENTION_SECONDS` | `3600` | Minimum age before closed attempt resources are cleaned, subject to verified exit |
+| `UVIBE_MAX_ATTEMPTS` | `3` | Initial attempt plus replacements, persisted on submission |
+| `UVIBE_MAX_RESERVED_ATTEMPTS` | `128` | Shared admission ceiling. Keep the same value across the submitter and coordinator. |
+| `UVIBE_LEASE_SECONDS` | `20` | Business running lease |
+| `UVIBE_EXECUTION_SECONDS` | `15` | Worker processing deadline |
 
-Set these in the process environment or supply a validated `Settings` instance in tests. The application rejects invalid values at startup. Production uses the same typed settings with documentation disabled and has no required application secrets at this stage. The application emits JSON lifecycle events to stderr. Uvicorn server diagnostics use its standard logger. The supported launch commands disable request access logs and forwarded-header handling.
+API readiness checks the database and queue schema. Liveness reports whether the API can serve HTTP. Compose probes the worker and coordinator without HTTP servers. Logs include the request, job, generation, and outcome. Use `docker compose logs worker maintenance` to inspect execution and recovery.
+
+## Recovery operations
+
+Maintenance runs in its own service. To run a single pass, use `docker compose run --rm --no-deps maintenance /app/.venv/bin/python -m uvibe.bootstrap.maintenance once`. Inspect stalled attempts and missing exit receipts in maintenance logs. A failed or missing heartbeat alone cannot confirm that processing exited.
+
+For a crashed worker, match the `boundary_id` in its `worker_started` event to the exact container and execution. Inspect it from the Docker host and confirm that execution exited and its private PID namespace is gone, before restarting or reusing the container. Then record the verified boundary:
+
+```sh
+docker compose run --rm --no-deps maintenance /app/.venv/bin/python \
+  -m uvibe.bootstrap.maintenance record-exit --verified-boundary BOUNDARY_UUID
+```
+
+If the execution cannot be traced and verified, preserve its files. Keep queue rows for history and use the business recovery path for replacements. Avoid upstream same-dispatch retries and queue rewrites. Use `docker compose --profile processing stop` to stop local services while preserving database and artifact volumes.
 
 ## Verify changes
 
 ```sh
+uv python install
 uv lock --check
 uv sync --locked
 uv run --locked ruff check .
@@ -36,51 +76,11 @@ uv run --locked ruff format --check .
 uv run --locked mypy src
 uv run --locked lint-imports
 uv run --locked pytest
-uv run --locked pytest --cov --cov-report=term-missing
 uv build
 uv audit --locked
+docker buildx build --load --tag uvibe-durable-check:local .
+docker buildx build --load --target verification --tag uvibe-durable-tests:local .
+UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s tests/integration/test_durable_containers.py
 ```
 
-Regenerate `uv.lock` with `uv lock` when changing dependencies. Review the diff and synchronize with `uv sync --locked`. A production-only environment uses `uv sync --locked --no-dev --no-editable --no-build`. Tests run without external services. The dependency audit covers Python packages and requires network access to the advisory service.
-
-## Local containers
-
-On a new checkout, create a private `.env` from the template and set `POSTGRES_PASSWORD` to a random development password. Keep the same password for the lifetime of the development volume. Skip initial setup when `.env` already contains a valid password.
-
-```sh
-(
-  umask 077
-  set -C
-  password=$(openssl rand -hex 24) &&
-    sed "s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=$password/" .env.example > .env
-)
-docker compose config --quiet
-docker compose up --build --wait --wait-timeout 90
-curl --fail http://127.0.0.1:8000/health/live
-curl --fail http://127.0.0.1:8000/health/ready
-docker compose exec -T db sh -ec \
-  'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version(), current_database(), current_user;"'
-docker compose stop
-```
-
-Compose uses `.env` for interpolation and passes `POSTGRES_PASSWORD` to the database container for initialization. Operators with Docker access can inspect container environment values, so use this setup only for local development. PostgreSQL 18.7 uses the digest-pinned Debian Trixie image. A fresh volume initializes the `uvibe` development user and database. The named volume mounts at `/var/lib/postgresql` and stores the cluster under `18/docker`. PostgreSQL stays on an internal Docker network with no published host port. The API publishes a loopback port and uses a separate network. Stopping Compose preserves database data. [Official PostgreSQL image](https://hub.docker.com/_/postgres).
-
-If Compose Bake requests a filesystem entitlement for the checkout path, build the same API image directly from the repository root and start Compose with it.
-
-```sh
-docker buildx build --load --tag uvibe-api:latest .
-docker compose up --no-build --wait --wait-timeout 90
-```
-
-To verify production documentation settings locally, start the same services with `UVIBE_ENVIRONMENT=production docker compose up --no-build --wait --wait-timeout 90`. Both health endpoints should return `200`, and `/docs`, `/redoc`, and `/openapi.json` should return `404`. The container workflow has been exercised on Linux ARM64. The pinned image indexes and lockfile also cover Linux x86-64, which still requires a runtime check on that platform.
-
-## Repository layout
-
-- `src/uvibe/bootstrap` owns API composition and operational endpoints.
-- `src/uvibe/config.py` defines typed runtime settings.
-- `src/uvibe/infrastructure/observability` configures application logging.
-- `tests` contains settings, API, and installed-package checks.
-- `docs` describes the architecture and future feature boundaries.
-- `.github/workflows/ci.yml` verifies the Python project and package on GitHub Actions.
-
-The API and local infrastructure are in place. Multimedia operations, database access from the application, migrations, workers, durable jobs, and authenticated artifact delivery are future work. See [the architecture](docs/architecture.md) and [repository instructions](AGENTS.md).
+The container suite creates and tears down a uniquely named project, credentials, and volumes. Run it against a local Docker daemon. The verification image contains tests and development dependencies. The final runtime target contains the installed application and production dependencies. [Architecture](docs/architecture.md), [Durable processing ADR](docs/adr/0001-durable-processing.md), [Repository instructions](AGENTS.md).

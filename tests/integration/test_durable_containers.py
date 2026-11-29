@@ -1,0 +1,411 @@
+"""Exercise installed images and controlled faults in a uniquely named Compose project."""
+
+import hashlib
+import json
+import os
+import secrets
+import socket
+import subprocess  # noqa: S404 - Only fixed Docker and local test commands are executed.
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from uuid import UUID
+
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    os.getenv("UVIBE_CONTAINER_TESTS") != "1",
+    reason="requires Docker and built verification images",
+)
+ROOT = Path(__file__).resolve().parents[2]
+BLOCK = b"Uvibe conversion output\n"
+PYTHON = "/app/.venv/bin/python"
+PROBE = "c94cec376877446dbf5db308a488c6a9"
+
+
+def eventually[T](fetch: Callable[[], T], predicate: Callable[[T], bool], timeout: float = 15) -> T:
+    deadline = time.monotonic() + timeout
+    while True:
+        result = fetch()
+        if predicate(result):
+            return result
+        if time.monotonic() >= deadline:
+            pytest.fail(f"condition not reached, last result: {result}")
+        time.sleep(0.06)
+
+
+@dataclass
+class Project:
+    name: str
+    env_file: Path
+    port: int
+    env: dict[str, str] = field(repr=False)
+
+    def docker(self, *args: str, stdin: str | None = None, check: bool = True) -> str:
+        result = subprocess.run(  # noqa: S603 - Executable and arguments belong to this test suite.
+            ["docker", *args],
+            cwd=ROOT,
+            env=self.env,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if check and result.returncode:
+            pytest.fail(f"Docker returned {result.returncode}\n{result.stdout}\n{result.stderr}")
+        return result.stdout.strip()
+
+    def compose(self, *args: str, stdin: str | None = None, check: bool = True) -> str:
+        return self.docker(
+            "compose",
+            "--env-file",
+            str(self.env_file),
+            "-p",
+            self.name,
+            "--profile",
+            "processing",
+            "--profile",
+            "setup",
+            *args,
+            stdin=stdin,
+            check=check,
+        )
+
+    def sql(self, statement: str) -> str:
+        return self.compose(
+            "exec",
+            "-T",
+            "db",
+            "sh",
+            "-ec",
+            'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -qAt -v ON_ERROR_STOP=1 '
+            '-h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+            stdin=statement,
+        )
+
+    def http(
+        self, path: str, *, method: str = "GET", key: str | None = None, repetitions: int = 3
+    ) -> tuple[int, bytes]:
+        body = json.dumps({"repetitions": repetitions}).encode() if key else None
+        req = Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            method=method,
+            data=body,
+            headers={"Idempotency-Key": key, "Content-Type": "application/json"} if key else {},
+        )
+        try:
+            with urlopen(req, timeout=5) as result:  # noqa: S310 - Fixed loopback test port.
+                return result.status, result.read()
+        except HTTPError as exc:
+            with exc:
+                return exc.code, exc.read()
+        except OSError:
+            return 0, b""
+
+    def submit(self, key: str) -> UUID:
+        code, data = self.http("/conversions", method="POST", key=key)
+        assert code == 202, (code, data)
+        record = json.loads(data)
+        assert record["state"] == "queued"
+        assert set(record) == {"id", "state", "created_at", "updated_at", "failure", "result_url"}
+        return UUID(record["id"])
+
+    def state(self, job: UUID) -> str:
+        code, data = self.http(f"/conversions/{job}")
+        assert code == 200, (code, data)
+        return str(json.loads(data)["state"])
+
+    def identifier(self, service: str) -> str:
+        return self.compose("ps", "-a", "-q", service)
+
+    def kill_main(self, container: str) -> None:
+        self.docker(
+            "exec",
+            container,
+            "sh",
+            "-c",
+            'read -r pid rest < /proc/1/task/1/children; kill -KILL "$pid"',
+            check=False,
+        )
+        assert self.docker("wait", container) == "137"
+        assert self.docker("inspect", "--format", "{{.State.Pid}}", container) == "0"
+
+
+@pytest.fixture(scope="module")
+def project(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Project]:
+    with socket.socket() as port:
+        port.bind(("127.0.0.1", 0))
+        port_number = port.getsockname()[1]
+    home = tmp_path_factory.mktemp("compile")
+    env_file = home / "compose.env"
+    env_file.touch(mode=0o600)
+    keys = (
+        "POSTGRES_PASSWORD",
+        "UVIBE_MIGRATOR_PASSWORD",
+        "UVIBE_API_PASSWORD",
+        "UVIBE_WORKER_PASSWORD",
+        "UVIBE_MAINTENANCE_PASSWORD",
+    )
+    env = os.environ | {key: secrets.token_hex(24) for key in keys}
+    env |= {
+        "UVIBE_IMAGE": os.getenv("UVIBE_IMAGE", "uvibe-durable-check:local"),
+        "UVIBE_ENVIRONMENT": "local",
+        "UVIBE_HTTP_PORT": str(port_number),
+        "UVIBE_TRUSTED_JOBS": "true",
+        "UVIBE_RETENTION_SECONDS": "0",
+    }
+    env_file.write_text("\n".join(f"{key}={env[key]}" for key in keys) + "\n")
+    sandbox = Project(f"uvibe-ci-{secrets.token_hex(5)}", env_file, port_number, env)
+    try:
+        sandbox.compose("up", "--no-build", "-d", "--wait", "db")
+        sandbox.compose("up", "--no-build", "-d", "api")
+        eventually(lambda: sandbox.http("/health/live")[0], lambda code: code == 200)
+        assert sandbox.http("/health/ready")[0] == 503
+        sandbox.compose("run", "--rm", "--no-deps", "provision")
+        applied = sandbox.compose("run", "--rm", "--no-deps", "migrate")
+        assert applied.splitlines() == ["Applied queue 3.12.0", "Applied business 001"]
+        eventually(lambda: sandbox.http("/health/ready")[0], lambda code: code == 200)
+        yield sandbox
+    finally:
+        try:
+            sandbox.compose("down", "--volumes", "--remove-orphans", "--timeout", "5")
+        finally:
+            env_file.unlink(missing_ok=True)
+
+
+def test_durable_http_and_permissions(project: Project) -> None:
+    project.compose("up", "--no-build", "-d", "--wait", "worker", "maintenance")
+    worker = project.identifier("worker")
+    inspection = json.loads(project.docker("inspect", worker))[0]
+    host = inspection["HostConfig"]
+    assert host["Init"] and not host["Privileged"] and host["PidMode"] == ""
+    assert host["ReadonlyRootfs"] and host["PidsLimit"] == 64
+    assert host["Memory"] == 192 * 1024 * 1024 and host["NanoCpus"] == 1_000_000_000
+    assert set(host["CapAdd"]) == {"CAP_SETUID", "CAP_SETGID", "CAP_KILL"}
+    db = json.loads(project.docker("inspect", project.identifier("db")))[0]
+    assert not db["HostConfig"]["PortBindings"]
+    api = json.loads(project.docker("inspect", project.identifier("api")))[0]
+    assert api["HostConfig"]["PortBindings"]["8000/tcp"][0]["HostIp"] == "127.0.0.1"
+    assert {mount["Destination"]: mount["RW"] for mount in api["Mounts"]}["/state"] is False
+    assert all(mount["Destination"] != "/var/run/docker.sock" for mount in inspection["Mounts"])
+
+    job = project.submit("flow")
+    assert eventually(lambda: project.state(job), lambda value: value == "succeeded") == "succeeded"
+    path = f"/conversions/{job}"
+    assert project.http(f"{path}/result") == (200, BLOCK * 3)
+    status, data = project.http("/conversions", method="POST", key="flow")
+    assert status == 202 and json.loads(data)["id"] == str(job)
+    assert project.http("/conversions", method="POST", key="flow", repetitions=5)[0] == 409
+    assert json.loads(project.http(f"{path}/cancel", method="POST")[1])["state"] == "succeeded"
+    artifact = project.sql(f"SELECT artifact_id FROM uvibe.jobs WHERE id='{job}';")
+    assert (
+        project.sql(f"SELECT sha256 FROM uvibe.artifacts WHERE id='{artifact}';")
+        == hashlib.sha256(BLOCK * 3).hexdigest()
+    )
+    mode = project.compose(
+        "exec", "-T", "worker", "stat", "-c", "%u:%g:%a", f"/state/objects/{UUID(artifact).hex}"
+    )
+    assert mode == "0:10001:440"
+    repeated = project.compose("run", "--rm", "--no-deps", "migrate")
+    assert not repeated
+    project.compose("stop", "worker", "maintenance")
+    assert project.docker("inspect", "--format", "{{.State.ExitCode}}", worker) == "0"
+    project.compose("stop", "db")
+    assert project.http("/health/live")[0] == 200
+    assert project.http("/health/ready")[0] == 503
+    assert project.http(f"{path}/result")[0] == 503
+    project.compose("up", "--no-build", "-d", "--wait", "db")
+    eventually(lambda: project.http("/health/ready")[0], lambda value: value == 200)
+    assert project.http(f"{path}/result") == (200, BLOCK * 3)
+    # Inject corruption after the result was consumed, limited to the disposable volume.
+    project.compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "--entrypoint",
+        "sh",
+        "worker",
+        "-ec",
+        f"chmod 640 /state/objects/{UUID(artifact).hex}; "
+        f"printf invalid > /state/objects/{UUID(artifact).hex}",
+    )
+    assert project.http(f"{path}/result")[0] == 503
+    queued = project.submit("cancel-queued")
+    for _ in range(2):
+        status, data = project.http(f"/conversions/{queued}/cancel", method="POST")
+        assert status == 200 and json.loads(data)["state"] == "cancelled"
+
+
+@pytest.mark.parametrize("after_commit", [False, True], ids=["before-commit", "before-queue-ack"])
+def test_confirmed_worker_crash(project: Project, after_commit: bool) -> None:
+    job = project.submit(f"crash-{after_commit}")
+    relation = "uvibe_queue.procrastinate_jobs" if after_commit else "uvibe.artifacts"
+    event = "UPDATE" if after_commit else "INSERT"
+    when = "WHEN (NEW.status = 'succeeded')" if after_commit else ""
+    project.sql(f"""
+        CREATE FUNCTION uvibe.pause_crash() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM pg_sleep(60);
+          RETURN NEW;
+        END $$;
+        CREATE TRIGGER crash_barrier BEFORE {event} ON {relation} FOR EACH ROW
+        {when} EXECUTE FUNCTION uvibe.pause_crash();
+    """)
+    project.compose("up", "--no-build", "-d", "worker")
+    worker = project.identifier("worker")
+    boundary = ""
+    try:
+        eventually(
+            lambda: project.sql("""
+                SELECT count(*) FROM pg_stat_activity
+                WHERE usename='uvibe_worker' AND wait_event='PgSleep';
+            """),
+            lambda count: count == "1",
+        )
+        state = project.state(job)
+        assert state == ("succeeded" if after_commit else "running")
+        boundary = project.sql(f"SELECT boundary_id FROM uvibe.attempts WHERE job_id='{job}';")
+        artifact = project.sql(f"SELECT artifact_id FROM uvibe.attempts WHERE job_id='{job}';")
+        old_dispatch = project.sql(f"SELECT dispatch_id FROM uvibe.attempts WHERE job_id='{job}';")
+        assert project.compose(
+            "exec", "-T", "worker", "stat", "-c", "%s", f"/state/objects/{UUID(artifact).hex}"
+        ) == str(len(BLOCK) * 3)
+        assert project.http(f"/conversions/{job}/result")[0] == (200 if after_commit else 409)
+        project.kill_main(worker)
+    finally:
+        project.sql(f"DROP TRIGGER crash_barrier ON {relation}; DROP FUNCTION uvibe.pause_crash();")
+
+    # Age only this test row for deterministic coordinator eligibility.
+    project.sql(f"""
+        UPDATE uvibe.jobs SET next_check_at = clock_timestamp()
+          WHERE id='{job}' AND state='running';
+        UPDATE uvibe_queue.procrastinate_workers SET last_heartbeat = now() - interval '1 day'
+          WHERE id = (SELECT worker_id FROM uvibe_queue.procrastinate_jobs
+                      WHERE id={int(old_dispatch)});
+    """)
+    project.compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "maintenance",
+        PYTHON,
+        "-m",
+        "uvibe.bootstrap.maintenance",
+        "once",
+    )
+    assert project.sql(f"""
+        SELECT status FROM uvibe_queue.procrastinate_jobs WHERE id={int(old_dispatch)};
+    """) == ("succeeded" if after_commit else "failed")
+    assert project.sql(f"""
+        SELECT exited_at IS NULL FROM uvibe.attempts WHERE dispatch_id={int(old_dispatch)};
+    """) == ("f" if after_commit else "t")
+    project.compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "maintenance",
+        PYTHON,
+        "-m",
+        "uvibe.bootstrap.maintenance",
+        "record-exit",
+        "--verified-boundary",
+        boundary,
+    )
+    project.sql(
+        f"UPDATE uvibe.attempts SET cleanup_at=now() WHERE dispatch_id={int(old_dispatch)};"
+    )
+    project.compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "maintenance",
+        PYTHON,
+        "-m",
+        "uvibe.bootstrap.maintenance",
+        "once",
+    )
+    if not after_commit:
+        assert project.sql(f"SELECT generation FROM uvibe.jobs WHERE id='{job}';") == "2"
+        assert (
+            project.sql(f"""
+            SELECT dispatch_id FROM uvibe.attempts WHERE job_id='{job}' AND generation=2;
+        """)
+            != old_dispatch
+        )
+        project.compose("up", "--no-build", "-d", "--wait", "worker")
+        eventually(lambda: project.state(job), lambda value: value == "succeeded")
+        project.compose("stop", "worker")
+    assert project.http(f"/conversions/{job}/result") == (200, BLOCK * 3)
+    assert project.sql(f"SELECT count(*) FROM uvibe.artifacts WHERE job_id='{job}';") == "1"
+
+
+def test_real_database_adapters_and_linux_supervisor(project: Project) -> None:
+    project.compose("stop", "worker", "maintenance")
+    image = project.env["UVIBE_IMAGE"]
+    project.env["UVIBE_IMAGE"] = os.getenv("UVIBE_VERIFICATION_IMAGE", "uvibe-durable-tests:local")
+    try:
+        output = project.compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "-e",
+            "UVIBE_DB_TESTS=1",
+            "-e",
+            "UVIBE_API_PASSWORD",
+            "-e",
+            "UVIBE_WORKER_PASSWORD",
+            "-e",
+            "UVIBE_MAINTENANCE_PASSWORD",
+            "--entrypoint",
+            "/app/.venv/bin/pytest",
+            "worker",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "--basetemp=/tmp/uvibe-pytest",
+            "tests/integration/test_postgres_jobs.py",
+            "tests/integration/test_linux_supervisor.py",
+        )
+        print(output)
+        name = project.name + "-namespace-probe"
+        container = project.compose(
+            "run",
+            "-d",
+            "--no-deps",
+            "--name",
+            name,
+            "--entrypoint",
+            PYTHON,
+            "worker",
+            "tests/fixtures/namespace_probe.py",
+        )
+        try:
+            data = eventually(
+                lambda: project.docker(
+                    "exec", container, "cat", f"/state/staging/{PROBE}/output", check=False
+                ),
+                bool,
+            )
+            report = json.loads(data)
+            assert report["descendant"] is not None
+            top = project.docker("top", container)
+            assert top.count("process_probe.py") >= 2
+            project.kill_main(container)
+            assert not project.docker("top", container, check=False)
+        finally:
+            project.docker("rm", "-f", container)
+    finally:
+        project.env["UVIBE_IMAGE"] = image
+
+
+def test_default_production_does_not_mount_trusted_routes(project: Project) -> None:
+    project.env["UVIBE_ENVIRONMENT"] = "production"
+    project.env["UVIBE_TRUSTED_JOBS"] = "false"
+    project.compose("up", "--no-build", "-d", "--wait", "api")
+    assert project.http("/health/ready")[0] == 200
+    assert project.http("/conversions", method="POST", key="disabled")[0] == 404
+    assert project.http("/docs")[0] == 404

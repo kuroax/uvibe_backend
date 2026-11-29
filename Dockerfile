@@ -11,6 +11,10 @@ COPY README.md ./
 COPY src/ ./src/
 RUN uv sync --locked --no-dev --no-build --no-editable
 
+FROM build AS verification
+RUN uv sync --locked --no-build
+COPY tests/ ./tests/
+
 FROM python-base AS runtime
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1

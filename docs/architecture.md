@@ -1,50 +1,65 @@
 # Uvibe backend architecture
 
-Uvibe follows a feature-first modular monolith with pragmatic Clean Architecture and a planned durable job execution model. The backend has one application and one set of business rules. Its API and future worker can be deployed as separate processes from the same backend package. The frontend evolves and deploys from a separate repository.
+Uvibe is a feature-first modular monolith with independent API, Worker, and Maintenance processes. The backend package owns business rules and adapters. The frontend has its own repository and deployment lifecycle.
 
-## Implemented foundation
+## Boundaries
 
-`uvibe.bootstrap.api` is the API composition root. It loads `uvibe.config.Settings`, configures the standard-library JSON logger in `uvibe.infrastructure.observability`, and binds the operational HTTP routes. The lifespan marks the process ready after initialization and clears readiness at shutdown. Readiness covers this lifecycle because the implemented endpoints need no external services.
-
-The `uvibe` distribution uses the `src` layout and Astral's `uv_build` backend, which supports building an ordinary Python package without adding a runtime dependency. The CPython patch, uv version, and container image digests are pinned. Production and development dependency groups resolve through the same `uv.lock`. The API image installs only the production environment and removes the Python base image's package-installation tools from the runtime filesystem.
-
-FastAPI provides ASGI application composition and OpenAPI. Uvicorn serves HTTP. Pydantic Settings validates configuration. The base FastAPI 0.165 distribution pulls in `opentelemetry-api` as a framework dependency. FastAPI's automatic exporter setup requires an opt-in, and Uvibe ships without the SDK or exporters. [FastAPI package metadata](https://pypi.org/project/fastapi/0.165.0/), [FastAPI telemetry configuration](https://fastapi.tiangolo.com/advanced/opentelemetry/).
-
-Compose provides PostgreSQL 18 for local development with a persistent volume and a private network. The package includes `psycopg[binary]` for compatibility with the intended persistence stack. Its CPython 3.14 wheels cover Apple silicon macOS and glibc Linux on ARM64 and x86-64, and bundle libpq. This makes installs independent of a host compiler, libpq headers, or distribution-specific libpq packages. Bundled libraries receive fixes through wheel updates. Reassess Psycopg's system-linked C installation before deployment if system-level libpq patching is required. [Psycopg installation guide](https://www.psycopg.org/psycopg3/docs/basic/install.html), [binary wheel metadata](https://pypi.org/project/psycopg-binary/3.3.9/#files).
-
-## Feature ownership and dependency direction
-
-Group business code under `uvibe.features` when an actual use case defines a boundary. Introduce only the components that the use case needs.
-
-| Planned feature | Responsibility |
+| Module | Responsibility |
 | --- | --- |
-| `media_sources` | Identify and inspect authorized sources and apply source acquisition policy. |
-| `conversions` | Own conversion requests, job state, and the application rules that coordinate processing. |
-| `artifacts` | Own output metadata, private storage references, retention, and delivery. |
-| `access` | Own actor identity and the policies that govern access to resources. |
+| `features.conversions` | Logical jobs, execution attempts, idempotency, ownership, cancellation, retry, recovery, and the local HTTP contract |
+| `features.artifacts` | Public artifact metadata, private staging and storage, integrity verification, delivery, and storage cleanup |
+| `infrastructure` | Psycopg connections, Procrastinate dispatch and administration, Linux process supervision, and structured logging |
+| `bootstrap` | Composition and lifecycle for API, Worker, Maintenance, and explicit database setup |
 
-- Domain code depends on domain concepts and stays independent of HTTP, persistence, task queues, and multimedia tools.
-- Application code coordinates use cases and defines dependency contracts where it needs to request an external operation. Presentation delegates business operations to those use cases.
-- Infrastructure implements the application's contracts. Bootstrap selects and wires concrete adapters. Feature-specific adapters can live with their feature. Reserve top-level infrastructure for integration concerns with runtime-wide responsibilities.
-- Features communicate through explicitly public contracts. Keep implementation and persistence private and avoid dependency cycles. Give reusable code a named responsibility and owner.
+Domain and application modules depend on business contracts. Conversions uses the artifacts feature's public metadata and its storage adapter at the adapter boundary. Artifacts has no conversion dependency. Import Linter enforces the configuration, bootstrap, domain, conversion use-case, and artifact dependency boundaries.
 
-The current Import Linter contract allows bootstrap to depend on configuration and infrastructure. Configuration and infrastructure remain independent of each other and of bootstrap. Domain independence, application-to-adapter direction, public feature contracts, private persistence, and cross-feature cycle checks become enforceable when the corresponding packages exist. Add these contracts with the first relevant code.
+## Lifecycle and database transactions
 
-## Future runtimes and technology decisions
+A submission reserves storage capacity, creates the job and its first attempt, and enqueues the dispatch through Procrastinate's external Psycopg connection in the same transaction. A database uniqueness constraint preserves the idempotency key. A matching request returns the same logical job and its current state. A different payload returns a conflict. PostgreSQL sequences may have gaps after rollback.
 
-The API will validate and accept requests, invoke application use cases, and return job status or artifact access when applicable. The Worker Runtime will consume durable jobs and use the same feature modules for processing and state transitions. Persistence will use PostgreSQL, with migrations introduced alongside an actual schema. Private storage will hold generated artifacts under application ownership. The exact queue protocol, transaction boundaries, retry policy, and storage provider require separate validation.
+| From | To | Condition |
+| --- | --- | --- |
+| Queued | Running | The registered handler claims the current job, generation, and dispatch, and sets its unique execution token |
+| Queued or running | Queued | Maintenance supersedes a stalled or unverifiable dispatch and atomically creates a replacement |
+| Running | Retryable | An authorized attempt reports a retryable processing or storage failure before budget exhaustion |
+| Retryable | Queued | Backoff expires and maintenance creates a distinct replacement |
+| Running | Succeeded | The authoritative owner installs verified bytes and commits the artifact and the job's success |
+| Queued, running, or retryable | Failed | A permanent processing failure, exhausted attempt budget, or unavailable replacement reservation |
+| Queued, running, or retryable | Cancelled | A cancellation commits before publication |
 
-Procrastinate is the preferred queue candidate. Evaluate persistence, transactional enqueue, retries, idempotency, crash recovery, and operational fit with the supported Python and PostgreSQL versions before adoption. Celery, Redis, RabbitMQ, SQLAlchemy, Alembic, yt-dlp, FFmpeg, FFprobe, telemetry instrumentation and exporters, external identity providers, and cloud object storage SDKs are deferred. The foundation contains the API runtime and local database infrastructure.
+Terminal outcomes are immutable. Repeated cancellation returns the current terminal state. Cancellation and publication take the same job row lock. A queue cancellation cannot prove process exit. A current attempt checks the business job, generation, dispatch, token, artifact reservation, and running state when renewing or reporting an outcome. Claims serialize on the job row and never reuse a token. Attempt-scoped queueing and execution locks regulate the queue, and Procrastinate automatic retries are disabled.
 
-## Security responsibilities
+The worker renews the business lease while processing. Maintenance uses ordered, indexed batches and row-level locks to serialize competing coordinators. It checks a queued dispatch using point reads of the queue and the worker heartbeat. Expired running leases and queue/business drift can revoke authority while a prior process still exists. Maintenance reconciles obsolete pending dispatches and stale executing dispatches with supported queue methods. An acknowledged terminal queue row is retained as history. A crash after business success and before acknowledgement can leave the queue row executing temporarily. Reconciliation settles that row without reopening success. The runtime roles cannot execute the upstream retry routines. Operators must avoid same-dispatch administrative retries and direct queue rewrites.
 
-The current API uses validated environment settings, production defaults that hide documentation, generic framework error responses, and lifecycle logs that carry no request content. The standard launch commands disable request access logging and proxy-header trust. The API container runs with a non-root UID, and Compose gives it a read-only filesystem and loopback host binding. CI requires read-only repository access.
+## Schema and privileges
 
-The API currently joins the default Compose network for its loopback-published HTTP port. PostgreSQL joins the internal database network and publishes no host port. When a use case introduces persistence or durable jobs, decide which API and Worker Runtime connections it needs and grant database access and outbound network access separately.
+Setup runs in explicit containers with separate credentials. The local database bootstrap superuser creates the login roles and schemas. The migration login owns the business, queue, and migration schemas. PostgreSQL DDL and version markers are committed together under an advisory lock. The bundled upstream 3.12.0 schema and Uvibe SQL use separate checksum records in `uvibe_meta.migrations`. Reinvoking migration with the same release verifies the recorded scripts and preserves rows. Future queue releases require an explicit upgrade using their ordered upstream scripts, including a dedicated plan for any nontransactional DDL.
 
-Future capabilities need controls at the boundaries that own the risk.
+Direct, versioned SQL fits the existing Psycopg stack and the two initial schema components. Alembic depends on SQLAlchemy's toolkit, and Flyway adds a separate CLI and runtime. Keep this runner limited to explicit forward SQL and checksums. [Alembic documentation](https://alembic.sqlalchemy.org/en/latest/), [Flyway documentation](https://documentation.red-gate.com/fd), [Procrastinate migrations](https://procrastinate.readthedocs.io/en/stable/howto/production/migrations.html).
 
-- `media_sources` must prevent SSRF and enforce outbound network restrictions, including on redirects and resolved addresses.
-- Conversion infrastructure must isolate multimedia processes, prevent command injection, and enforce resource limits on inputs, jobs, and processes.
-- `access` must enforce authentication and authorization. `artifacts` must enforce private resource access and file retention across storage and delivery.
-- Supply chain security must cover Python dependencies, container images, bundled system libraries, and future multimedia binaries. Maintain dependency and image updates, verify provenance where available, and assess vulnerabilities before release.
+| Role | Access in the Uvibe database |
+| --- | --- |
+| `uvibe_api` | Read business status and artifact metadata, insert jobs and their first attempts, commit cancellation, and defer queue work |
+| `uvibe_worker` | Read job and attempt information, claim and update attempts, record exit, add committed artifact metadata, and consume the queue |
+| `uvibe_maintenance` | Discover and replace attempts, settle obsolete queue entries, record verified exit and cleanup, and read the required worker metadata |
+| `uvibe_migrator` | Own schemas and migrate. Runtime services receive no migration credentials. |
+
+The runtime pool caps each process at four Psycopg connections and sixteen acquisition waiters. Connections time out after two seconds, acquisitions after 1.5 seconds, and PostgreSQL bounds statements, lock waits and idle-in-transaction sessions. The worker shares one pool with the queue connector. Processing runs outside database transactions. The API probe checks the live connection, schema, and deferral permission. Liveness measures HTTP process availability. Worker health checks recent queue heartbeat activity and a database round trip from the worker runtime. Maintenance health advances after a completed bounded pass. PostgreSQL uses `pg_isready` and stays on an internal network without a host port.
+
+## Execution and artifact publication
+
+Each worker is the main child of Docker init in a private PID namespace. It consumes one conversion at a time with a fixed Linux workload. The worker runs as UID 0 and GID 10001 with only `SETUID`, `SETGID`, and `KILL`. The processing child runs as UID/GID 10002 with no supplementary groups, no effective capabilities, no database environment, and only standard streams and one output descriptor. It cannot traverse the staged or published directories. The worker executable and argv structure are fixed. The validated block count selects output size. The subprocess receives no shell, and the controlled environment contains only `LANG`.
+
+Supervision drains stdout and stderr concurrently, retains at most 4 KiB per stream, polls ownership with a bounded timeout, and enforces a wall deadline. It sends SIGTERM to the process group, escalates to SIGKILL, and waits for the direct child and observed group quiescence. An unverifiable checkpoint stops the child. If quiescence cannot be established, the worker exits so Docker init and the PID namespace terminate. The supported descendant model keeps descendants in the original process group and session. Escaping descendants and hostile media parsers are outside this boundary. Namespace exit is the containment fallback. The worker and maintenance share only the private database network. [Process feasibility evidence](feasibility/process-supervision-and-artifact-publication.md).
+
+Staging and objects share a persistent local filesystem. The parent creates a private directory for a randomly reserved artifact identity. Once the processor is quiescent, the parent validates the regular staged file against the expected size and SHA-256 digest and makes a separately allocated protected copy. It synchronizes the file before taking the job lock. Under the fence, it hard-links the protected copy with no replacement, synchronizes the objects directory, and commits artifact metadata and success together. A still-open staging descriptor cannot mutate the protected inode. The API uses the database reference, validates the protected file before streaming it, and returns an unavailable error if verification fails.
+
+Filesystem installation and database commit can fail independently. A link installed before a rolled-back or interrupted database commit is a private orphan. A committed reference can become unavailable after storage loss or corruption. Cleanup holds the job lock, operates on a fixed set of generated filenames, preserves the currently authorized resources and committed result, and waits out the retention period. For an attempt that was claimed, it also requires an execution-exit receipt. A worker records this after it has finished processing and any publication work. A crashed worker can leave the receipt absent. The operator can record an exit after confirming the corresponding container execution terminated using Docker from outside the app services. Heartbeat expiry alone never supplies exit evidence. Unconfirmed attempts remain reserved and are logged for follow-up.
+
+Each attempt reserves capacity across workers until cleanup, and successful objects retain their reservation. The default 128 reservations, 64 KiB output limit, and separate protected copy bound application-managed output to 16 MiB of file payload plus filesystem metadata. The reservation includes previously superseded attempts that can overlap physically with replacements. Published artifacts and the business and queue histories have indefinite retention in this slice. The storage reservation controls admission and is independent of a filesystem quota. A real deployment needs enforced aggregate storage capacity and a release policy for committed artifacts.
+
+## Deployment boundary
+
+Only explicitly enabled local mode mounts the trusted submission, cancellation, state and result routes. Compose publishes the API on host loopback. Product authentication will identify the actor and authorize access to the job and artifact at the application entry points. Opaque UUIDs are resource locators. Production configuration excludes the trusted routes.
+
+Review the open base and PostgreSQL image findings, enforce production storage budgets, and validate executable isolation, network restrictions, credential isolation, CPU, memory, and process controls before real multimedia flows. Public deployment and hostile input processing are outside the current implementation. [Durable processing ADR](adr/0001-durable-processing.md), [Durable jobs feasibility](feasibility/durable-job-processing.md), [Ownership-aware recovery feasibility](feasibility/ownership-aware-job-recovery.md).

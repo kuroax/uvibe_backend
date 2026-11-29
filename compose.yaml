@@ -1,27 +1,107 @@
 name: uvibe
 
+x-runtime: &runtime
+  image: ${UVIBE_IMAGE:-uvibe-api:latest}
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+x-settings: &settings
+  UVIBE_ENVIRONMENT: ${UVIBE_ENVIRONMENT:-local}
+  UVIBE_TRUSTED_JOBS: ${UVIBE_TRUSTED_JOBS:-false}
+  UVIBE_LOG_LEVEL: ${UVIBE_LOG_LEVEL:-INFO}
+  UVIBE_MAX_ATTEMPTS: ${UVIBE_MAX_ATTEMPTS:-3}
+  UVIBE_MAX_RESERVED_ATTEMPTS: ${UVIBE_MAX_RESERVED_ATTEMPTS:-128}
+  UVIBE_LEASE_SECONDS: ${UVIBE_LEASE_SECONDS:-20}
+  UVIBE_EXECUTION_SECONDS: ${UVIBE_EXECUTION_SECONDS:-15}
+  UVIBE_RETENTION_SECONDS: ${UVIBE_RETENTION_SECONDS:-3600}
+
+x-background: &background
+  <<: *runtime
+  profiles: [processing]
+  user: "0:10001"
+  init: true
+  networks: [database]
+  volumes: [artifacts:/state]
+  tmpfs: ["/tmp:size=8m,mode=0700"]
+  shm_size: 8m
+  mem_limit: 192m
+  memswap_limit: 192m
+  cpus: 1.0
+  pids_limit: 64
+  stop_grace_period: 30s
+  depends_on:
+    db:
+      condition: service_healthy
+
 services:
   api:
+    <<: *runtime
     build: .
     environment:
-      UVIBE_ENVIRONMENT: ${UVIBE_ENVIRONMENT:-local}
-      UVIBE_LOG_LEVEL: ${UVIBE_LOG_LEVEL:-INFO}
+      <<: *settings
+      UVIBE_DATABASE_PASSWORD: ${UVIBE_API_PASSWORD:-}
     ports:
-      - "127.0.0.1:8000:8000"
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
+      - "127.0.0.1:${UVIBE_HTTP_PORT:-8000}:8000"
+    volumes: [artifacts:/state:ro]
+    networks: [default, database]
     healthcheck:
       test:
         - CMD
         - /app/.venv/bin/python
         - -c
-        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready', timeout=2).close()"
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready', timeout=3).close()"
+      interval: 5s
+      timeout: 4s
+      retries: 5
+    depends_on:
+      db:
+        condition: service_healthy
+
+  worker:
+    <<: *background
+    cap_add: [SETUID, SETGID, KILL]
+    environment:
+      <<: *settings
+      UVIBE_DATABASE_PASSWORD: ${UVIBE_WORKER_PASSWORD:-}
+    command: [/app/.venv/bin/python, -m, uvibe.bootstrap.worker]
+    healthcheck:
+      test: [CMD, /app/.venv/bin/python, -m, uvibe.bootstrap.worker, health]
       interval: 5s
       timeout: 3s
       retries: 5
+
+  maintenance:
+    <<: *background
+    environment:
+      <<: *settings
+      UVIBE_DATABASE_PASSWORD: ${UVIBE_MAINTENANCE_PASSWORD:-}
+    command: [/app/.venv/bin/python, -m, uvibe.bootstrap.maintenance, run]
+    healthcheck:
+      test: [CMD, /app/.venv/bin/python, -m, uvibe.bootstrap.maintenance, health]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  provision:
+    <<: *runtime
+    profiles: [setup]
+    networks: [database]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your local .env file}
+      UVIBE_MIGRATOR_PASSWORD: ${UVIBE_MIGRATOR_PASSWORD:-}
+      UVIBE_API_PASSWORD: ${UVIBE_API_PASSWORD:-}
+      UVIBE_WORKER_PASSWORD: ${UVIBE_WORKER_PASSWORD:-}
+      UVIBE_MAINTENANCE_PASSWORD: ${UVIBE_MAINTENANCE_PASSWORD:-}
+    command: [/app/.venv/bin/python, -m, uvibe.bootstrap.migrate, provision]
+
+  migrate:
+    <<: *runtime
+    profiles: [setup]
+    networks: [database]
+    environment:
+      UVIBE_DATABASE_PASSWORD: ${UVIBE_MIGRATOR_PASSWORD:-}
+    command: [/app/.venv/bin/python, -m, uvibe.bootstrap.migrate, migrate]
 
   db:
     image: postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
@@ -46,3 +126,4 @@ networks:
 
 volumes:
   pgdata:
+  artifacts:
