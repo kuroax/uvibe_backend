@@ -157,27 +157,42 @@ async def claim(ref: Dispatch, worker_id: int | None) -> UUID | None:
         return owner
 
 
-async def mutate(ref: Dispatch, owner: UUID, action: Mutation, payload: str = "") -> bool:
+async def owns(conn: psycopg.AsyncConnection, ref: Dispatch, owner: UUID) -> bool:
+    cursor = await conn.execute(
+        """SELECT 1 FROM lab_business.ownership_job AS j
+           JOIN lab_business.ownership_attempt AS a USING (job, generation)
+           WHERE j.job=%s AND j.generation=%s AND j.state='running'
+             AND a.queue_id=%s AND a.owner=%s AND a.state='running'""",
+        (ref.job, ref.generation, ref.queue_id, owner),
+    )
+    return await cursor.fetchone() is not None
+
+
+async def mutate(
+    ref: Dispatch,
+    owner: UUID,
+    action: Mutation,
+    payload: str = "",
+    *,
+    before_commit: Barrier | None = None,
+) -> bool:
     async with await transaction() as conn:
-        current = await job_state(conn, ref.job, lock=True)
-        if current.generation != ref.generation or current.state != "running":
+        await job_state(conn, ref.job, lock=True)
+        if not await owns(conn, ref, owner):
             return False
         updated = await conn.execute(
             """UPDATE lab_business.ownership_job AS j
                SET state=CASE WHEN %s='progress' THEN j.state ELSE %s END,
                    progress=CASE WHEN %s='progress' THEN j.progress+1 ELSE j.progress END,
                    result=CASE WHEN %s='succeeded' THEN %s ELSE NULL END
-               WHERE j.job=%s AND j.generation=%s AND j.state='running' AND EXISTS (
-                   SELECT 1 FROM lab_business.ownership_attempt AS a
-                   WHERE a.job=j.job AND a.generation=j.generation AND a.queue_id=%s
-                     AND a.owner=%s AND a.state='running'
-               )""",
-            (action, action, action, action, payload, ref.job, ref.generation, ref.queue_id, owner),
+               WHERE j.job=%s""",
+            (action, action, action, action, payload, ref.job),
         )
-        if updated.rowcount != 1:
-            return False
+        assert updated.rowcount == 1
         if action != "progress":
             await set_attempt_state(conn, ref, action)
+        if before_commit:
+            await before_commit()
         return True
 
 

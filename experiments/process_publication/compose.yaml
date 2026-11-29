@@ -1,0 +1,47 @@
+name: uvibe-process-lab
+
+x-worker: &worker
+  image: ${LAB_IMAGE:?}
+  platform: linux/arm64
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  cap_add: [SETUID, SETGID, KILL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: ["/tmp:size=8m,mode=0700"]
+  shm_size: 8m
+  mem_limit: 192m
+  memswap_limit: 192m
+  cpus: 1.0
+  pids_limit: 64
+  volumes: [files:/state]
+  environment:
+    LAB_RUNTIME_PASSWORD: ${LAB_RUNTIME_PASSWORD:?}
+  networks: [lab]
+
+services:
+  db:
+    image: postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    environment:
+      POSTGRES_DB: queue_lab
+      POSTGRES_USER: lab_admin
+      POSTGRES_PASSWORD: ${LAB_ADMIN_PASSWORD:?}
+    networks: [lab]
+    volumes: [scratch:/var/lib/postgresql]
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, lab_admin, -d, queue_lab]
+      interval: 1s
+      timeout: 2s
+      retries: 25
+  lab:
+    <<: *worker
+    entrypoint: [sleep, infinity]
+  boundary:
+    <<: *worker
+    entrypoint: [/lab/.venv/bin/python, -m, experiment, worker, boundary]
+networks:
+  lab:
+    internal: true
+volumes:
+  scratch:
+  files:
