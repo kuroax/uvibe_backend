@@ -142,7 +142,7 @@ def test_transactional_visibility_and_rollback() -> None:
     asyncio.run(run())
 
 
-def test_recovery_fences_cancel_retry_and_publication(tmp_path: Path) -> None:
+def test_recovery_fences_cancel_retry_and_publication() -> None:
     async def run() -> None:
         api_cfg, worker_cfg, maintenance_cfg = map(settings, ("api", "worker", "maintenance"))
         queue = Queue()
@@ -155,8 +155,8 @@ def test_recovery_fences_cancel_retry_and_publication(tmp_path: Path) -> None:
             api = job_store(api_pool, queue, api_cfg)
             worker = job_store(worker_pool, queue, worker_cfg)
             recovery = job_store(maintenance_pool, queue, maintenance_cfg)
-            storage = PrivateStorage(tmp_path)
-            coordinator = Maintenance(recovery, storage.cleanup)
+            storage = PrivateStorage(api_cfg.storage_root)
+            coordinator = Maintenance(recovery, storage)
             storage.initialize()
 
             async def dispatch(job_id: UUID) -> Dispatch:
@@ -212,6 +212,14 @@ def test_recovery_fences_cancel_retry_and_publication(tmp_path: Path) -> None:
             second_ref = await dispatch(job.id)
             assert second_ref.generation == 2
             assert second_ref.queue_id != old.dispatch.queue_id
+            async with recovery.transaction() as conn:
+                assert (
+                    await one(
+                        conn,
+                        "SELECT count(*) AS n FROM uvibe.attempts WHERE job_id=%s AND reserved",
+                        job.id,
+                    )
+                )["n"] == 2
             assert not await worker.renew(old)
             assert not await worker.fail(old, Failure.PROCESS, retryable=True)
             old_result = PreparedResult(Artifact(old.artifact_id, 1, "0" * 64), forbidden_install)
@@ -363,7 +371,7 @@ def test_database_controls_running_process(action: str, tmp_path: Path) -> None:
                         await conn.execute(
                             "UPDATE uvibe.jobs SET next_check_at = now() WHERE id = %s", (job.id,)
                         )
-                    coordinator = Maintenance(recovery, storage.cleanup)
+                    coordinator = Maintenance(recovery, storage)
                     assert await coordinator.recover_one()
                 changed.set()
 

@@ -24,10 +24,13 @@ class Settings(BaseSettings):
     database_password: SecretStr | None = None
     storage_root: Path = Path("/state")
     max_reserved_attempts: int = Field(default=128, ge=2, le=4096)
+    max_reserved_bytes: int = Field(default=16 * 1024**2, ge=128 * 1024, le=512 * 1024**2)
+    storage_headroom_bytes: int = Field(default=64 * 1024**2, ge=0, le=16 * 1024**3)
     max_attempts: int = Field(default=3, ge=1, le=5)
     lease_seconds: int = Field(default=20, ge=8, le=300)
     execution_seconds: int = Field(default=15, ge=1, le=120)
     retention_seconds: int = Field(default=3600, ge=0, le=604800)
+    artifact_availability_seconds: int = Field(default=86400, ge=1, le=365 * 86400)
 
     @model_validator(mode="after")
     def validate_runtime(self) -> Self:

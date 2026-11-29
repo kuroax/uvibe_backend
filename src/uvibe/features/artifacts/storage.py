@@ -6,25 +6,32 @@ import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from errno import ENOSPC
+from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, flock
 from pathlib import Path
 from typing import BinaryIO
 from uuid import UUID
 
 from uvibe.features.artifacts.application import (
     MAX_ARTIFACT_BYTES,
+    MAX_RESERVATIONS,
     Artifact,
+    ArtifactInUse,
     InvalidArtifact,
+    StorageSpace,
     chunks,
 )
 
 OPEN_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 OPEN_NEW = os.O_WRONLY | os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL
+OPEN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
-def sync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+@contextmanager
+def directory_fd(path: Path | str, parent: int | None = None) -> Iterator[int]:
+    fd = os.open(path, OPEN_DIRECTORY, dir_fd=parent)
     try:
-        os.fsync(fd)
+        yield fd
     finally:
         os.close(fd)
 
@@ -80,7 +87,30 @@ class PrivateStorage:
                 or (gid is not None and info.st_gid != gid)
             ):
                 raise PermissionError("unexpected private storage permissions")
-        sync_directory(self.root)
+        with directory_fd(self.root) as root:
+            with directory_fd("staging", root) as staging, directory_fd("objects", root) as objects:
+                if os.fstat(staging).st_dev != root_info.st_dev or (
+                    os.fstat(objects).st_dev != root_info.st_dev
+                ):
+                    raise OSError("staging and published storage must share a filesystem")
+            os.fsync(root)
+
+    def space(self) -> StorageSpace:
+        with directory_fd(self.root) as root:
+            volume = os.fstatvfs(root)
+            return StorageSpace(
+                volume.f_bavail * volume.f_frsize, volume.f_favail if volume.f_files else None
+            )
+
+    def require_space(self, size: int, entries: int, headroom: int) -> None:
+        if not self.space().can_allocate(headroom + size, entries):
+            raise OSError(ENOSPC, "storage headroom exhausted")
+
+    @contextmanager
+    def location(self, *, staged: bool) -> Iterator[int]:
+        with directory_fd(self.root) as root:
+            with directory_fd("staging" if staged else "objects", root) as parent:
+                yield parent
 
     def stage(self, artifact_id: UUID) -> Path:
         return self.staging / artifact_id.hex
@@ -90,33 +120,52 @@ class PrivateStorage:
 
     @contextmanager
     def output(self, artifact_id: UUID) -> Iterator[int]:
-        stage = self.stage(artifact_id)
-        stage.mkdir(mode=0o700, exist_ok=False)
-        fd = os.open(stage / "output", OPEN_NEW, 0o600)
-        try:
-            yield fd
-        finally:
-            os.close(fd)
+        with self.location(staged=True) as staging:
+            os.mkdir(artifact_id.hex, mode=0o700, dir_fd=staging)
+            with directory_fd(artifact_id.hex, staging) as stage:
+                fd = os.open("output", OPEN_NEW, 0o600, dir_fd=stage)
+                try:
+                    yield fd
+                finally:
+                    os.close(fd)
 
     def prepare(self, artifact: Artifact) -> None:
-        stage = self.stage(artifact.id)
-        with os.fdopen(os.open(stage / "output", OPEN_READ), "rb") as source:
-            with os.fdopen(os.open(stage / "verified", OPEN_NEW, 0o440), "wb") as target:
+        with self.location(staged=True) as staging, directory_fd(artifact.id.hex, staging) as stage:
+            with (
+                os.fdopen(os.open("output", OPEN_READ, dir_fd=stage), "rb") as source,
+                os.fdopen(os.open("verified", OPEN_NEW, 0o440, dir_fd=stage), "wb") as target,
+            ):
                 validate(source, artifact, target)
                 target.flush()
                 os.fsync(target.fileno())
+            os.fsync(stage)
+            os.fsync(staging)
 
     def install(self, artifact_id: UUID) -> None:
-        source = self.stage(artifact_id) / "verified"
-        if not stat.S_ISREG(source.lstat().st_mode):
-            raise InvalidArtifact
-        os.link(source, self.object_path(artifact_id), follow_symlinks=False)
-        sync_directory(self.objects)
+        with (
+            self.location(staged=True) as staging,
+            directory_fd(artifact_id.hex, staging) as stage,
+            self.location(staged=False) as objects,
+        ):
+            with os.fdopen(os.open("verified", OPEN_READ, dir_fd=stage), "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise InvalidArtifact
+                os.link(
+                    "verified",
+                    artifact_id.hex,
+                    src_dir_fd=stage,
+                    dst_dir_fd=objects,
+                    follow_symlinks=False,
+                )
+                os.fsync(source.fileno())
+            os.fsync(objects)
 
     def open_result(self, artifact: Artifact) -> BinaryIO:
         try:
-            reader = os.fdopen(os.open(self.object_path(artifact.id), OPEN_READ), "rb")
+            with self.location(staged=False) as objects:
+                reader = os.fdopen(os.open(artifact.id.hex, OPEN_READ, dir_fd=objects), "rb")
             try:
+                flock(reader.fileno(), LOCK_SH | LOCK_NB)
                 validate(reader, artifact)
                 reader.seek(0)
             except BaseException:
@@ -127,22 +176,79 @@ class PrivateStorage:
         return reader
 
     def cleanup(self, artifact_id: UUID, visible: bool) -> None:
-        stage = self.stage(artifact_id)
-        try:
-            fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            pass
-        else:
-            try:
+        with self.location(staged=True) as staging:
+            with missing_entry(), directory_fd(artifact_id.hex, staging) as stage:
                 for filename in ("output", "verified"):
-                    try:
-                        os.unlink(filename, dir_fd=fd)
-                    except FileNotFoundError:
-                        pass
-            finally:
-                os.close(fd)
-            stage.rmdir()
-            sync_directory(self.staging)
+                    with missing_entry():
+                        os.unlink(filename, dir_fd=stage)
+                os.fsync(stage)
+            with missing_entry():
+                os.rmdir(artifact_id.hex, dir_fd=staging)
+            os.fsync(staging)
         if not visible:
-            self.object_path(artifact_id).unlink(missing_ok=True)
-            sync_directory(self.objects)
+            self.delete(artifact_id)
+
+    def delete(self, artifact_id: UUID) -> None:
+        with self.location(staged=False) as objects:
+            with missing_entry():
+                with os.fdopen(os.open(artifact_id.hex, OPEN_READ, dir_fd=objects), "rb") as obj:
+                    info = os.fstat(obj.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise InvalidArtifact
+                    try:
+                        flock(obj.fileno(), LOCK_EX | LOCK_NB)
+                    except BlockingIOError as exc:
+                        raise ArtifactInUse from exc
+                    os.unlink(artifact_id.hex, dir_fd=objects)
+            # This also makes a prior interrupted unlink durable before releasing capacity.
+            os.fsync(objects)
+
+    def has_entry(self, artifact_id: UUID, *, staged: bool) -> bool:
+        with self.location(staged=staged) as parent, missing_entry():
+            os.stat(artifact_id.hex, dir_fd=parent, follow_symlinks=False)
+            return True
+        return False
+
+    def inventory(self) -> tuple[set[UUID], set[UUID]]:
+        staged: set[UUID] = set()
+        objects: set[UUID] = set()
+        for is_stage, ids in ((True, staged), (False, objects)):
+            with self.location(staged=is_stage) as parent, os.scandir(parent) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= MAX_RESERVATIONS:
+                        raise InvalidArtifact
+                    with missing_entry():
+                        ids.add(self.inventory_entry(entry, parent, staged=is_stage))
+        return staged, objects
+
+    def inventory_entry(self, entry: os.DirEntry[str], parent: int, *, staged: bool) -> UUID:
+        try:
+            artifact_id = UUID(hex=entry.name)
+        except ValueError as exc:
+            raise InvalidArtifact from exc
+        if artifact_id.hex != entry.name:
+            raise InvalidArtifact
+        if staged:
+            with directory_fd(entry.name, parent) as stage, os.scandir(stage) as children:
+                for child in children:
+                    with missing_entry():
+                        if child.name not in {"output", "verified"}:
+                            raise InvalidArtifact
+                        self.check_inventory_file(child)
+        else:
+            self.check_inventory_file(entry)
+        return artifact_id
+
+    @staticmethod
+    def check_inventory_file(entry: os.DirEntry[str]) -> None:
+        info = entry.stat(follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_ARTIFACT_BYTES:
+            raise InvalidArtifact
+
+
+@contextmanager
+def missing_entry() -> Iterator[None]:
+    try:
+        yield
+    except FileNotFoundError:
+        pass

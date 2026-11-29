@@ -34,6 +34,7 @@ class Job:
     updated_at: datetime
     failure: Failure | None
     artifact: Artifact | None
+    result_available: bool
 
 
 @dataclass(frozen=True)

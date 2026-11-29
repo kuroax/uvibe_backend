@@ -8,6 +8,7 @@ from pathlib import Path
 from psycopg_pool import AsyncConnectionPool
 
 from uvibe.config import Settings
+from uvibe.features.artifacts.storage import PrivateStorage
 from uvibe.features.conversions.application import DatabaseUnavailable
 from uvibe.features.conversions.persistence import PostgresJobs, one
 from uvibe.infrastructure.database.connections import translate_database_error
@@ -25,6 +26,10 @@ def job_store(pool: AsyncConnectionPool, queue: Queue, settings: Settings) -> Po
         settings.max_reserved_attempts,
         settings.lease_seconds,
         settings.retention_seconds,
+        settings.artifact_availability_seconds,
+        settings.max_reserved_bytes,
+        settings.storage_headroom_bytes,
+        PrivateStorage(settings.storage_root).space,
     )
 
 

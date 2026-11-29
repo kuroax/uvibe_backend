@@ -55,7 +55,7 @@ async def run(settings: Settings) -> None:
         await pool.wait(timeout=5)
         conversion = ExecuteConversion(
             job_store(pool, queue, settings),
-            TrustedProcessor(storage, settings.execution_seconds),
+            TrustedProcessor(storage, settings.execution_seconds, settings.storage_headroom_bytes),
             boundary,
         )
         logger.info("worker_started", extra={"boundary_id": boundary})

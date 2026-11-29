@@ -59,14 +59,21 @@ def provision() -> None:
             )
 
 
-def migrate() -> None:
+def migration_scripts() -> tuple[tuple[str, str, str], ...]:
     business = files("uvibe.infrastructure.database").joinpath("001_jobs.sql").read_text()
     queue = files("procrastinate").joinpath("sql", "schema.sql").read_text()
     grants = files("uvibe.infrastructure.database").joinpath("001_grants.sql").read_text()
-    migrations = (
+    lifecycle = (
+        files("uvibe.infrastructure.database").joinpath("002_artifact_lifecycle.sql").read_text()
+    )
+    return (
         ("queue", QUEUE_VERSION, queue),
         ("business", "001", business + "\n" + grants),
+        ("business", "002", lifecycle),
     )
+
+
+def migrate() -> None:
     with psycopg.connect(conninfo(Settings(), "uvibe_migrator")) as conn:
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (MIGRATION_LOCK,))
         conn.execute("SET LOCAL statement_timeout = '30s'")
@@ -80,7 +87,7 @@ def migrate() -> None:
                 PRIMARY KEY (component, version)
             )
         """)
-        for component, version, script in migrations:
+        for component, version, script in migration_scripts():
             checksum = hashlib.sha256(script.encode()).hexdigest()
             current = conn.execute(
                 "SELECT checksum FROM uvibe_meta.migrations WHERE component = %s AND version = %s",

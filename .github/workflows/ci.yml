@@ -41,7 +41,7 @@ jobs:
         run: |
           docker buildx build --load --tag uvibe-durable-check:local .
           docker buildx build --load --target verification --tag uvibe-durable-tests:local .
-      - name: Verify PostgreSQL and container integration
+      - name: Verify durable processing and artifact storage on PostgreSQL and Docker
         env:
           UVIBE_CONTAINER_TESTS: "1"
         run: uv run --locked pytest -s tests/integration/test_durable_containers.py

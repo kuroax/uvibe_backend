@@ -1,7 +1,6 @@
 """Bounded recovery and reconciliation of durable conversion attempts."""
 
 import logging
-from collections.abc import Callable
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any
@@ -9,6 +8,15 @@ from uuid import UUID
 
 from psycopg import AsyncConnection
 
+from uvibe.features.artifacts.application import (
+    ATTEMPT_BYTES,
+    MAX_ARTIFACT_BYTES,
+    MAX_RESERVATIONS,
+    Artifact,
+    ArtifactInUse,
+    InvalidArtifact,
+    StorageMaintenance,
+)
 from uvibe.features.conversions.domain import Failure, State, recovery_reason
 from uvibe.features.conversions.persistence import (
     PostgresJobs,
@@ -21,14 +29,13 @@ from uvibe.features.conversions.persistence import (
 from uvibe.infrastructure.queue import DispatchConflict
 
 logger = logging.getLogger(__name__)
-Cleanup = Callable[[UUID, bool], None]
 BATCH_SIZE = 16
 
 
 @dataclass
 class Maintenance:
     store: PostgresJobs
-    cleanup: Cleanup
+    storage: StorageMaintenance
 
     async def recover_one(self) -> bool:
         async with self.store.transaction() as conn:
@@ -62,6 +69,8 @@ class Maintenance:
                 return True
 
             budget_available = current.generation < row["attempt_limit"]
+            if budget_available:
+                await self.store.lock_admission(conn)
             if budget_available and await self.store.has_capacity(conn):
                 generation = current.generation + 1
                 try:
@@ -171,8 +180,7 @@ class Maintenance:
             row = await one(
                 conn,
                 """
-                SELECT a.dispatch_id, a.artifact_id, a.job_id, a.generation, a.token,
-                       a.exited_at, j.artifact_id = a.artifact_id AS visible
+                SELECT a.dispatch_id, a.job_id
                 FROM uvibe.attempts a JOIN uvibe.jobs j ON j.id = a.job_id
                 WHERE a.cleanup_at <= statement_timestamp() AND a.outcome IS NOT NULL
                   AND ((a.generation <> j.generation) OR j.state NOT IN ('queued', 'running'))
@@ -181,25 +189,32 @@ class Maintenance:
             )
             if row is None:
                 return False
-            # Re-read under lock. The exit receipt is monotonic and cleanup is idempotent.
-            current = await lock_job(conn, row["job_id"])
-            if current is None:
-                raise RuntimeError("conversion row missing")
-            if current["generation"] == row["generation"] and current["state"] in {
-                State.QUEUED,
-                State.RUNNING,
-            }:
+            # The discovery snapshot can predate the job lock.
+            row = await one(
+                conn,
+                """
+                SELECT a.*, COALESCE(j.artifact_id = a.artifact_id, false) AS visible
+                FROM uvibe.attempts a JOIN uvibe.jobs j ON j.id = a.job_id
+                WHERE a.dispatch_id = %s AND a.reserved AND a.outcome IS NOT NULL
+                  AND a.cleanup_at <= clock_timestamp()
+                  AND (a.generation <> j.generation OR j.state NOT IN ('queued', 'running'))
+                """,
+                row["dispatch_id"],
+            )
+            if row is None:
                 return True
             delay = None
             event = "artifact_reconciled"
-            visible = current["artifact_id"] == row["artifact_id"]
+            visible = row["visible"]
+            storage_errno = None
             if row["token"] is not None and row["exited_at"] is None:
                 event, delay = "execution_exit_unconfirmed", 60
             else:
                 try:
-                    self.cleanup(row["artifact_id"], visible)
-                except OSError:
+                    self.storage.cleanup(row["artifact_id"], visible)
+                except (OSError, InvalidArtifact, ArtifactInUse) as exc:
                     event, delay = "artifact_cleanup_failed", 60
+                    storage_errno = exc.errno if isinstance(exc, OSError) else None
             await conn.execute(
                 """UPDATE uvibe.attempts SET
                     cleanup_at = clock_timestamp() + make_interval(secs => %s::double precision),
@@ -209,12 +224,234 @@ class Maintenance:
         logger.log(
             logging.INFO if delay is None else logging.WARNING,
             event,
-            extra={"job_id": row["job_id"], "generation": row["generation"]},
+            extra={
+                "job_id": row["job_id"],
+                "generation": row["generation"],
+                "artifact_id": row["artifact_id"],
+                "released_bytes": (MAX_ARTIFACT_BYTES if visible else ATTEMPT_BYTES)
+                if delay is None
+                else 0,
+                "storage_errno": storage_errno,
+            },
         )
         return True
 
+    async def delete_artifact_one(self) -> bool:
+        async with self.store.transaction() as conn:
+            candidate = await one(
+                conn,
+                """
+                SELECT a.id FROM uvibe.artifacts a JOIN uvibe.jobs j ON j.id = a.job_id
+                WHERE a.delete_check_at <= statement_timestamp()
+                ORDER BY a.delete_check_at, a.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+                """,
+            )
+            if candidate is None:
+                return False
+            row = await one(
+                conn,
+                """
+                SELECT a.*, t.dispatch_id, t.reserved, t.exited_at, t.cleanup_at,
+                       t.outcome, (j.artifact_id = a.id AND j.state = 'succeeded'
+                                   AND j.generation = a.generation) AS referenced
+                FROM uvibe.artifacts a JOIN uvibe.jobs j ON j.id = a.job_id
+                JOIN uvibe.attempts t
+                  ON (t.job_id, t.generation, t.artifact_id) = (a.job_id, a.generation, a.id)
+                WHERE a.id = %s AND a.delete_check_at <= clock_timestamp()
+                """,
+                candidate["id"],
+            )
+            if row is None:
+                return True
+            delay = None
+            event = "artifact_deletion_completed"
+            released = 0
+            storage_errno = None
+            if not row["referenced"] or not row["reserved"] or row["outcome"] != "succeeded":
+                event, delay = "artifact_deletion_inconsistent", 60
+                await conn.execute("UPDATE uvibe.storage_accounting SET consistent = false")
+            elif row["cleanup_at"] is not None or row["exited_at"] is None:
+                event, delay = "artifact_deletion_waiting_for_cleanup", 5
+            else:
+                try:
+                    if row["deletion_started_at"] is None:
+                        with self.storage.open_result(
+                            Artifact(row["id"], row["size"], row["sha256"])
+                        ):
+                            pass
+                        await conn.execute(
+                            """UPDATE uvibe.artifacts SET
+                                   deletion_started_at = GREATEST(expires_at, clock_timestamp())
+                               WHERE id = %s""",
+                            (row["id"],),
+                        )
+                        event = "artifact_expired_deletion_authorized"
+                    else:
+                        self.storage.delete(row["id"])
+                        await conn.execute(
+                            """UPDATE uvibe.artifacts SET delete_check_at = NULL,
+                                   deleted_at = GREATEST(deletion_started_at, clock_timestamp())
+                               WHERE id = %s""",
+                            (row["id"],),
+                        )
+                        await conn.execute(
+                            "UPDATE uvibe.attempts SET reserved = false WHERE dispatch_id = %s",
+                            (row["dispatch_id"],),
+                        )
+                        released = MAX_ARTIFACT_BYTES
+                except ArtifactInUse:
+                    event, delay = "artifact_deletion_waiting_for_readers", 5
+                except (OSError, InvalidArtifact) as exc:
+                    event = (
+                        "expired_artifact_integrity_failure"
+                        if row["deletion_started_at"] is None
+                        else "artifact_deletion_failed"
+                    )
+                    delay = 60
+                    storage_errno = exc.errno if isinstance(exc, OSError) else None
+            if delay is not None:
+                await conn.execute(
+                    """UPDATE uvibe.artifacts SET delete_check_at =
+                           GREATEST(expires_at, clock_timestamp() + make_interval(secs => %s))
+                       WHERE id = %s""",
+                    (delay, row["id"]),
+                )
+        logger.log(
+            logging.INFO if delay is None else logging.WARNING,
+            event,
+            extra={
+                "job_id": row["job_id"],
+                "generation": row["generation"],
+                "artifact_id": row["id"],
+                "artifact_bytes": row["size"],
+                "expires_at": row["expires_at"],
+                "released_bytes": released,
+                "storage_errno": storage_errno,
+            },
+        )
+        return True
+
+    async def reconcile_accounting(self) -> None:
+        async with self.store.transaction() as conn:
+            if (
+                await one(
+                    conn,
+                    """
+                SELECT singleton FROM uvibe.storage_accounting
+                WHERE checked_at IS NULL
+                   OR checked_at <= statement_timestamp() - interval '30 seconds'
+                FOR UPDATE SKIP LOCKED
+                """,
+                )
+                is None
+            ):
+                return
+            artifact_id = None
+            try:
+                staged, objects = self.storage.inventory()
+                cursor = await conn.execute(
+                    """
+                    SELECT artifact_id, outcome = 'succeeded' AND cleanup_at IS NULL AS settled
+                    FROM uvibe.attempts WHERE reserved AND artifact_id = ANY(%s::uuid[])
+                    """,
+                    (list(staged | objects),),
+                )
+                tracked = dict(await cursor.fetchall())
+                # An entry observed just before legitimate cleanup might have disappeared.
+                artifact_id = next(
+                    (
+                        a
+                        for a in staged
+                        if (a not in tracked or tracked[a])
+                        and self.storage.has_entry(a, staged=True)
+                    ),
+                    None,
+                )
+                if artifact_id is None:
+                    artifact_id = next(
+                        (
+                            a
+                            for a in objects - tracked.keys()
+                            if self.storage.has_entry(a, staged=False)
+                        ),
+                        None,
+                    )
+                consistent = artifact_id is None
+                if consistent:
+                    consistent, artifact_id = await self.check_references(conn, objects)
+            except InvalidArtifact, OSError:
+                consistent = False
+            backlog = await one(
+                conn,
+                """
+                SELECT count(*) AS due FROM (
+                    SELECT 1 FROM uvibe.artifacts WHERE delete_check_at <= statement_timestamp()
+                    LIMIT 17
+                ) AS bounded
+                """,
+            )
+            await conn.execute(
+                """UPDATE uvibe.storage_accounting SET consistent = %s,
+                       checked_at = clock_timestamp() WHERE singleton""",
+                (consistent,),
+            )
+        logger.log(
+            logging.INFO if consistent else logging.ERROR,
+            "storage_accounting_checked" if consistent else "storage_accounting_inconsistent",
+            extra={"cleanup_backlog": backlog["due"] if backlog else 0, "artifact_id": artifact_id},
+        )
+
+    async def check_references(
+        self, conn: AsyncConnection[Any], objects: set[UUID]
+    ) -> tuple[bool, UUID | None]:
+        cursor = await conn.execute(
+            """
+            SELECT a.id, a.deletion_started_at,
+                   t.reserved AND t.outcome = 'succeeded' AND
+                   (j.artifact_id = a.id AND j.generation = a.generation AND j.state = 'succeeded')
+            FROM (
+                SELECT id, job_id, generation, deletion_started_at
+                FROM uvibe.artifacts WHERE deleted_at IS NULL ORDER BY id LIMIT %s
+            ) AS a
+            JOIN uvibe.attempts t ON (t.job_id, t.generation, t.artifact_id)
+                                  = (a.job_id, a.generation, a.id)
+            JOIN uvibe.jobs j ON j.id = a.job_id
+            """,
+            (MAX_RESERVATIONS + 1,),
+        )
+        rows = await cursor.fetchall()
+        if len(rows) > MAX_RESERVATIONS:
+            return False, None
+        missing = []
+        for artifact_id, started, tracked in rows:
+            if not tracked:
+                return False, artifact_id
+            if (
+                started is None
+                and artifact_id not in objects
+                and not self.storage.has_entry(artifact_id, staged=False)
+            ):
+                missing.append(artifact_id)
+        if missing:
+            # A newly authorized deletion may have unlinked after the reference query.
+            unexplained = await one(
+                conn,
+                """SELECT id FROM uvibe.artifacts
+                   WHERE id = ANY(%s::uuid[]) AND deletion_started_at IS NULL LIMIT 1""",
+                missing,
+            )
+            if unexplained is not None:
+                return False, unexplained["id"]
+        return True, None
+
     async def pass_once(self) -> None:
-        for operation in (self.recover_one, self.reconcile_queue_one, self.reconcile_artifact_one):
+        await self.reconcile_accounting()
+        for operation in (
+            self.recover_one,
+            self.reconcile_queue_one,
+            self.reconcile_artifact_one,
+            self.delete_artifact_one,
+        ):
             deadline = monotonic() + 4
             for _ in range(BATCH_SIZE):
                 if monotonic() >= deadline or not await operation():

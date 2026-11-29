@@ -41,3 +41,12 @@ def test_invalid_configuration_omits_raw_input(
 
     assert error.value.errors(include_input=False)[0]["loc"] == (field,)
     assert invalid_value not in str(error.value)
+
+
+@pytest.mark.parametrize("seconds", ["0", "31536001"])
+def test_artifact_availability_requires_bounded_positive_seconds(
+    monkeypatch: pytest.MonkeyPatch, seconds: str
+) -> None:
+    monkeypatch.setenv("UVIBE_ARTIFACT_AVAILABILITY_SECONDS", seconds)
+    with pytest.raises(ValidationError, match="artifact_availability_seconds"):
+        Settings()

@@ -1,6 +1,7 @@
 """PostgreSQL transactions for conversion jobs and their authorized attempts."""
 
-from collections.abc import AsyncIterator
+import logging
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -10,11 +11,20 @@ from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
 
-from uvibe.features.artifacts.application import Artifact
+from uvibe.features.artifacts.application import (
+    ATTEMPT_BYTES,
+    MAX_ARTIFACT_BYTES,
+    Artifact,
+    StorageSpace,
+)
 from uvibe.features.conversions.application import (
     CapacityExceeded,
+    Download,
     IdempotencyConflict,
+    OpenArtifact,
     PreparedResult,
+    ResultExpired,
+    ResultPending,
 )
 from uvibe.features.conversions.domain import Attempt, Dispatch, Failure, Job, State
 from uvibe.infrastructure.database.connections import translate_database_error
@@ -22,6 +32,7 @@ from uvibe.infrastructure.queue import Queue
 
 # Admission decisions are serialized across all producers of reservations.
 ADMISSION_LOCK = 8391045576241001
+logger = logging.getLogger(__name__)
 
 
 def as_dispatch(row: DictRow) -> Dispatch:
@@ -34,7 +45,13 @@ def as_job(row: DictRow) -> Job:
         artifact = Artifact(row["artifact_id"], row["size"], row["sha256"])
     failure = Failure(row["failure"]) if row["failure"] else None
     return Job(
-        row["id"], State(row["state"]), row["created_at"], row["updated_at"], failure, artifact
+        row["id"],
+        State(row["state"]),
+        row["created_at"],
+        row["updated_at"],
+        failure,
+        artifact,
+        row.get("result_available", False),
     )
 
 
@@ -80,7 +97,8 @@ async def close_attempt(
     await conn.execute(
         """UPDATE uvibe.attempts SET outcome = %s, failure = COALESCE(%s, failure),
             reconcile_at = clock_timestamp(),
-            cleanup_at = clock_timestamp() + make_interval(secs => %s)
+            cleanup_at = CASE WHEN reserved
+                 THEN clock_timestamp() + make_interval(secs => %s) END
             WHERE (job_id, generation, dispatch_id) = (%s, %s, %s)""",
         (
             outcome,
@@ -119,16 +137,64 @@ class PostgresJobs:
     max_reserved: int
     lease_seconds: int
     retention_seconds: int
+    artifact_availability_seconds: int
+    max_reserved_bytes: int
+    storage_headroom_bytes: int
+    storage_space: Callable[[], StorageSpace]
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[AsyncConnection[Any]]:
         async with translate_database_error(), self.pool.connection() as conn, conn.transaction():
             yield conn
 
-    async def has_capacity(self, conn: AsyncConnection[Any]) -> bool:
+    async def lock_admission(self, conn: AsyncConnection[Any]) -> None:
         await conn.execute("SELECT pg_advisory_xact_lock(%s)", (ADMISSION_LOCK,))
-        row = await one(conn, "SELECT count(*) AS used FROM uvibe.attempts WHERE reserved")
-        return row is not None and row["used"] < self.max_reserved
+
+    async def has_capacity(self, conn: AsyncConnection[Any]) -> bool:
+        # The caller holds the admission lock until the new reservation is committed.
+        row = await one(
+            conn,
+            """
+            SELECT count(*) AS used,
+                   count(*) FILTER (WHERE outcome IS DISTINCT FROM 'succeeded'
+                                     OR cleanup_at IS NOT NULL) AS working,
+                   (SELECT consistent FROM uvibe.storage_accounting) AS consistent
+            FROM uvibe.attempts WHERE reserved
+            """,
+        )
+        if row is None:
+            return False
+        used, working = row["used"], row["working"]
+        reserved_bytes = working * ATTEMPT_BYTES + (used - working) * MAX_ARTIFACT_BYTES
+        available_bytes = None
+        if not row["consistent"]:
+            outcome = "accounting_inconsistent"
+        elif used >= self.max_reserved or reserved_bytes + ATTEMPT_BYTES > self.max_reserved_bytes:
+            outcome = "logical_capacity"
+        else:
+            try:
+                space = self.storage_space()
+                available_bytes = space.available_bytes
+                needed = self.storage_headroom_bytes + (working + 1) * ATTEMPT_BYTES
+                outcome = (
+                    "admitted"
+                    if space.can_allocate(needed, 16 + (working + 1) * 4)
+                    else "filesystem_capacity"
+                )
+            except OSError:
+                outcome = "filesystem_unavailable"
+        logger.log(
+            logging.INFO if outcome == "admitted" else logging.WARNING,
+            "storage_admission",
+            extra={
+                "outcome": outcome,
+                "reserved_attempts": used,
+                "reserved_bytes": reserved_bytes,
+                "requested_bytes": ATTEMPT_BYTES,
+                "available_bytes": available_bytes,
+            },
+        )
+        return outcome == "admitted"
 
     async def dispatch(self, conn: AsyncConnection[Any], job_id: UUID, generation: int) -> None:
         queue_id = await self.queue.defer(conn, job_id, generation)
@@ -140,13 +206,13 @@ class PostgresJobs:
 
     async def submit(self, key: str, repetitions: int) -> Job:
         async with self.transaction() as conn:
-            admissible = await self.has_capacity(conn)
+            await self.lock_admission(conn)
             existing = await self.fetch_job(conn, key=key)
             if existing is not None:
                 if existing["repetitions"] != repetitions:
                     raise IdempotencyConflict
                 return as_job(existing)
-            if not admissible:
+            if not await self.has_capacity(conn):
                 raise CapacityExceeded
             job_id = uuid4()
             row = await one(
@@ -170,7 +236,10 @@ class PostgresJobs:
     ) -> DictRow | None:
         return await one(
             conn,
-            """SELECT j.*, a.size, a.sha256 FROM uvibe.jobs j
+            """SELECT j.*, a.size, a.sha256, CASE WHEN a.id IS NULL THEN false
+                      ELSE a.deletion_started_at IS NULL AND
+                           (a.expires_at IS NULL OR a.expires_at > clock_timestamp())
+                   END AS result_available FROM uvibe.jobs j
                LEFT JOIN uvibe.artifacts a ON j.artifact_id = a.id
                WHERE j.id = %s OR j.idempotency_key = %s""",
             job_id,
@@ -181,6 +250,34 @@ class PostgresJobs:
         async with self.transaction() as conn:
             row = await self.fetch_job(conn, job_id=job_id)
             return as_job(row) if row is not None else None
+
+    async def open_result(self, job_id: UUID, opener: OpenArtifact) -> Download | None:
+        download = None
+        try:
+            async with self.transaction() as conn:
+                visible = await self.fetch_job(conn, job_id=job_id)
+                if visible is None:
+                    return None
+                # A publisher may still hold the job lock. Pending results need no read authority.
+                if visible["artifact_id"] is None:
+                    raise ResultPending
+                if not visible["result_available"]:
+                    raise ResultExpired
+                await conn.execute("SELECT id FROM uvibe.jobs WHERE id = %s FOR SHARE", (job_id,))
+                row = await self.fetch_job(conn, job_id=job_id)
+                if row is None:
+                    raise RuntimeError("locked conversion row missing")
+                job = as_job(row)
+                if job.artifact is None:
+                    raise RuntimeError("committed result reference missing")
+                if not job.result_available:
+                    raise ResultExpired
+                download = Download(job.artifact, opener(job.artifact))
+        except BaseException:
+            if download is not None:
+                download.stream.close()
+            raise
+        return download
 
     async def cancel(self, job_id: UUID) -> Job | None:
         async with self.transaction() as conn:
@@ -256,14 +353,21 @@ class PostgresJobs:
                 raise ValueError("artifact identity differs from reserved identity")
             result.install()
             await conn.execute(
-                """INSERT INTO uvibe.artifacts (id, job_id, generation, size, sha256)
-                   VALUES (%s, %s, %s, %s, %s)""",
+                """INSERT INTO uvibe.artifacts
+                       (id, job_id, generation, size, sha256,
+                        published_at, expires_at, delete_check_at)
+                   SELECT %s, %s, %s, %s, %s, published_at, expires_at, expires_at
+                   FROM (
+                       SELECT published_at, published_at + make_interval(secs => %s) AS expires_at
+                       FROM (SELECT clock_timestamp() AS published_at) AS publication
+                   ) AS retention""",
                 (
                     result.metadata.id,
                     attempt.dispatch.job_id,
                     attempt.dispatch.generation,
                     result.metadata.size,
                     result.metadata.sha256,
+                    self.artifact_availability_seconds,
                 ),
             )
             await close_attempt(conn, attempt.dispatch, State.SUCCEEDED, self.retention_seconds)
@@ -299,6 +403,7 @@ class PostgresJobs:
                     AND has_table_privilege('uvibe.jobs', 'INSERT')
                     AND has_table_privilege('uvibe.attempts', 'INSERT')
                     AND has_table_privilege('uvibe.artifacts', 'SELECT')
+                    AND has_table_privilege('uvibe.storage_accounting', 'SELECT')
                     AND has_table_privilege('uvibe_queue.procrastinate_jobs', 'INSERT')
                     AND has_table_privilege('uvibe_queue.procrastinate_events', 'INSERT')
                     AND has_sequence_privilege('uvibe_queue.procrastinate_jobs_id_seq', 'USAGE')

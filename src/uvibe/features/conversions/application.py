@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Protocol
+from typing import BinaryIO, Protocol
 from uuid import UUID
 
 from uvibe.features.artifacts.application import Artifact, InvalidArtifact
@@ -12,6 +12,7 @@ from uvibe.features.conversions.domain import Attempt, Dispatch, Failure, Job
 logger = logging.getLogger(__name__)
 Checkpoint = Callable[[], Awaitable[bool]]
 Install = Callable[[], None]
+OpenArtifact = Callable[[Artifact], BinaryIO]
 
 
 class IdempotencyConflict(Exception):
@@ -24,6 +25,20 @@ class CapacityExceeded(Exception):
 
 class DatabaseUnavailable(Exception):
     pass
+
+
+class ResultPending(Exception):
+    pass
+
+
+class ResultExpired(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Download:
+    artifact: Artifact
+    stream: BinaryIO
 
 
 @dataclass(frozen=True)
@@ -40,6 +55,7 @@ class ProcessingFailed(Exception):
 class JobStore(Protocol):
     async def submit(self, key: str, repetitions: int) -> Job: ...
     async def get(self, job_id: UUID) -> Job | None: ...
+    async def open_result(self, job_id: UUID, opener: OpenArtifact) -> Download | None: ...
     async def cancel(self, job_id: UUID) -> Job | None: ...
     async def claim(self, dispatch: Dispatch, boundary: UUID) -> Attempt | None: ...
     async def renew(self, attempt: Attempt) -> bool: ...
@@ -65,6 +81,9 @@ class Conversions:
     async def cancel(self, job_id: UUID) -> Job | None:
         return await self.store.cancel(job_id)
 
+    async def result(self, job_id: UUID, opener: OpenArtifact) -> Download | None:
+        return await self.store.open_result(job_id, opener)
+
 
 @dataclass
 class ExecuteConversion:
@@ -88,7 +107,12 @@ class ExecuteConversion:
             if result is not None:
                 applied = await self.store.publish(attempt, result)
                 logger.info(
-                    "publication_committed" if applied else "publication_revoked", extra=fields
+                    "publication_committed" if applied else "publication_revoked",
+                    extra={
+                        **fields,
+                        "artifact_id": result.metadata.id,
+                        "artifact_bytes": result.metadata.size,
+                    },
                 )
         except (InvalidArtifact, OSError, ProcessingFailed) as exc:
             match exc:
@@ -103,7 +127,12 @@ class ExecuteConversion:
             )
             logger.warning(
                 "attempt_failed" if applied else "failure_revoked",
-                extra={**fields, "outcome": failure},
+                extra={
+                    **fields,
+                    "artifact_id": attempt.artifact_id,
+                    "outcome": failure,
+                    "storage_errno": exc.errno if isinstance(exc, OSError) else None,
+                },
             )
         except DatabaseUnavailable:
             logger.warning("attempt_database_unavailable", extra=fields)

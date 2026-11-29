@@ -25,7 +25,7 @@ async def run(settings: Settings, action: str, boundary: UUID | None) -> None:
     storage.initialize()
     queue = Queue()
     async with database(settings, "uvibe_maintenance") as pool, queue.app.open_async(pool=pool):
-        coordinator = Maintenance(job_store(pool, queue, settings), storage.cleanup)
+        coordinator = Maintenance(job_store(pool, queue, settings), storage)
         if action == "record-exit" and boundary is not None:
             count = await coordinator.record_boundary_exit(boundary)
             logger.info(

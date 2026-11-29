@@ -167,8 +167,24 @@ def project(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Project]:
         assert sandbox.http("/health/ready")[0] == 503
         sandbox.compose("run", "--rm", "--no-deps", "provision")
         applied = sandbox.compose("run", "--rm", "--no-deps", "migrate")
-        assert applied.splitlines() == ["Applied queue 3.12.0", "Applied business 001"]
+        assert applied.splitlines() == [
+            "Applied queue 3.12.0",
+            "Applied business 001",
+            "Applied business 002",
+        ]
         eventually(lambda: sandbox.http("/health/ready")[0], lambda code: code == 200)
+        code, data = sandbox.http("/conversions", method="POST", key="pending-storage-audit")
+        assert code == 503 and json.loads(data)["detail"] == "Local conversion capacity unavailable"
+        sandbox.compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "maintenance",
+            PYTHON,
+            "-m",
+            "uvibe.bootstrap.maintenance",
+            "once",
+        )
         yield sandbox
     finally:
         try:
@@ -221,6 +237,50 @@ def test_durable_http_and_permissions(project: Project) -> None:
     project.compose("up", "--no-build", "-d", "--wait", "db")
     eventually(lambda: project.http("/health/ready")[0], lambda value: value == 200)
     assert project.http(f"{path}/result") == (200, BLOCK * 3)
+    assert (
+        project.sql("SHOW fsync; SHOW synchronous_commit; SHOW full_page_writes;") == "on\non\non"
+    )
+    services = ("worker", "api", "maintenance")
+    previous = {service: project.identifier(service) for service in services}
+    project.compose("up", "--no-build", "-d", "--wait", "--force-recreate", *services)
+    assert all(project.identifier(service) != container for service, container in previous.items())
+    assert project.http(f"{path}/result") == (200, BLOCK * 3)
+    volume = project.docker("volume", "inspect", f"{project.name}_artifacts")
+    volume_spec = json.loads(volume)[0]
+    assert volume_spec["Driver"] == "local" and not volume_spec["Options"]
+    topology = project.compose(
+        "exec",
+        "-T",
+        "worker",
+        "sh",
+        "-ec",
+        """awk '$5=="/state" {print $5,$6,$(NF-2),$NF}' /proc/self/mountinfo
+           stat -f -c '%T %S %b %a %c %d' /state""",
+    )
+    print(f"Artifact mount and capacity probe\n{topology}")
+    project.compose("stop", "worker", "maintenance")
+    object_path = f"/state/objects/{UUID(artifact).hex}"
+    project.compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "--entrypoint",
+        "mv",
+        "worker",
+        object_path,
+        object_path + ".held",
+    )
+    assert project.http(f"{path}/result") == (503, b'{"detail":"Committed result unavailable"}')
+    project.compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "--entrypoint",
+        "mv",
+        "worker",
+        object_path + ".held",
+        object_path,
+    )
     # Inject corruption after the result was consumed, limited to the disposable volume.
     project.compose(
         "run",
@@ -231,13 +291,83 @@ def test_durable_http_and_permissions(project: Project) -> None:
         "worker",
         "-ec",
         f"chmod 640 /state/objects/{UUID(artifact).hex}; "
-        f"printf invalid > /state/objects/{UUID(artifact).hex}",
+        f"printf X | dd of=/state/objects/{UUID(artifact).hex} "
+        "bs=1 count=1 conv=notrunc status=none",
     )
     assert project.http(f"{path}/result")[0] == 503
     queued = project.submit("cancel-queued")
     for _ in range(2):
         status, data = project.http(f"/conversions/{queued}/cancel", method="POST")
         assert status == 200 and json.loads(data)["state"] == "cancelled"
+
+
+def test_http_expiration_preserves_conversion_history(project: Project) -> None:
+    project.compose("up", "--no-build", "-d", "--wait", "worker", "maintenance")
+    job = project.submit("lifecycle-http")
+    path = f"/conversions/{job}"
+    assert eventually(lambda: project.state(job), lambda value: value == "succeeded") == "succeeded"
+    assert project.http(f"{path}/result") == (200, BLOCK * 3)
+    before = json.loads(project.http(path)[1])
+    project.compose("stop", "worker", "maintenance")
+    project.sql(f"""
+        UPDATE uvibe.artifacts SET published_at = clock_timestamp() - interval '2 hours',
+            expires_at = clock_timestamp() - interval '1 hour',
+            delete_check_at = clock_timestamp() - interval '1 hour' + interval '1 second'
+        WHERE job_id = '{job}';
+    """)
+    assert project.http(f"{path}/result")[0] == 410
+    assert json.loads(project.http(path)[1]) == before | {"result_url": None}
+    project.compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "maintenance",
+        PYTHON,
+        "-m",
+        "uvibe.bootstrap.maintenance",
+        "once",
+    )
+    assert (
+        project.sql(f"""
+        SELECT (a.deleted_at IS NOT NULL), t.reserved FROM uvibe.artifacts a
+        JOIN uvibe.attempts t ON t.artifact_id = a.id WHERE a.job_id = '{job}';
+    """)
+        == "t|f"
+    )
+    assert project.http(f"{path}/result")[0] == 410
+    assert json.loads(project.http(path)[1]) == before | {"result_url": None}
+
+
+def test_existing_schema_upgrade_preserves_retained_artifacts(project: Project) -> None:
+    project.sql("CREATE DATABASE uvibe_upgrade;")
+    project.compose(
+        "run", "--rm", "--no-deps", "-e", "UVIBE_DATABASE_NAME=uvibe_upgrade", "provision"
+    )
+    previous_image = project.env["UVIBE_IMAGE"]
+    project.env["UVIBE_IMAGE"] = os.getenv("UVIBE_VERIFICATION_IMAGE", "uvibe-durable-tests:local")
+    try:
+        project.compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "-e",
+            "UVIBE_DATABASE_NAME=uvibe_upgrade",
+            "migrate",
+            PYTHON,
+            "tests/fixtures/legacy_schema.py",
+        )
+    finally:
+        project.env["UVIBE_IMAGE"] = previous_image
+    command = ("run", "--rm", "--no-deps", "-e", "UVIBE_DATABASE_NAME=uvibe_upgrade", "migrate")
+    assert project.compose(*command) == "Applied business 002"
+    assert not project.compose(*command)
+    assert project.sql(r"""
+        \connect uvibe_upgrade
+        SELECT j.state, (a.published_at = j.updated_at), (a.expires_at IS NULL),
+               (a.deleted_at IS NULL), t.reserved
+        FROM uvibe.jobs j JOIN uvibe.attempts t ON (t.job_id, t.generation) = (j.id, j.generation)
+        LEFT JOIN uvibe.artifacts a ON a.id = j.artifact_id ORDER BY j.state;
+    """).splitlines()[-3:] == ["failed||t|t|t", "queued||t|t|t", "succeeded|t|t|t|t"]
 
 
 @pytest.mark.parametrize("after_commit", [False, True], ids=["before-commit", "before-queue-ack"])
@@ -369,6 +499,7 @@ def test_real_database_adapters_and_linux_supervisor(project: Project) -> None:
             "--basetemp=/tmp/uvibe-pytest",
             "tests/integration/test_postgres_jobs.py",
             "tests/integration/test_linux_supervisor.py",
+            "tests/integration/test_storage_lifecycle.py",
         )
         print(output)
         name = project.name + "-namespace-probe"

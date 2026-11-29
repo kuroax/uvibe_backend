@@ -33,7 +33,7 @@ curl --fail http://127.0.0.1:8000/conversions/JOB_ID/result
 curl --fail -X POST http://127.0.0.1:8000/conversions/JOB_ID/cancel
 ```
 
-Submission returns `202` and a `Location` header. Reuse the same idempotency key and payload to retrieve the same job. Reusing that key with different parameters returns `409`. A request for an existing job without a committed result returns `409`. Unknown jobs return `404`. An unavailable database, storage admission capacity, or an unavailable committed artifact returns `503`. Requests accept 1–1024 repetitions and a body of at most 1 KiB. Local Swagger is available at `/docs`.
+Submission returns `202` and a `Location` header. Reuse the same idempotency key and payload to retrieve the same job. Reusing that key with different parameters returns `409`. Unknown jobs return `404`. Result retrieval returns `409` before publication, `200` while available, and `410` after expiration. A successful conversion retains its `succeeded` state after expiry and drops its result link. Database or committed artifact errors return `503`. Temporary storage admission failures return `503` with `Retry-After`. Requests accept 1–1024 repetitions and a body of at most 1 KiB. Local Swagger is available at `/docs`.
 
 Set `UVIBE_ENVIRONMENT=production` and `UVIBE_TRUSTED_JOBS=false` to verify the routes are unavailable in production mode. Keep the host binding on loopback for the unauthenticated local interface.
 
@@ -44,9 +44,12 @@ Set `UVIBE_ENVIRONMENT=production` and `UVIBE_TRUSTED_JOBS=false` to verify the 
 | `UVIBE_LOG_LEVEL` | `INFO` | Structured application log level |
 | `UVIBE_HTTP_PORT` | `8000` | Compose loopback port |
 | `UVIBE_DATABASE_PASSWORD` | Required for database-backed operation | Compose maps each runtime's individual password to this setting |
-| `UVIBE_RETENTION_SECONDS` | `3600` | Minimum age before closed attempt resources are cleaned, subject to verified exit |
+| `UVIBE_RETENTION_SECONDS` | `3600` | Grace period before closed attempt staging and private objects can be cleaned, subject to verified exit |
+| `UVIBE_ARTIFACT_AVAILABILITY_SECONDS` | `86400` | Availability of newly published results, from 1 second to 365 days. This is a development policy. |
 | `UVIBE_MAX_ATTEMPTS` | `3` | Initial attempt plus replacements, persisted on submission |
 | `UVIBE_MAX_RESERVED_ATTEMPTS` | `128` | Shared admission ceiling. Keep the same value across the submitter and coordinator. |
+| `UVIBE_MAX_RESERVED_BYTES` | `16777216` | Shared logical byte budget. Keep the same value across the submitter and coordinator. |
+| `UVIBE_STORAGE_HEADROOM_BYTES` | `67108864` | Filesystem free-space margin for admission and processing. Keep the same value across the runtimes. |
 | `UVIBE_LEASE_SECONDS` | `20` | Business running lease |
 | `UVIBE_EXECUTION_SECONDS` | `15` | Worker processing deadline |
 
@@ -54,7 +57,7 @@ API readiness checks the database and queue schema. Liveness reports whether the
 
 ## Recovery operations
 
-Maintenance runs in its own service. To run a single pass, use `docker compose run --rm --no-deps maintenance /app/.venv/bin/python -m uvibe.bootstrap.maintenance once`. Inspect stalled attempts and missing exit receipts in maintenance logs. A failed or missing heartbeat alone cannot confirm that processing exited.
+Maintenance runs in its own service. The first storage ledger audit opens admission after migration. To run a single pass, use `docker compose run --rm --no-deps maintenance /app/.venv/bin/python -m uvibe.bootstrap.maintenance once`. Check the maintenance logs for missing execution-exit receipts, storage integrity incidents, delayed deletion and accounting discrepancies. A failed or missing heartbeat alone cannot confirm that processing exited. Preserve unidentified files for investigation and restore a verified object or the matching database and volume state when resolving lost references.
 
 For a crashed worker, match the `boundary_id` in its `worker_started` event to the exact container and execution. Inspect it from the Docker host and confirm that execution exited and its private PID namespace is gone, before restarting or reusing the container. Then record the verified boundary:
 
@@ -64,6 +67,8 @@ docker compose run --rm --no-deps maintenance /app/.venv/bin/python \
 ```
 
 If the execution cannot be traced and verified, preserve its files. Keep queue rows for history and use the business recovery path for replacements. Avoid upstream same-dispatch retries and queue rewrites. Use `docker compose --profile processing stop` to stop local services while preserving database and artifact volumes.
+
+Artifacts already committed when lifecycle support is installed keep their availability. They still consume capacity. A database owner can schedule an explicitly selected legacy artifact after reviewing the retention decision. Set `expires_at` and `delete_check_at` to the same future timestamp for the selected row, with an `expires_at IS NULL` guard. Maintenance handles subsequent safety checks and deletion.
 
 ## Verify changes
 
@@ -83,4 +88,4 @@ docker buildx build --load --target verification --tag uvibe-durable-tests:local
 UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s tests/integration/test_durable_containers.py
 ```
 
-The container suite creates and tears down a uniquely named project, credentials, and volumes. Run it against a local Docker daemon. The verification image contains tests and development dependencies. The final runtime target contains the installed application and production dependencies. [Architecture](docs/architecture.md), [Durable processing ADR](docs/adr/0001-durable-processing.md), [Repository instructions](AGENTS.md).
+The container suite creates and tears down a uniquely named project, credentials, and volumes. Run it against a local Docker daemon. The verification image contains tests and development dependencies. The final runtime target contains the installed application and production dependencies. [Architecture](docs/architecture.md), [Durable processing ADR](docs/adr/0001-durable-processing.md), [Artifact storage ADR](docs/adr/0002-local-artifact-lifecycle.md), [Repository instructions](AGENTS.md).

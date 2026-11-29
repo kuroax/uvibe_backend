@@ -3,26 +3,30 @@
 from __future__ import annotations
 
 import logging
+from asyncio import timeout
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
-from starlette.background import BackgroundTask
-from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from uvibe.features.artifacts.application import ArtifactStorage, InvalidArtifact, chunks
 from uvibe.features.conversions.application import (
     CapacityExceeded,
     Conversions,
+    Download,
     IdempotencyConflict,
+    ResultExpired,
+    ResultPending,
 )
 from uvibe.features.conversions.domain import Failure, Job, State
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/conversions", tags=["Conversions"])
+DOWNLOAD_TIMEOUT_SECONDS = 30
 
 
 class SubmitConversion(BaseModel):
@@ -46,7 +50,7 @@ class ConversionStatus(BaseModel):
             created_at=job.created_at,
             updated_at=job.updated_at,
             failure=job.failure,
-            result_url=f"/conversions/{job.id}/result" if job.artifact else None,
+            result_url=f"/conversions/{job.id}/result" if job.result_available else None,
         )
 
 
@@ -91,7 +95,11 @@ async def submit(
             status_code=409, detail="Idempotency key conflicts with prior request"
         ) from None
     except CapacityExceeded:
-        raise HTTPException(status_code=503, detail="Local conversion capacity reached") from None
+        raise HTTPException(
+            status_code=503,
+            detail="Local conversion capacity unavailable",
+            headers={"Retry-After": "5"},
+        ) from None
     report(request, "conversion_submission_accepted", job)
     response.headers["Location"] = f"/conversions/{job.id}"
     return ConversionStatus.from_job(job)
@@ -111,27 +119,50 @@ async def cancel(request: Request, job_id: UUID) -> ConversionStatus:
     return ConversionStatus.from_job(job)
 
 
+class ArtifactResponse(StreamingResponse):
+    def __init__(self, download: Download) -> None:
+        self.stream = download.stream
+        super().__init__(
+            chunks(self.stream),
+            media_type="application/octet-stream",
+            headers={
+                "Content-Length": str(download.artifact.size),
+                "Content-Disposition": 'attachment; filename="conversion.txt"',
+            },
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            async with timeout(DOWNLOAD_TIMEOUT_SECONDS):
+                await super().__call__(scope, receive, send)
+        finally:
+            self.stream.close()
+
+
 @router.get("/{job_id}/result", response_class=StreamingResponse)
-async def result(request: Request, job_id: UUID) -> StreamingResponse:
-    job = await lookup(request, job_id)
-    if job.artifact is None:
-        raise HTTPException(status_code=409, detail="Conversion has no committed result")
+async def result(request: Request, job_id: UUID) -> ArtifactResponse:
     storage: ArtifactStorage = request.app.state.storage
     try:
-        stream = await run_in_threadpool(storage.open_result, job.artifact)
+        download = await service(request).result(job_id, storage.open_result)
+    except ResultPending:
+        raise HTTPException(status_code=409, detail="Conversion has no committed result") from None
+    except ResultExpired:
+        raise HTTPException(status_code=410, detail="Conversion result expired") from None
     except InvalidArtifact:
         logger.error(
             "committed_artifact_unavailable",
-            extra={"request_id": request.state.request_id, "job_id": job.id},
+            extra={"request_id": request.state.request_id, "job_id": job_id},
         )
         raise HTTPException(status_code=503, detail="Committed result unavailable") from None
-    report(request, "artifact_accessed", job)
-    return StreamingResponse(
-        chunks(stream),
-        media_type="application/octet-stream",
-        headers={
-            "Content-Length": str(job.artifact.size),
-            "Content-Disposition": 'attachment; filename="conversion.txt"',
+    if download is None:
+        raise HTTPException(status_code=404, detail="Conversion not found")
+    logger.info(
+        "artifact_accessed",
+        extra={
+            "request_id": request.state.request_id,
+            "job_id": job_id,
+            "artifact_id": download.artifact.id,
+            "artifact_bytes": download.artifact.size,
         },
-        background=BackgroundTask(stream.close),
     )
+    return ArtifactResponse(download)
