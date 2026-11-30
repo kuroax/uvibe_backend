@@ -4,6 +4,8 @@ import json
 import re
 from fractions import Fraction
 
+from uvibe.features.conversions.application import ProcessingFailed
+from uvibe.features.conversions.domain import Failure
 from uvibe.features.conversions.media import (
     Container,
     Media,
@@ -100,3 +102,16 @@ def parse_probe(payload: bytes, size: int) -> Media:
         tracks,
         integer(reported.get("bit_rate")),
     )
+
+
+def parse_progress(payload: bytes) -> float:
+    progress = payload.splitlines()
+    elapsed = [line.partition(b"=")[2] for line in progress if line.startswith(b"out_time_us=")]
+    if (
+        not progress
+        or progress[-1] != b"progress=end"
+        or not elapsed
+        or not re.fullmatch(rb"[0-9]{1,9}", elapsed[-1])
+    ):
+        raise ProcessingFailed(Failure.INTEGRITY)
+    return int(elapsed[-1]) / 1_000_000

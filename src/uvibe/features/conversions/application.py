@@ -53,6 +53,10 @@ class ProcessingFailed(Exception):
         self.failure = failure
 
 
+class ExecutionUnconfirmed(ProcessingFailed):
+    """Execution ended locally without a receipt from the remote execution boundary."""
+
+
 class JobStore(Protocol):
     async def submit(self, key: str, workload: Workload) -> Job: ...
     async def get(self, job_id: UUID) -> Job | None: ...
@@ -103,6 +107,7 @@ class ExecuteConversion:
         async def checkpoint() -> bool:
             return await self.store.renew(attempt)
 
+        can_record_exit = True
         try:
             result = await self.processor.prepare(attempt, checkpoint)
             if result is not None:
@@ -116,6 +121,9 @@ class ExecuteConversion:
                     },
                 )
         except (InvalidArtifact, OSError, ProcessingFailed) as exc:
+            if isinstance(exc, ExecutionUnconfirmed):
+                can_record_exit = False
+                logger.warning("execution_exit_unconfirmed", extra=fields)
             match exc:
                 case InvalidArtifact():
                     failure = Failure.INTEGRITY
@@ -137,10 +145,12 @@ class ExecuteConversion:
             )
         except DatabaseUnavailable:
             logger.warning("attempt_database_unavailable", extra=fields)
+        except BaseException:
+            can_record_exit = False
+            raise
         finally:
-            # The processor guarantees quiescence on return or exception. If it cannot,
-            # the dedicated worker exits without passing through this block.
-            try:
-                await self.store.exited(attempt)
-            except DatabaseUnavailable:
-                logger.warning("exit_receipt_unavailable", extra=fields)
+            if can_record_exit:
+                try:
+                    await self.store.exited(attempt)
+                except DatabaseUnavailable:
+                    logger.warning("exit_receipt_unavailable", extra=fields)

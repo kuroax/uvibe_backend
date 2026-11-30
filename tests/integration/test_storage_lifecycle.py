@@ -43,7 +43,8 @@ from uvibe.features.conversions.persistence import PostgresJobs, one
 from uvibe.features.conversions.presentation import ArtifactResponse
 from uvibe.features.conversions.processing import TrustedProcessor
 from uvibe.infrastructure.database.connections import database
-from uvibe.infrastructure.multimedia.ffmpeg import FFmpeg, open_fixture
+from uvibe.infrastructure.multimedia.ffmpeg import FFmpeg
+from uvibe.infrastructure.multimedia.fixtures import open_fixture
 from uvibe.infrastructure.queue import Queue
 
 pytestmark = pytest.mark.skipif(

@@ -32,8 +32,8 @@ from uvibe.infrastructure.multimedia.ffmpeg import (
     FFmpeg,
     execute,
     input_options,
-    open_fixture,
 )
+from uvibe.infrastructure.multimedia.fixtures import open_fixture
 from uvibe.infrastructure.processes import supervise_command
 
 pytestmark = pytest.mark.skipif(

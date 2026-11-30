@@ -28,9 +28,40 @@ def deny_socket_creation() -> None:
     if not context:
         raise OSError("seccomp initialization failed")
     try:
-        for call in (b"socket", b"socketpair", b"io_uring_setup"):
+        # The child receives only scratch descriptors in the executor. Prevent it from
+        # opening sockets, inspecting/signalling its parent, or leaving the process group.
+        for call in (
+            b"socket",
+            b"socketpair",
+            b"io_uring_setup",
+            b"ptrace",
+            b"process_vm_readv",
+            b"process_vm_writev",
+            b"pidfd_getfd",
+            b"kill",
+            b"tkill",
+            b"tgkill",
+            b"pidfd_send_signal",
+            b"rt_sigqueueinfo",
+            b"rt_tgsigqueueinfo",
+            b"setsid",
+            b"setpgid",
+            b"unlink",
+            b"unlinkat",
+            b"rename",
+            b"renameat",
+            b"renameat2",
+            b"link",
+            b"linkat",
+            b"chmod",
+            b"fchmodat",
+            b"fchmodat2",
+        ):
             syscall = seccomp.seccomp_syscall_resolve_name(call)
             action = 0x00050000 | errno.EPERM  # SCMP_ACT_ERRNO
+            # libseccomp uses negative pseudo numbers for legacy calls absent on this ABI.
+            if syscall < -1 and call in {b"unlink", b"rename", b"link", b"chmod"}:
+                continue
             if syscall < 0 or seccomp.seccomp_rule_add(context, action, syscall, 0) != 0:
                 raise OSError("seccomp rule installation failed")
         if seccomp.seccomp_load(context) != 0:

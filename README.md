@@ -15,6 +15,7 @@ Create a private `.env` from `.env.example`. Set a different random password for
 docker compose config --quiet
 docker buildx build --load --tag uvibe-api:latest .
 docker buildx build --load --target worker --tag uvibe-worker:latest .
+docker buildx build --load --target executor --tag uvibe-media-executor:latest .
 docker compose up --no-build -d --wait db
 docker compose run --rm --no-deps provision
 docker compose run --rm --no-deps migrate
@@ -45,11 +46,11 @@ Submission returns `202` and a `Location` header. Reuse the same idempotency key
 
 `video-mp4` is a video-only fixture for verifying the unsupported-media outcome. Requests with unknown profiles or fixtures, extra arguments, paths or URLs receive `422`. An accepted job can fail with `unsupported_media` if its known fixture and profile are incompatible. Use the result URL to download the verified artifact. Artifacts are limited to 64 KiB.
 
-For an existing stack, stop the old API, Worker and Maintenance before applying the migration and starting the newly built images. Keep the database and artifact volumes. To inspect native tool provenance in the local worker image, run
+For an existing stack, stop the old API, Worker and Maintenance before applying the migration and starting the newly built images. Keep the database and artifact volumes. To inspect native tool provenance in the local executor image, run
 
 ```sh
-docker compose run --rm --no-deps --entrypoint /usr/bin/ffmpeg worker -version
-docker compose run --rm --no-deps --entrypoint /usr/bin/ffprobe worker -version
+docker compose run --rm --no-deps --entrypoint /usr/bin/ffmpeg media-executor -version
+docker compose run --rm --no-deps --entrypoint /usr/bin/ffprobe media-executor -version
 ```
 
 
@@ -71,7 +72,7 @@ Set `UVIBE_ENVIRONMENT=production` and `UVIBE_TRUSTED_JOBS=false` to verify the 
 | `UVIBE_LEASE_SECONDS` | `20` | Business running lease |
 | `UVIBE_EXECUTION_SECONDS` | `15` | One wall deadline for media probing, conversion and verification |
 
-API readiness checks the database and queue schema. Liveness reports whether the API can serve HTTP. Compose probes the worker and coordinator without HTTP servers. Logs include the request, job, generation, and outcome. Use `docker compose logs worker maintenance` to inspect execution and recovery.
+API readiness checks the database and queue schema. Liveness reports whether the API can serve HTTP. Compose probes the worker and coordinator without HTTP servers. Logs include the request, job, generation, and outcome. Use `docker compose logs worker media-executor maintenance` to inspect execution and recovery.
 
 ## Recovery operations
 
@@ -84,7 +85,7 @@ docker compose run --rm --no-deps maintenance /app/.venv/bin/python \
   -m uvibe.bootstrap.maintenance record-exit --verified-boundary BOUNDARY_UUID
 ```
 
-If the execution cannot be traced and verified, preserve its files. Keep queue rows for history and use the business recovery path for replacements. Avoid upstream same-dispatch retries and queue rewrites. Use `docker compose --profile processing stop` to stop local services while preserving database and artifact volumes.
+If the worker has an unconfirmed media execution or died during processing, also confirm that the corresponding executor stopped and its private PID namespace is gone. A socket error or stale socket path cannot confirm exit. For a conservative recovery window, stop both services, verify their exit with Docker, then record the worker boundary. Restart with `docker compose up --no-build -d --wait worker`, which starts its executor dependency. If the execution cannot be traced and verified, preserve its files and reservation. Keep queue rows for history and use the business recovery path for replacements. Avoid upstream same-dispatch retries and queue rewrites. Use `docker compose --profile processing stop` to stop local services while preserving database and artifact volumes.
 
 Artifacts already committed when lifecycle support is installed keep their availability. They still consume capacity. A database owner can schedule an explicitly selected legacy artifact after reviewing the retention decision. Set `expires_at` and `delete_check_at` to the same future timestamp for the selected row, with an `expires_at IS NULL` guard. Maintenance handles subsequent safety checks and deletion.
 
@@ -103,8 +104,9 @@ uv build
 uv audit --locked
 docker buildx build --load --tag uvibe-durable-check:local .
 docker buildx build --load --target worker --tag uvibe-multimedia-check:local .
+docker buildx build --load --target executor --tag uvibe-executor-check:local .
 docker buildx build --load --target verification --tag uvibe-durable-tests:local .
 UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s tests/integration/test_durable_containers.py
 ```
 
-The container suite creates and tears down a uniquely named project, credentials, and volumes. Run it against a local Docker daemon. The verification image contains tests and development dependencies. The default runtime serves API and Maintenance. The worker target adds the signed native packages and generated local fixtures. [Architecture](docs/architecture.md), [Durable processing ADR](docs/adr/0001-durable-processing.md), [Artifact storage ADR](docs/adr/0002-local-artifact-lifecycle.md), [Native multimedia ADR](docs/adr/0003-native-multimedia.md), [Repository instructions](AGENTS.md).
+The container suite creates and tears down a uniquely named project, credentials, and volumes. Run it against a local Docker daemon. The verification image contains tests and development dependencies. The default runtime serves API and Maintenance. The worker target includes generated local fixtures. The executor target contains the signed native packages and a standard-library Python entry point. Successful executor startup requires the Compose network, PID, filesystem and privilege settings. A bounded IPC tmpfs volume holds the lock and socket. The executor recreates the listener at startup. [Architecture](docs/architecture.md), [Durable processing ADR](docs/adr/0001-durable-processing.md), [Artifact storage ADR](docs/adr/0002-local-artifact-lifecycle.md), [Native multimedia ADR](docs/adr/0003-native-multimedia.md), [Isolated execution ADR](docs/adr/0004-isolated-media-execution.md), [Repository instructions](AGENTS.md).

@@ -33,16 +33,31 @@ RUN rm /etc/apt/sources.list.d/debian.sources \
     && apt-get update -o Acquire::Retries=2 -o Acquire::https::Timeout=30 \
     && apt-get install -y --no-install-recommends ffmpeg=7:7.1.5-0+deb13u1 libseccomp2 \
     && rm -rf /var/lib/apt/lists/*
+FROM multimedia-native AS trusted-fixtures
 RUN --mount=type=bind,source=docker/trusted-fixtures.sh,target=/trusted-fixtures.sh \
     /bin/sh /trusted-fixtures.sh
-FROM multimedia-native AS worker
+FROM runtime-base AS worker
 COPY --from=build /app/.venv /app/.venv
+COPY --from=trusted-fixtures /opt/uvibe/fixtures /opt/uvibe/fixtures
+RUN chmod 0555 /opt/uvibe/fixtures
 USER 10001:10001
 CMD ["/app/.venv/bin/python", "-m", "uvibe.bootstrap.worker"]
 
-FROM worker AS verification
+FROM multimedia-native AS executor
+RUN install -d -m 0711 -o 10003 -g 10001 /run/uvibe-media
+ENV PYTHONPATH=/app/src
+COPY src/uvibe/infrastructure/processes.py /app/src/uvibe/infrastructure/
+COPY src/uvibe/infrastructure/multimedia/executor.py src/uvibe/infrastructure/multimedia/ffmpeg.py src/uvibe/infrastructure/multimedia/inspection.py src/uvibe/infrastructure/multimedia/launcher.py src/uvibe/infrastructure/multimedia/protocol.py /app/src/uvibe/infrastructure/multimedia/
+COPY src/uvibe/features/artifacts/application.py /app/src/uvibe/features/artifacts/
+COPY src/uvibe/features/conversions/application.py src/uvibe/features/conversions/domain.py src/uvibe/features/conversions/media.py /app/src/uvibe/features/conversions/
+USER 10003:10001
+CMD ["/usr/local/bin/python", "-m", "uvibe.infrastructure.multimedia.executor"]
+
+FROM trusted-fixtures AS verification
 COPY --from=test-build /app/.venv /app/.venv
 COPY tests/ ./tests/
+USER 10001:10001
+CMD ["/app/.venv/bin/python", "-m", "uvibe.bootstrap.worker"]
 
 FROM runtime-base AS runtime
 COPY --from=build /app/.venv /app/.venv

@@ -1,0 +1,225 @@
+"""Worker adapter for the isolated media executor."""
+
+import asyncio
+import os
+import stat
+from contextlib import suppress
+from time import monotonic
+from uuid import uuid4
+
+from uvibe.features.conversions.application import (
+    Checkpoint,
+    ExecutionUnconfirmed,
+    ProcessingFailed,
+)
+from uvibe.features.conversions.domain import Failure
+from uvibe.features.conversions.media import Container, Media, MediaInspectionError, MediaPlan
+from uvibe.infrastructure.multimedia.inspection import parse_probe, parse_progress
+from uvibe.infrastructure.multimedia.protocol import (
+    ADMITTED,
+    CHUNK_BYTES,
+    EXECUTOR_PEER,
+    IO_SECONDS,
+    MAX_DEADLINE_MS,
+    MAX_INPUT_BYTES,
+    RECEIPT_SECONDS,
+    SOCKET_PATH,
+    UPLOADED,
+    Action,
+    Profile,
+    ProtocolError,
+    Receipt,
+    Request,
+    Status,
+    peer_identity,
+    read_chunk,
+)
+from uvibe.infrastructure.processes import POLL_SECONDS, observe_checkpoint
+
+TRANSPORT_ERRORS = (OSError, TimeoutError, ProtocolError, asyncio.IncompleteReadError)
+FAILURES = {
+    Status.INVALID_OUTPUT: Failure.INTEGRITY,
+    Status.DEADLINE: Failure.DEADLINE,
+    Status.RESOURCE: Failure.RESOURCE,
+    Status.PROCESS: Failure.PROCESS,
+}
+
+
+async def upload(
+    writer: asyncio.StreamWriter, source: int, request: Request, stopping: asyncio.Event
+) -> None:
+    async with asyncio.timeout(IO_SECONDS):
+        if stopping.is_set():
+            return
+        writer.write(request.header())
+        offset = 0
+        while offset < request.size and not stopping.is_set():
+            chunk = os.pread(source, min(CHUNK_BYTES, request.size - offset), offset)
+            if not chunk:
+                raise ProtocolError
+            writer.write(chunk)
+            await writer.drain()
+            offset += len(chunk)
+        if not stopping.is_set():
+            writer.write(UPLOADED)
+            await writer.drain()
+
+
+async def receive(
+    reader: asyncio.StreamReader,
+    request: Request,
+    target: int | None,
+    stopping: asyncio.Event,
+) -> tuple[Receipt, bytes]:
+    receipt = await Receipt.read(reader, request)
+    remaining = receipt.size
+    payload = bytearray()
+    storage_error = None
+    while remaining:
+        chunk = await read_chunk(reader, remaining)
+        remaining -= len(chunk)
+        if target is None:
+            payload.extend(chunk)
+        elif not stopping.is_set() and storage_error is None:
+            try:
+                if os.write(target, chunk) != len(chunk):
+                    raise OSError("incomplete candidate write")
+            except OSError as exc:
+                storage_error = exc
+    if await reader.read(1):
+        raise ProtocolError
+    if storage_error is not None:
+        raise ProcessingFailed(Failure.STORAGE)
+    return receipt, bytes(payload)
+
+
+async def watch_authority(checkpoint: Checkpoint) -> None:
+    while await observe_checkpoint(checkpoint):
+        await asyncio.sleep(POLL_SECONDS)
+
+
+async def exchange(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    request: Request,
+    source: int,
+    target: int | None,
+    checkpoint: Checkpoint,
+    deadline: float,
+) -> bytes | None:
+    stopping = asyncio.Event()
+
+    async def transfer() -> tuple[Receipt, bytes]:
+        await upload(writer, source, request, stopping)
+        return await receive(reader, request, target, stopping)
+
+    response = asyncio.create_task(transfer())
+    authority = asyncio.create_task(watch_authority(checkpoint))
+    try:
+        done, _ = await asyncio.wait(
+            {response, authority},
+            timeout=max(0, deadline - monotonic()),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        revoked = authority in done
+        expired = monotonic() >= deadline
+        if response not in done or revoked or expired:
+            stopping.set()
+            if not response.done() and not writer.is_closing():
+                writer.write_eof()
+            try:
+                await asyncio.wait_for(asyncio.shield(response), RECEIPT_SECONDS)
+            except ProcessingFailed:
+                # A local staging write failed after a complete executor receipt.
+                pass
+            if revoked:
+                return None
+            raise ProcessingFailed(Failure.DEADLINE)
+        receipt, payload = response.result()
+    except TRANSPORT_ERRORS:
+        raise ExecutionUnconfirmed(Failure.PROCESS) from None
+    finally:
+        authority.cancel()
+        response.cancel()
+        await asyncio.gather(authority, response, return_exceptions=True)
+    if receipt.status == Status.OK:
+        return payload
+    if receipt.status == Status.INVALID_MEDIA:
+        raise MediaInspectionError
+    if receipt.status == Status.STOPPED:
+        raise ProcessingFailed(Failure.PROCESS)
+    raise ProcessingFailed(FAILURES[receipt.status])
+
+
+class IsolatedMedia:
+    async def request(
+        self,
+        action: Action,
+        source: int,
+        container: Container,
+        checkpoint: Checkpoint,
+        deadline: float,
+        *,
+        target: int | None = None,
+        profile: Profile | None = None,
+    ) -> tuple[int, bytes] | None:
+        if not await observe_checkpoint(checkpoint):
+            return None
+        info = os.fstat(source)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_INPUT_BYTES:
+            raise MediaInspectionError
+        writer = None
+        try:
+            try:
+                async with asyncio.timeout_at(min(deadline, monotonic() + IO_SECONDS)):
+                    reader, writer = await asyncio.open_unix_connection(
+                        SOCKET_PATH, limit=CHUNK_BYTES
+                    )
+                    if (
+                        peer_identity(writer) != EXECUTOR_PEER
+                        or await reader.readexactly(1) != ADMITTED
+                    ):
+                        raise ProtocolError
+            except TRANSPORT_ERRORS:
+                failure = Failure.DEADLINE if monotonic() >= deadline else Failure.PROCESS
+                raise ProcessingFailed(failure) from None
+            budget = min(MAX_DEADLINE_MS, int((deadline - monotonic()) * 1000))
+            if budget <= 0:
+                raise ProcessingFailed(Failure.DEADLINE)
+            request = Request(uuid4().hex, action, container, info.st_size, budget, profile)
+            payload = await exchange(reader, writer, request, source, target, checkpoint, deadline)
+            return None if payload is None else (info.st_size, payload)
+        finally:
+            if writer is not None:
+                writer.close()
+                with suppress(OSError, TimeoutError):
+                    async with asyncio.timeout(IO_SECONDS):
+                        await writer.wait_closed()
+
+    async def inspect(
+        self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
+    ) -> Media | None:
+        result = await self.request(Action.INSPECT, fd, container, checkpoint, deadline)
+        return None if result is None else parse_probe(result[1], result[0])
+
+    async def convert(
+        self, source: int, target: int, plan: MediaPlan, checkpoint: Checkpoint, deadline: float
+    ) -> bool:
+        return (
+            await self.request(
+                Action.CONVERT,
+                source,
+                plan.source,
+                checkpoint,
+                deadline,
+                target=target,
+                profile=Profile.from_plan(plan),
+            )
+            is not None
+        )
+
+    async def decode(
+        self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
+    ) -> float | None:
+        result = await self.request(Action.DECODE, fd, container, checkpoint, deadline)
+        return None if result is None else parse_progress(result[1])

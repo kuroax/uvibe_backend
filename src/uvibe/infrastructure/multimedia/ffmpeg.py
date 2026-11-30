@@ -2,41 +2,36 @@
 
 import logging
 import os
-import re
 import signal
 import stat
 import sys
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic
 
 from uvibe.features.artifacts.application import MAX_ARTIFACT_BYTES
 from uvibe.features.conversions.application import Checkpoint, ProcessingFailed
-from uvibe.features.conversions.domain import Failure, Fixture, Operation
-from uvibe.features.conversions.media import Container, Media, MediaInspectionError, MediaPlan
-from uvibe.infrastructure.multimedia.inspection import parse_probe
+from uvibe.features.conversions.domain import Failure, Operation
+from uvibe.features.conversions.media import (
+    INPUT_FORMAT,
+    Container,
+    Media,
+    MediaInspectionError,
+    MediaPlan,
+)
+from uvibe.infrastructure.multimedia.inspection import parse_probe, parse_progress
 from uvibe.infrastructure.multimedia.launcher import SETUP_ERROR
+from uvibe.infrastructure.multimedia.protocol import MAX_INPUT_BYTES, PROBE_OUTPUT_BYTES, Profile
 from uvibe.infrastructure.processes import ProcessResult, observe_checkpoint, supervise_command
 
 logger = logging.getLogger(__name__)
 FFMPEG = "/usr/bin/ffmpeg"
 FFPROBE = "/usr/bin/ffprobe"
 LAUNCHER = Path(__file__).with_name("launcher.py")
-FIXTURES = Path("/opt/uvibe/fixtures")
-MAX_INPUT_BYTES = 64 * 1024
-PROBE_OUTPUT_BYTES = 16 * 1024
 DEMUXER = {
     Container.MP4: "mov",
     Container.MKV: "matroska",
     Container.WAV: "wav",
     Container.MP3: "mp3",
-}
-FIXTURE_FILE = {
-    Fixture.AV_MP4: "av-mp4.mp4",
-    Fixture.VIDEO_MP4: "video-mp4.mp4",
-    Fixture.AV_MKV: "av-mkv.mkv",
-    Fixture.TONE_WAV: "tone-wav.wav",
 }
 LIMITS = ("-max_alloc", "16777216", "-cpucount", "1")
 FFMPEG_OPTIONS = (
@@ -53,38 +48,6 @@ PROBE_FIELDS = (
     "format=format_name,duration,size,bit_rate:format_tags=major_brand:"
     "stream=index,codec_type,codec_name,duration,width,height,avg_frame_rate,sample_rate,channels,bit_rate"
 )
-
-
-@contextmanager
-def open_fixture(fixture: Fixture) -> Iterator[int]:
-    try:
-        directory = os.open(FIXTURES, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError:
-        raise ProcessingFailed(Failure.PROCESS) from None
-    try:
-        info = os.fstat(directory)
-        if info.st_uid != 0 or info.st_mode & 0o222:
-            raise ProcessingFailed(Failure.PROCESS)
-        try:
-            fd = os.open(
-                FIXTURE_FILE[fixture], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-            )
-        except OSError:
-            raise ProcessingFailed(Failure.PROCESS) from None
-        try:
-            info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != 0
-                or info.st_mode & 0o222
-                or not 0 < info.st_size <= MAX_INPUT_BYTES
-            ):
-                raise ProcessingFailed(Failure.PROCESS)
-            yield fd
-        finally:
-            os.close(fd)
-    finally:
-        os.close(directory)
 
 
 def input_options(fd: int, container: Container) -> tuple[str, ...]:
@@ -111,14 +74,12 @@ def input_options(fd: int, container: Container) -> tuple[str, ...]:
     )
 
 
-def output_options(plan: MediaPlan) -> tuple[str, ...]:
-    audio = ("-map", f"0:{plan.audio.index}")
-    if plan.target == Container.MP3:
+def output_options(profile: Profile) -> tuple[str, ...]:
+    audio = ("-map", f"0:{profile.audio}")
+    if profile.video is None:
         return (*audio, "-c:a", "libmp3lame", "-ar", "16000", "-ac", "1", "-b:a", "32k")
-    if plan.video is None:
-        raise ValueError("video stream required")
-    streams = ("-map", f"0:{plan.video.index}", *audio)
-    if plan.operation == Operation.REMUX_MP4:
+    streams = ("-map", f"0:{profile.video}", *audio)
+    if profile.operation == Operation.REMUX_MP4:
         return (*streams, "-c", "copy")
     return (
         *streams,
@@ -169,7 +130,12 @@ async def execute(
     )
     try:
         result = await supervise_command(
-            command, fds, checkpoint, remaining, stdout_limit=PROBE_OUTPUT_BYTES
+            command,
+            fds,
+            checkpoint,
+            remaining,
+            stdout_limit=PROBE_OUTPUT_BYTES,
+            drop_identity=os.geteuid() == 0,
         )
     except OSError:
         raise ProcessingFailed(Failure.PROCESS) from None
@@ -185,9 +151,9 @@ async def execute(
 
 
 class FFmpeg:
-    async def inspect(
+    async def probe(
         self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
-    ) -> Media | None:
+    ) -> bytes | None:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_INPUT_BYTES:
             raise MediaInspectionError
@@ -203,24 +169,30 @@ class FFmpeg:
             return None
         if result.returncode or result.stdout_truncated:
             raise MediaInspectionError
-        return parse_probe(result.stdout, info.st_size)
+        return result.stdout
 
-    async def convert(
-        self, source: int, target: int, plan: MediaPlan, checkpoint: Checkpoint, deadline: float
+    async def inspect(
+        self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
+    ) -> Media | None:
+        payload = await self.probe(fd, container, checkpoint, deadline)
+        return None if payload is None else parse_probe(payload, os.fstat(fd).st_size)
+
+    async def encode(
+        self, source: int, target: int, profile: Profile, checkpoint: Checkpoint, deadline: float
     ) -> bool:
         os.lseek(source, 0, os.SEEK_SET)
         result = await execute(
             FFMPEG,
             (
                 *FFMPEG_OPTIONS,
-                *input_options(source, plan.source),
-                *output_options(plan),
+                *input_options(source, INPUT_FORMAT[profile.operation]),
+                *output_options(profile),
                 "-map_metadata",
                 "-1",
                 "-map_chapters",
                 "-1",
                 "-f",
-                plan.target.value,
+                profile.target.value,
                 "-fd",
                 str(target),
                 "fd:",
@@ -244,9 +216,14 @@ class FFmpeg:
             raise ProcessingFailed(Failure.PROCESS)
         return True
 
-    async def decode(
+    async def convert(
+        self, source: int, target: int, plan: MediaPlan, checkpoint: Checkpoint, deadline: float
+    ) -> bool:
+        return await self.encode(source, target, Profile.from_plan(plan), checkpoint, deadline)
+
+    async def decode_progress(
         self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
-    ) -> float | None:
+    ) -> bytes | None:
         os.lseek(fd, 0, os.SEEK_SET)
         result = await execute(
             FFMPEG,
@@ -275,13 +252,10 @@ class FFmpeg:
             return None
         if result.returncode or result.stdout_truncated:
             raise ProcessingFailed(Failure.INTEGRITY)
-        progress = result.stdout.splitlines()
-        elapsed = [line.partition(b"=")[2] for line in progress if line.startswith(b"out_time_us=")]
-        if (
-            not progress
-            or progress[-1] != b"progress=end"
-            or not elapsed
-            or not re.fullmatch(rb"[0-9]{1,9}", elapsed[-1])
-        ):
-            raise ProcessingFailed(Failure.INTEGRITY)
-        return int(elapsed[-1]) / 1_000_000
+        return result.stdout
+
+    async def decode(
+        self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
+    ) -> float | None:
+        payload = await self.decode_progress(fd, container, checkpoint, deadline)
+        return None if payload is None else parse_progress(payload)

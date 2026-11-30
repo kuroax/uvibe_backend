@@ -121,3 +121,15 @@ forbidden_modules = [
     "uvibe.features.artifacts.storage", "uvibe.features.conversions.persistence",
     "uvibe.features.conversions.presentation", "uvibe.features.conversions.processing",
 ]
+
+[[tool.importlinter.contracts]]
+name = "The worker's media adapter cannot launch native multimedia tools"
+type = "forbidden"
+source_modules = [
+    "uvibe.bootstrap.worker", "uvibe.infrastructure.multimedia.client",
+]
+forbidden_modules = [
+    "uvibe.infrastructure.multimedia.executor",
+    "uvibe.infrastructure.multimedia.ffmpeg",
+    "uvibe.infrastructure.multimedia.launcher",
+]

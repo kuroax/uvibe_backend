@@ -8,6 +8,7 @@ import socket
 import subprocess  # noqa: S404 - Only fixed Docker and local test commands are executed.
 import time
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.error import HTTPError
@@ -145,12 +146,11 @@ class Project:
         assert self.docker("inspect", "--format", "{{.State.Pid}}", container) == "0"
 
 
-@pytest.fixture(scope="module")
-def project(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Project]:
+@contextmanager
+def disposable_project(home: Path) -> Iterator[Project]:
     with socket.socket() as port:
         port.bind(("127.0.0.1", 0))
         port_number = port.getsockname()[1]
-    home = tmp_path_factory.mktemp("compile")
     env_file = home / "compose.env"
     env_file.touch(mode=0o600)
     keys = (
@@ -164,6 +164,7 @@ def project(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Project]:
     env |= {
         "UVIBE_IMAGE": os.getenv("UVIBE_IMAGE", "uvibe-durable-check:local"),
         "UVIBE_WORKER_IMAGE": os.getenv("UVIBE_WORKER_IMAGE", "uvibe-multimedia-check:local"),
+        "UVIBE_EXECUTOR_IMAGE": os.getenv("UVIBE_EXECUTOR_IMAGE", "uvibe-executor-check:local"),
         "UVIBE_ENVIRONMENT": "local",
         "UVIBE_HTTP_PORT": str(port_number),
         "UVIBE_TRUSTED_JOBS": "true",
@@ -203,6 +204,18 @@ def project(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Project]:
             sandbox.compose("down", "--volumes", "--remove-orphans", "--timeout", "5")
         finally:
             env_file.unlink(missing_ok=True)
+
+
+@pytest.fixture(scope="module")
+def project(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Project]:
+    with disposable_project(tmp_path_factory.mktemp("compose")) as sandbox:
+        yield sandbox
+
+
+@pytest.fixture
+def fault_project(tmp_path: Path) -> Iterator[Project]:
+    with disposable_project(tmp_path) as sandbox:
+        yield sandbox
 
 
 def test_durable_http_and_permissions(project: Project) -> None:
@@ -592,7 +605,12 @@ def test_trusted_multimedia_profiles(project: Project) -> None:
         "worker",
         "/bin/sh",
         "-ec",
-        "test ! -e /app/tests; test ! -e /app/.venv/bin/pytest; test ! -e /app/experiments",
+        "test ! -e /app/tests; test ! -e /app/.venv/bin/pytest; test ! -e /app/experiments; "
+        "test ! -e /usr/bin/ffmpeg; test ! -e /usr/bin/ffprobe; "
+        "! dpkg-query -W ffmpeg libavcodec61 2>/dev/null",
+    )
+    assert project.compose("exec", "-T", "media-executor", "dpkg-query", "-W", "ffmpeg") == (
+        "ffmpeg\t7:7.1.5-0+deb13u1"
     )
     cases = (
         ("extract-mp3", "av-mp4", "mp4", "audio/mpeg"),
@@ -610,11 +628,22 @@ def test_trusted_multimedia_profiles(project: Project) -> None:
         input_path = f"/opt/uvibe/fixtures/{fixture}.{extension}"
         input_size = int(project.compose("exec", "-T", "worker", "stat", "-c", "%s", input_path))
         before = cpu_usage()
+        executor_logs = project.compose("logs", "--no-log-prefix", "media-executor").splitlines()
         job = project.submit(operation, media)
         state = eventually(
             lambda job=job: project.state(job), lambda value: value in {"succeeded", "failed"}
         )
-        assert state == "succeeded", project.http(f"/conversions/{job}")[1]
+        assert state == "succeeded", (
+            project.http(f"/conversions/{job}")[1],
+            project.compose("logs", "--no-log-prefix", "worker", "media-executor"),
+        )
+        observed = project.compose("logs", "--no-log-prefix", "media-executor").splitlines()
+        assert observed[len(executor_logs) :] == [
+            "media inspect ok",
+            "media convert ok",
+            "media inspect ok",
+            "media decode ok",
+        ]
         cpu_usec = cpu_usage() - before
         peak = project.compose("exec", "-T", "worker", "cat", "/sys/fs/cgroup/memory.peak")
         with urlopen(  # noqa: S310 - Fixed loopback test port and route.
@@ -660,3 +689,352 @@ def test_trusted_multimedia_profiles(project: Project) -> None:
     assert project.http(f"/conversions/{job}/result")[0] == 409
     assert project.sql(f"SELECT count(*) FROM uvibe.attempts WHERE job_id='{job}';") == "1"
     project.compose("stop", "worker", "maintenance")
+
+
+EXECUTOR = "media-executor"
+EXECUTOR_PYTHON = "/usr/local/bin/python"
+SOCKET = "/run/uvibe-media/executor.sock"
+
+
+def test_executor_isolation_and_wire_limits(project: Project) -> None:
+    project.compose("up", "--no-build", "-d", "--wait", "worker")
+    worker = project.identifier("worker")
+    executor = project.identifier(EXECUTOR)
+    db = project.docker(
+        "inspect",
+        "--format",
+        "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+        project.identifier("db"),
+    )
+    assert db
+    settings = json.loads(project.docker("inspect", "--format", "{{json .HostConfig}}", executor))
+    assert settings["NetworkMode"] == "none"
+    assert settings["PidMode"] == "" and settings["IpcMode"] == "none"
+    assert settings["ReadonlyRootfs"] and not settings["Privileged"]
+    assert settings["CapDrop"] == ["ALL"] and not settings["CapAdd"]
+    assert settings["Memory"] == settings["MemorySwap"] == 192 * 1024**2
+    assert settings["NanoCpus"] == 10**9 and settings["PidsLimit"] == 32
+    assert not settings["Devices"]
+    mounts = json.loads(project.docker("inspect", "--format", "{{json .Mounts}}", executor))
+    assert {mount["Destination"] for mount in mounts} <= {"/run/uvibe-media", "/scratch"}
+    for ns in ("pid", "net", "mnt"):
+        args = ("readlink", f"/proc/1/ns/{ns}")
+        assert project.docker("exec", worker, *args) != project.docker("exec", executor, *args)
+
+    token = secrets.token_hex(12)
+    sentinel = f"/state/.isolation-{token}"
+    project.docker(
+        "exec",
+        worker,
+        PYTHON,
+        "-c",
+        (
+            "import sys; from pathlib import Path; "
+            "Path(sys.argv[1]).write_text('synthetic sentinel')"
+        ),
+        sentinel,
+    )
+    try:
+        project.docker(
+            "exec",
+            executor,
+            EXECUTOR_PYTHON,
+            "-c",
+            r"""
+import errno, os, socket, stat, sys
+from pathlib import Path
+assert os.getuid() == 10003 and os.getgid() == 10001
+status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
+assert status['NoNewPrivs'].strip() == '1' and status['Seccomp'].strip() == '2'
+assert all(int(status[key], 16) == 0 for key in ('CapBnd', 'CapEff', 'CapPrm', 'CapAmb'))
+assert not any('PASSWORD' in key or key.startswith('UVIBE_') for key in os.environ)
+for name in (sys.argv[2], '/state/staging', '/state/objects', '/app/.venv',
+             '/var/run/docker.sock', '/dev/net/tun', '/dev/dri', '/dev/shm'):
+    assert not Path(name).exists(), name
+for family, address in (
+    (socket.AF_INET, (sys.argv[1], 5432)),
+    (socket.AF_INET, ('192.0.2.1', 443)),
+    (socket.AF_INET6, ('2001:db8::1', 443)),
+):
+    with socket.socket(family) as connection:
+        connection.settimeout(1)
+        assert connection.connect_ex(address) in {errno.ENETUNREACH, errno.EHOSTUNREACH}
+assert len(Path('/proc/net/route').read_text().splitlines()) == 1
+try:
+    socket.getaddrinfo('db', 5432)
+except socket.gaierror:
+    pass
+else:
+    raise AssertionError('database DNS resolved')
+assert os.statvfs('/').f_flag & os.ST_RDONLY
+scratch = os.statvfs('/scratch')
+assert scratch.f_blocks * scratch.f_frsize == 1024**2 and scratch.f_files == 64
+assert stat.S_IMODE(os.stat('/run/uvibe-media/executor.sock').st_mode) == 0o660
+ipc = os.statvfs('/run/uvibe-media')
+assert ipc.f_blocks * ipc.f_frsize == 64 * 1024 and ipc.f_files == 32
+""",
+            db,
+            sentinel,
+        )
+        for uid, gid in (("10004", "10004"), ("10004", "10001")):
+            project.docker(
+                "exec",
+                "--user",
+                f"{uid}:{gid}",
+                worker,
+                PYTHON,
+                "-c",
+                r"""
+import os, socket, sys
+with socket.socket(socket.AF_UNIX) as peer:
+    peer.settimeout(2)
+    if os.getgid() == 10004:
+        try:
+            peer.connect(sys.argv[1])
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError('socket filesystem access granted')
+    else:
+        peer.connect(sys.argv[1])
+        assert peer.recv(1) == b''
+""",
+                SOCKET,
+            )
+        project.docker(
+            "exec",
+            worker,
+            PYTHON,
+            "-c",
+            r"""
+import json, socket, struct, sys
+from uuid import uuid4
+from uvibe.infrastructure.multimedia.protocol import Status
+def connect():
+    client = socket.socket(socket.AF_UNIX)
+    client.settimeout(3)
+    client.connect(sys.argv[1])
+    assert client.recv(1) == b'\x01'
+    return client
+def send(peer, body):
+    peer.sendall(struct.pack('!H', len(body)) + body)
+def request(**changes):
+    return json.dumps(dict(v=1, id=uuid4().hex, action='inspect', format='wav',
+                           size=4, budget_ms=1000) | changes).encode()
+for bad in (b'{', request(size=65537), request(budget_ms=120001), request(v=2),
+            request(executable='/usr/bin/ffmpeg'), request(action='shell'),
+            request(args=['-i', '/state/objects']), request(format='https://example.invalid'),
+            request(action='convert', profile='remux-mp4', audio=0, video=0),
+            request()[:-1] + b',"v":1}'):
+    with connect() as peer:
+        send(peer, bad)
+        assert peer.recv(1) == b''
+with connect() as peer:
+    peer.sendall(struct.pack('!H', 513))
+    assert peer.recv(1) == b''
+with connect() as peer:
+    send(peer, request())
+    with socket.socket(socket.AF_UNIX) as busy:
+        busy.settimeout(2)
+        busy.connect(sys.argv[1])
+        assert busy.recv(1) == b''
+    peer.sendall(b'12')
+    peer.shutdown(socket.SHUT_WR)
+    with peer.makefile('rb') as reply:
+        receipt = json.loads(reply.read(struct.unpack('!H', reply.read(2))[0]))
+        assert receipt['status'] == Status.STOPPED and receipt['size'] == 0
+        assert reply.read(1) == b''
+""",
+            SOCKET,
+        )
+    finally:
+        project.docker("exec", worker, "unlink", sentinel)
+        project.compose("stop", "worker", "maintenance")
+
+
+SLOW_NATIVE = """
+from pathlib import Path
+from uvibe.infrastructure.multimedia import executor, ffmpeg
+
+native = ffmpeg.execute
+async def realtime(tool, options, *args, **kwargs):
+    if tool == ffmpeg.FFMPEG and '-progress' not in options:
+        before = options.index('-i')
+        options = options[:before] + ('-re',) + options[before:]
+    return await native(tool, options, *args, **kwargs)
+
+reply = executor.send_receipt
+async def delayed(writer, request, receipt, payload=b'', output=None):
+    if request.action == 'convert' and Path('/scratch/hold-reply').exists():
+        import asyncio
+        Path('/scratch/reply-ready').touch()
+        while Path('/scratch/hold-reply').exists():
+            await asyncio.sleep(0.025)
+    await reply(writer, request, receipt, payload, output)
+
+ffmpeg.execute = realtime
+executor.send_receipt = delayed
+executor.main()
+"""
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "cancel",
+        "deadline",
+        "ownership",
+        "worker",
+        "executor",
+        "reply",
+        "late",
+        "native",
+        "database",
+    ],
+)
+def test_media_execution_faults(fault_project: Project, tmp_path: Path, fault: str) -> None:
+    project = fault_project
+    # This override keeps Compose confinement and the production IPC/server. The fixed
+    # realtime input and optional response barrier exist only in this disposable project.
+    project.env.update(UVIBE_ENVIRONMENT="local", UVIBE_TRUSTED_JOBS="true")
+    project.compose("stop", "worker", "maintenance")
+    override = tmp_path / "fault.json"
+    overrides = {
+        EXECUTOR: {"command": [EXECUTOR_PYTHON, "-c", SLOW_NATIVE], "restart": "no"},
+        "worker": {
+            "environment": {"UVIBE_EXECUTION_SECONDS": "3" if fault == "deadline" else "15"}
+        },
+    }
+    override.write_text(json.dumps({"services": overrides}))
+    files = ("-f", "compose.yaml", "-f", str(override))
+    project.compose(*files, "up", "--no-build", "-d", "--wait", "api", "worker")
+    executor = project.identifier(EXECUTOR)
+    worker = project.identifier("worker")
+    media = {"operation": "remux-mp4", "fixture": "av-mkv"}
+    if fault in {"reply", "late"}:
+        project.docker("exec", executor, "touch", "/scratch/hold-reply")
+    job = project.submit(f"fault-{fault}", media)
+
+    def child() -> str:
+        return project.docker(
+            "exec",
+            executor,
+            "sh",
+            "-c",
+            'for p in /proc/[0-9]*; do read -r n < "$p/comm" 2>/dev/null || continue; '
+            'if [ "$n" = ffmpeg ]; then basename "$p"; fi; done',
+            check=False,
+        )
+
+    def old_attempt() -> str:
+        return project.sql(
+            f"SELECT (exited_at IS NULL), reserved FROM uvibe.attempts "
+            f"WHERE job_id='{job}' AND generation=1;"
+        )
+
+    def maintain() -> None:
+        project.compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "maintenance",
+            PYTHON,
+            "-m",
+            "uvibe.bootstrap.maintenance",
+            "once",
+        )
+
+    def expire() -> None:
+        project.sql(f"UPDATE uvibe.jobs SET next_check_at=clock_timestamp() WHERE id='{job}';")
+
+    try:
+        if fault in {"reply", "late"}:
+            eventually(
+                lambda: project.docker(
+                    "exec",
+                    executor,
+                    "sh",
+                    "-c",
+                    "test -f /scratch/reply-ready && echo ready",
+                    check=False,
+                ),
+                bool,
+            )
+            assert not child()
+        else:
+            pid = eventually(child, lambda value: value.isdecimal())
+            assert project.docker("exec", executor, "sh", "-c", f"kill -STOP {int(pid)}") == ""
+            if fault == "cancel":
+                descriptors = project.docker("exec", executor, "ls", "-l", f"/proc/{pid}/fd")
+                assert "socket:[" not in descriptors and "/state" not in descriptors
+                assert "/scratch/" in descriptors
+        started = time.monotonic()
+        if fault == "deadline":
+            eventually(lambda: project.state(job), lambda value: value == "failed", timeout=9)
+            assert (
+                json.loads(project.http(f"/conversions/{job}")[1])["failure"] == "deadline_exceeded"
+            )
+        elif fault in {"cancel", "late"}:
+            assert project.http(f"/conversions/{job}/cancel", method="POST")[0] == 200
+            if fault == "late":
+                project.docker("exec", executor, "rm", "/scratch/hold-reply")
+        elif fault in {"executor", "reply"}:
+            project.kill_main(executor)
+            eventually(lambda: project.state(job), lambda value: value == "retryable")
+            assert old_attempt() == "t|t"
+        elif fault == "worker":
+            project.kill_main(worker)
+            assert old_attempt() == "t|t"
+            expire()
+        elif fault == "ownership":
+            # Pause lease renewals without closing the live IPC socket. Maintenance
+            # must first revoke the old generation, then the worker observes that fence.
+            project.docker("pause", worker)
+            try:
+                expire()
+                maintain()
+                assert project.sql(f"SELECT generation FROM uvibe.jobs WHERE id='{job}';") == "2"
+            finally:
+                project.docker("unpause", worker)
+        elif fault == "database":
+            db = project.identifier("db")
+            project.docker("pause", db)
+            try:
+                eventually(child, lambda value: value != pid, timeout=7)
+            finally:
+                project.docker("unpause", db)
+            expire()
+            maintain()
+        elif fault == "native":
+            project.docker(
+                "exec", executor, "sh", "-c", f"kill -SEGV {int(pid)}; kill -CONT {int(pid)}"
+            )
+            eventually(lambda: project.state(job), lambda value: value == "retryable")
+            eventually(old_attempt, lambda value: value == "f|t")
+            expire()
+            maintain()
+
+        if fault not in {"executor", "reply", "late"}:
+            eventually(child, lambda value: value != pid, timeout=7)
+            assert time.monotonic() - started < 9
+        if fault in {"cancel", "deadline", "late"}:
+            eventually(old_attempt, lambda value: value == "f|t")
+            assert project.http(f"/conversions/{job}/result")[0] == 409
+            return
+        if fault in {"executor", "worker", "reply"}:
+            assert project.http(f"/conversions/{job}/result")[0] == 409
+            project.compose("up", "--no-build", "-d", "--wait", "worker")
+            expire()
+            maintain()
+        eventually(lambda: project.state(job), lambda value: value == "succeeded", timeout=30)
+        assert project.sql(f"SELECT generation FROM uvibe.jobs WHERE id='{job}';") == "2"
+        assert project.sql(f"SELECT count(*) FROM uvibe.artifacts WHERE job_id='{job}';") == "1"
+        assert project.http(f"/conversions/{job}/result")[1][4:8] == b"ftyp"
+        assert (
+            project.sql(
+                f"SELECT count(DISTINCT artifact_id) FROM uvibe.attempts WHERE job_id='{job}';"
+            )
+            == "2"
+        )
+    finally:
+        project.compose(*files, "stop", "worker", EXECUTOR)

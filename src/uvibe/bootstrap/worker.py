@@ -15,7 +15,8 @@ from uvibe.features.conversions.application import ExecuteConversion
 from uvibe.features.conversions.domain import Dispatch
 from uvibe.features.conversions.processing import TrustedProcessor
 from uvibe.infrastructure.database.connections import database
-from uvibe.infrastructure.multimedia.ffmpeg import FFmpeg, open_fixture
+from uvibe.infrastructure.multimedia.client import IsolatedMedia
+from uvibe.infrastructure.multimedia.fixtures import open_fixture
 from uvibe.infrastructure.observability.logging import configure_logging
 from uvibe.infrastructure.queue import QUEUE, Queue
 
@@ -60,7 +61,7 @@ async def run(settings: Settings) -> None:
                 storage,
                 settings.execution_seconds,
                 settings.storage_headroom_bytes,
-                FFmpeg(),
+                IsolatedMedia(),
                 open_fixture,
             ),
             boundary,

@@ -68,6 +68,14 @@ services:
       context: .
       target: worker
     cap_add: [SETUID, SETGID, KILL]
+    volumes:
+      - artifacts:/state
+      - media-ipc:/run/uvibe-media:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      media-executor:
+        condition: service_healthy
     environment:
       <<: *settings
       UVIBE_DATABASE_PASSWORD: ${UVIBE_WORKER_PASSWORD:-}
@@ -76,6 +84,30 @@ services:
       test: [CMD, /app/.venv/bin/python, -m, uvibe.bootstrap.worker, health]
       interval: 5s
       timeout: 3s
+      retries: 5
+
+  media-executor:
+    <<: *runtime
+    image: ${UVIBE_EXECUTOR_IMAGE:-uvibe-media-executor:latest}
+    build:
+      context: .
+      target: executor
+    profiles: [processing]
+    network_mode: none
+    ipc: none
+    init: true
+    restart: on-failure
+    volumes: [media-ipc:/run/uvibe-media]
+    tmpfs: ["/scratch:size=1m,nr_inodes=64,mode=0700,uid=10003,gid=10001,nosuid,nodev,noexec"]
+    mem_limit: 192m
+    memswap_limit: 192m
+    cpus: 1.0
+    pids_limit: 32
+    stop_grace_period: 5s
+    healthcheck:
+      test: [CMD-SHELL, "test -f /scratch/ready && test -S /run/uvibe-media/executor.sock"]
+      interval: 2s
+      timeout: 1s
       retries: 5
 
   maintenance:
@@ -134,3 +166,9 @@ networks:
 volumes:
   pgdata:
   artifacts:
+  media-ipc:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64k,nr_inodes=32,mode=0711,uid=10003,gid=10001,nosuid,nodev,noexec"

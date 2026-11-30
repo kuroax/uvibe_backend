@@ -1,6 +1,6 @@
 # ADR 0003 · Native multimedia tools in the trusted worker
 
-Accepted for local development.
+Native package and profile decisions accepted for local development. [ADR 0004](0004-isolated-media-execution.md) supersedes the runtime placement and descriptor transfer decisions.
 
 ## Context
 

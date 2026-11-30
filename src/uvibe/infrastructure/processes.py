@@ -59,7 +59,7 @@ def signal_group(group: int, sig: signal.Signals) -> None:
 
 
 def abort_boundary() -> NoReturn:
-    logger.critical("worker_containment_failed")
+    logger.critical("process_containment_failed")
     os._exit(70)
 
 
@@ -103,6 +103,7 @@ async def supervise_command(
     deadline_seconds: float,
     *,
     stdout_limit: int = RETAINED_BYTES,
+    drop_identity: bool = True,
 ) -> ProcessResult:
     start = asyncio.get_running_loop().time()
     launcher = asyncio.create_task(
@@ -114,16 +115,18 @@ async def supervise_command(
             env={"LANG": "C.UTF-8"},
             cwd="/",
             pass_fds=descriptors,
-            user=CHILD_UID,
-            group=CHILD_UID,
-            extra_groups=[],
+            user=CHILD_UID if drop_identity else None,
+            group=CHILD_UID if drop_identity else None,
+            extra_groups=[] if drop_identity else None,
             start_new_session=True,
             limit=8192,
         )
     )
     cancelled = False
     try:
-        child = await asyncio.shield(launcher)
+        child = await asyncio.wait_for(asyncio.shield(launcher), KILL_GRACE)
+    except TimeoutError:
+        abort_boundary()
     except asyncio.CancelledError:
         cancelled = True
         try:
