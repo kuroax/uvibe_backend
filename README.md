@@ -109,4 +109,6 @@ docker buildx build --load --target verification --tag uvibe-durable-tests:local
 UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s tests/integration/test_durable_containers.py
 ```
 
+Review the [runtime security procedure and disposition register](docs/security/README.md) when changing image pins, platform, native packages, or the Python lockfile.
+
 The container suite creates and tears down a uniquely named project, credentials, and volumes. Run it against a local Docker daemon. The verification image contains tests and development dependencies. The default runtime serves API and Maintenance. The worker target includes generated local fixtures. The executor target contains the signed native packages and a standard-library Python entry point. Successful executor startup requires the Compose network, PID, filesystem and privilege settings. A bounded IPC tmpfs volume holds the lock and socket. The executor recreates the listener at startup. [Architecture](docs/architecture.md), [Durable processing ADR](docs/adr/0001-durable-processing.md), [Artifact storage ADR](docs/adr/0002-local-artifact-lifecycle.md), [Native multimedia ADR](docs/adr/0003-native-multimedia.md), [Isolated execution ADR](docs/adr/0004-isolated-media-execution.md), [Repository instructions](AGENTS.md).

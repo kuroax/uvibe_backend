@@ -1,0 +1,49 @@
+PostgreSQL HBA rules:
+local|local|trust
+host|127.0.0.1|trust
+host|::1|trust
+local|local|trust
+host|127.0.0.1|trust
+host|::1|trust
+host|all|scram-sha-256
+PostgreSQL loaded libraries:
+/usr/lib/aarch64-linux-gnu/libcrypto.so.3
+/usr/lib/aarch64-linux-gnu/libssl.so.3
+/usr/lib/aarch64-linux-gnu/libxml2.so.2.9.14
+/usr/lib/aarch64-linux-gnu/libzstd.so.1.5.7
+api
+Uid:	10001	10001	10001	10001
+Gid:	10001	10001	10001	10001
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	0000000000000000
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+worker
+Uid:	0	0	0	0
+Gid:	10001	10001	10001	10001
+CapPrm:	00000000000000e0
+CapEff:	00000000000000e0
+CapBnd:	00000000000000e0
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+maintenance
+Uid:	0	0	0	0
+Gid:	10001	10001	10001	10001
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	0000000000000000
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+media-executor
+Uid:	10003	10003	10003	10003
+Gid:	10001	10001	10001	10001
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	0000000000000000
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2

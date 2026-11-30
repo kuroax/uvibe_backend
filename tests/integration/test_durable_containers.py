@@ -119,7 +119,11 @@ class Project:
 
     def submit(self, key: str, media: dict[str, str] | None = None) -> UUID:
         code, data = self.http("/conversions", method="POST", key=key, media=media)
-        assert code == 202, (code, data)
+        assert code == 202, (
+            code,
+            data,
+            self.compose("logs", "--no-log-prefix", "--tail", "12", "api", "maintenance"),
+        )
         record = json.loads(data)
         assert record["state"] == "queued"
         assert set(record) == {"id", "state", "created_at", "updated_at", "failure", "result_url"}
@@ -557,10 +561,9 @@ def test_real_database_adapters_and_linux_supervisor(project: Project) -> None:
             "tests/fixtures/namespace_probe.py",
         )
         try:
+            probe_output = f"/tmp/probe-state/staging/{PROBE}/output"  # noqa: S108
             data = eventually(
-                lambda: project.docker(
-                    "exec", container, "cat", f"/state/staging/{PROBE}/output", check=False
-                ),
+                lambda: project.docker("exec", container, "cat", probe_output, check=False),
                 bool,
             )
             report = json.loads(data)
@@ -876,6 +879,123 @@ ffmpeg.execute = realtime
 executor.send_receipt = delayed
 executor.main()
 """
+
+
+@pytest.mark.parametrize("phase", ["ffprobe", "input", "output", "truncated-output"])
+def test_cancellation_during_media_execution(
+    fault_project: Project, tmp_path: Path, phase: str
+) -> None:
+    project = fault_project
+    script = "/media-cancellation.py"
+    source = ROOT / "tests/fixtures/media_cancellation.py"
+    services = {
+        EXECUTOR: {
+            "command": [EXECUTOR_PYTHON, script, "executor", phase],
+            "volumes": [f"{source}:{script}:ro"],
+            "restart": "no",
+        }
+    }
+    if phase != "ffprobe":
+        services["worker"] = {
+            "command": [PYTHON, script, "worker", phase],
+            "volumes": [f"{source}:{script}:ro"],
+        }
+    override = tmp_path / "cancellation.json"
+    override.write_text(json.dumps({"services": services}))
+    files = ("-f", "compose.yaml", "-f", str(override))
+    project.compose(*files, "up", "--no-build", "-d", "--wait", "worker")
+    executor = project.identifier(EXECUTOR)
+    worker = project.identifier("worker")
+    media = (
+        {"operation": "wav-to-mp3", "fixture": "tone-wav"}
+        if phase in {"ffprobe", "input"}
+        else {"operation": "remux-mp4", "fixture": "av-mkv"}
+    )
+
+    def probe_pid() -> str:
+        return project.docker(
+            "exec",
+            executor,
+            EXECUTOR_PYTHON,
+            "-c",
+            """
+from pathlib import Path
+for name in Path('/proc').glob('[0-9]*/comm'):
+    try:
+        if name.read_text().strip() == 'ffprobe':
+            print(name.parent.name)
+    except FileNotFoundError:
+        pass
+""",
+        )
+
+    def attempt() -> str:
+        return project.sql(
+            f"SELECT (exited_at IS NULL), reserved FROM uvibe.attempts "
+            f"WHERE job_id='{job}' AND generation=1;"
+        )
+
+    try:
+        if phase != "input":
+            project.docker("exec", executor, "touch", "/scratch/arm")
+        job = project.submit(f"mid-{phase}", media)
+        pid = ""
+        if phase == "ffprobe":
+            pid = eventually(probe_pid, str.isdecimal, timeout=5)
+        else:
+            eventually(
+                lambda: project.docker(
+                    "exec",
+                    worker,
+                    "sh",
+                    "-c",
+                    "test -f /tmp/ipc-partial && echo partial",
+                    check=False,
+                ),
+                bool,
+                timeout=5,
+            )
+        started = time.monotonic()
+        assert project.http(f"/conversions/{job}/cancel", method="POST")[0] == 200
+        assert project.state(job) == "cancelled"
+        if pid:
+            eventually(probe_pid, lambda value: value != pid, timeout=5)
+        if phase == "truncated-output":
+            # Queue completion proves that the worker consumed the incomplete reply.
+            eventually(
+                lambda: project.sql(
+                    f"SELECT q.status FROM uvibe_queue.procrastinate_jobs q JOIN uvibe.attempts a "
+                    f"ON q.id=a.dispatch_id WHERE a.job_id='{job}';"
+                ),
+                lambda value: value in {"succeeded", "failed", "aborted"},
+                timeout=8,
+            )
+            assert attempt() == "t|t"
+        else:
+            eventually(attempt, lambda value: value == "f|t", timeout=8)
+        assert time.monotonic() - started < 10
+        assert project.http(f"/conversions/{job}/result")[0] == 409
+        assert project.sql(f"SELECT count(*) FROM uvibe.artifacts WHERE job_id='{job}';") == "0"
+        project.compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "maintenance",
+            PYTHON,
+            "-m",
+            "uvibe.bootstrap.maintenance",
+            "once",
+        )
+        assert attempt() == ("t|t" if phase == "truncated-output" else "f|f")
+
+        # With automatic restart disabled, successful subsequent work confirms the
+        # same executor recovered its single connection slot and the worker stayed usable.
+        successor = project.submit(f"after-{phase}", media)
+        eventually(lambda: project.state(successor), lambda value: value == "succeeded")
+        assert project.http(f"/conversions/{successor}/result")[0] == 200
+        assert project.docker("inspect", "--format", "{{.RestartCount}}", executor) == "0"
+    finally:
+        project.compose(*files, "stop", "worker", EXECUTOR)
 
 
 @pytest.mark.parametrize(

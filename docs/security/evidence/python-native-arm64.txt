@@ -1,0 +1,21 @@
+Scope: the final runtime, worker and executor image IDs in this directory.
+Observed 2026-11-30 UTC on Linux ARM64 using network-isolated containers.
+
+All three images:
+  python -c 'import pyexpat, ssl, sqlite3, zlib; print(pyexpat.EXPAT_VERSION, ssl.OPENSSL_VERSION, sqlite3.sqlite_version, zlib.ZLIB_RUNTIME_VERSION)'
+  expat_2.9.0 OpenSSL 3.5.9 29 Sep 2026 3.46.1 1.3.1
+
+  ldd on pyexpat's module file reports libc.so.6 and the ELF loader.
+  No dynamic libexpat dependency. Python's bundled code is independent of Debian libexpat1.
+
+Runtime image:
+  import _zstd, compression.zstd; compression.zstd.zstd_version == '1.5.7'
+  _zstd.cpython-314-aarch64-linux-gnu.so maps libzstd.so.1 from /lib/aarch64-linux-gnu/.
+  dpkg-query reports libzstd1 1.5.7+dfsg-1+deb13u1 (the Debian backport).
+
+Psycopg binary:
+  psycopg.pq.version() returned 180006.
+  ctypes OpenSSL_version(0) from psycopg_binary.libs/libcrypto-*.so.3 returned OpenSSL 3.5.9 29 Sep 2026.
+
+Executor:
+  ffprobe -buildconf reports --enable-gnutls.

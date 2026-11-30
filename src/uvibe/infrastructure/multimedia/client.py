@@ -3,7 +3,6 @@
 import asyncio
 import os
 import stat
-from contextlib import suppress
 from time import monotonic
 from uuid import uuid4
 
@@ -192,9 +191,14 @@ class IsolatedMedia:
         finally:
             if writer is not None:
                 writer.close()
-                with suppress(OSError, TimeoutError):
+                try:
                     async with asyncio.timeout(IO_SECONDS):
                         await writer.wait_closed()
+                except OSError, TimeoutError:
+                    writer.transport.abort()
+                except asyncio.CancelledError:
+                    writer.transport.abort()
+                    raise
 
     async def inspect(
         self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float

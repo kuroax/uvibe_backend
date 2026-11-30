@@ -1,0 +1,69 @@
+Official PostgreSQL 18 Trixie, linux/arm64, /usr/local/bin/gosu
+sha256:c216cb762520edb5ab0acb21cb9bc4bcc5f1544d365e8952a21514f04ea233ee
+
+/gosu: go1.24.6
+	path	github.com/tianon/gosu
+	mod	github.com/tianon/gosu	v1.20.0
+	dep	github.com/moby/sys/user	v0.4.1	h1:RgjRlaDKi/Xmyrz4t8lyzXT6v2ooFeO/7xtchmhVWE0=
+	dep	golang.org/x/sys	v0.1.0	h1:kunALQeHf1/185U1i0GOB/fy1IPRDDpuoOOqRReG57U=
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	-trimpath=true
+	build	DefaultGODEBUG=asynctimerchan=1,gotestjsonbuildtext=1,gotypesalias=0,httplaxcontentlength=1,httpmuxgo121=1,httpservecontentkeepheaders=1,multipathtcp=0,panicnil=1,randseednop=0,rsa1024min=0,tls10server=1,tls3des=1,tlsmlkem=0,tlsrsakex=1,tlsunsafeekm=1,winreadlinkvolume=0,winsymlink=0,x509keypairleaf=0,x509negativeserial=1,x509rsacrt=0,x509usepolicies=0
+	build	CGO_ENABLED=0
+	build	GOARCH=arm64
+	build	GOOS=linux
+	build	GOARM64=v8.0
+	build	vcs=git
+	build	vcs.revision=1.20
+	build	vcs.time=1970-01-01T00:00:00Z
+	build	vcs.modified=false
+Go: go1.26.10
+Scanner: govulncheck@v1.1.4
+DB: https://vuln.go.dev
+DB updated: 2026-11-24 15:56:00 +0000 UTC
+{
+  "protocol_version": "v1.0.0",
+  "scanner_name": "govulncheck",
+  "scanner_version": "v1.1.4",
+  "db": "https://vuln.go.dev",
+  "db_last_modified": "2026-11-24T15:56:00Z",
+  "scan_level": "symbol",
+  "scan_mode": "binary"
+}
+
+Binary scan of the Scout critical and high matches. Package/symbol indicate a govulncheck match.
+CVE-2025-58187 GO-2025-4007  package=none  symbol=none
+CVE-2025-58188 GO-2025-4013  package=none  symbol=none
+CVE-2025-61723 GO-2025-4009  package=none  symbol=none
+CVE-2025-61725 GO-2025-4006  package=none  symbol=none
+CVE-2025-61726 GO-2026-4341  package=none  symbol=none
+CVE-2025-61729 GO-2025-4155  package=none  symbol=none
+CVE-2025-68121 GO-2026-4337  package=none  symbol=none
+CVE-2026-25679 GO-2026-4601  package=none  symbol=none
+CVE-2026-32280 GO-2026-4947  package=none  symbol=none
+CVE-2026-32281 GO-2026-4946  package=none  symbol=none
+CVE-2026-32283 GO-2026-4870  package=none  symbol=none
+CVE-2026-33811 GO-2026-4981  package=none  symbol=none
+CVE-2026-33814 GO-2026-4918  package=none  symbol=none
+CVE-2026-33818 GO-2026-5972  package=none  symbol=none
+CVE-2026-39820 GO-2026-4986  package=none  symbol=none
+CVE-2026-39821 GO-2026-5026  package=none  symbol=none
+CVE-2026-39822 GO-2026-4970  package=os  symbol=none
+CVE-2026-39836 GO-2026-4971  package=none  symbol=none
+CVE-2026-42499 GO-2026-4977  package=none  symbol=none
+CVE-2026-42504 GO-2026-5038  package=none  symbol=none
+CVE-2026-56853 GO-2026-6089  package=none  symbol=none
+CVE-2026-56857 GO-2026-6604  package=none  symbol=none
+CVE-2026-56859 GO-2026-6088  package=none  symbol=none
+CVE-2026-56862 GO-2026-6090  package=none  symbol=none
+CVE-2026-56866 GO-2026-6605  package=none  symbol=none
+CVE-2026-78659 GO-2026-6603  package=none  symbol=none
+CVE-2026-78660 GO-2026-6610  package=none  symbol=none
+CVE-2026-78663 GO-2026-6612  package=none  symbol=none
+CVE-2026-78667 GO-2026-6609  package=none  symbol=none
+CVE-2026-78669 GO-2026-6611  package=none  symbol=none
+CVE-2026-94439 GO-2026-6613  package=none  symbol=none
+CVE-2026-94440 GO-2026-6608  package=none  symbol=none
+CVE-2026-97031 GO-2026-6607  package=none  symbol=none
+CVE-2026-97032 GO-2026-6617  package=none  symbol=none

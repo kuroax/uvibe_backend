@@ -1,0 +1,25 @@
+fsync|on
+full_page_writes|on
+listen_addresses|*
+password_encryption|scram-sha-256
+server_version|18.7 (Debian 18.7-1.pgdg13+5)
+ssl|off
+synchronous_commit|on
+unix_socket_permissions|0777
+wal_compression|off
+local|trust
+host|trust
+host|trust
+local|trust
+host|trust
+host|trust
+host|scram-sha-256
+plpgsql
+Name:	postgres
+Uid:	999	999	999	999
+Gid:	999	999	999	999
+CapEff:	0000000000000000
+CapBnd:	00000000a80425fb
+NoNewPrivs:	0
+Seccomp:	2
+0 published ports

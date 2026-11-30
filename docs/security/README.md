@@ -1,0 +1,17 @@
+# Runtime security review
+
+The approved scope is local trusted synthetic media. See the [finding register](dispositions.md) and the [November 2026 engineering report](2026-11-runtime-review.md).
+
+## Images and boundaries
+
+The Dockerfile pins the CPython 3.14 slim Trixie and uv image indexes by digest. The API, maintenance, provisioning and migration services share the runtime image. Worker uses the same Python dependencies and includes generated fixtures. Media Executor uses the Python base and a signed Debian snapshot for FFmpeg, FFprobe and their native dependencies. Compose pins one official PostgreSQL 18 Trixie index. The [architecture](../architecture.md) describes the process, network, database and storage boundaries.
+
+## Updating and reviewing
+
+1. Resolve the official tags and compare the index and target-platform digests. Review release notes, the desired support branch, and distribution advisories. For Debian changes, select a dated signed snapshot and compare the installed package revisions with the Trixie security tracker. Keep archive signature checks enabled.
+2. Build the production targets and obtain the PostgreSQL image by digest. Record the platform, build and base image digests, OS and language versions, and SBOM. Inspect wheel-bundled native libraries and static helper executables separately. Run `uv audit --locked`, `docker scout cves --platform linux/arm64 --format sarif --output REPORT local://IMAGE` and `docker scout sbom --format spdx local://IMAGE` for each distinct runtime artifact. Select the appropriate platform for each deployment target.
+3. Check command status and confirm that each report contains a parseable result from the intended artifact. Record the scanner version, UTC scan time and advisory snapshot time when the service exposes it. Triage scan failures separately. Compare findings by runtime, package and advisory ID, and investigate disappearances before declaring a fix.
+4. Review each new or changed critical or high finding against upstream and distribution evidence, then update the register. Expand lower-severity review for reachable untrusted inputs, credentials, privileges, known exploitation, and available fixes. Keep raw evidence and supported fixed versions alongside the reviewed facts. Run rebuilt runtime regression and repeat scans before approving a change of scope.
+5. Reopen dispositions on advisories, pin or platform changes, expanded inputs, or changes to a runtime's privileges, protocol or reachability. During active development, review unresolved high and critical items before the next security gate and at least monthly. The project owner decides whether to accept residual risk for a stated scope and time limit.
+
+Use `FIXED` when the affected artifact demonstrably includes a supported fix. Use `NOT AFFECTED` when evidence rules out the affected component or execution prerequisite for the specified artifact and configuration. Use `MITIGATED` for a verified control that reduces exposure to an installed vulnerability. Use `AFFECTED` for an open applicable vulnerability, `UNDER INVESTIGATION` when evidence is incomplete, and `RISK ACCEPTANCE REQUIRED` where advancement depends on an explicit owner decision. Retain all scanner matches in the evidence. OpenVEX may be useful when a downstream consumer needs artifact-specific machine-readable statements. The repository register retains runtime configuration and evidence context for decisions. [OpenVEX specification](https://github.com/openvex/spec/blob/main/OPENVEX-SPEC.md).

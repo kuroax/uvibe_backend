@@ -17,20 +17,22 @@ RUN uv sync --locked --no-build --no-editable
 FROM python-base AS runtime-base
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-# Dependency installation uses uv in the build stage. Remove the base image's pip tooling.
-RUN python -m pip uninstall --yes pip \
-    && rm -rf /usr/local/lib/python3.14/ensurepip
-
-FROM runtime-base AS multimedia-native
-# Signed Debian snapshots freeze the native dependency closure for each platform.
+# Signed Debian snapshots freeze package updates and the native dependency closure.
 # Snapshot Valid-Until must be disabled for historical indexes. Signatures remain required.
 RUN rm /etc/apt/sources.list.d/debian.sources \
     && printf '%s\n' \
        'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261129T000000Z/ trixie main' \
        'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261129T000000Z/ trixie-updates main' \
        'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20261129T000000Z/ trixie-security main' \
-       > /etc/apt/sources.list.d/multimedia.list \
+       > /etc/apt/sources.list.d/trixie-snapshot.list \
     && apt-get update -o Acquire::Retries=2 -o Acquire::https::Timeout=30 \
+    && apt-get install -y --no-install-recommends libzstd1=1.5.7+dfsg-1+deb13u1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip uninstall --yes pip \
+    && rm -rf /usr/local/lib/python3.14/ensurepip
+
+FROM runtime-base AS multimedia-native
+RUN apt-get update -o Acquire::Retries=2 -o Acquire::https::Timeout=30 \
     && apt-get install -y --no-install-recommends ffmpeg=7:7.1.5-0+deb13u1 libseccomp2 \
     && rm -rf /var/lib/apt/lists/*
 FROM multimedia-native AS trusted-fixtures

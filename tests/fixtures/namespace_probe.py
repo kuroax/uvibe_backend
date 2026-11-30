@@ -11,7 +11,10 @@ IDENTITY = UUID("c94cec37-6877-446d-bf5d-b308a488c6a9")
 
 
 async def main() -> None:
-    storage = PrivateStorage(Path("/state"))
+    # The deliberate boundary crash must leave its untracked output on private tmpfs.
+    root = Path("/tmp/probe-state")  # noqa: S108 - Private test-container tmpfs.
+    root.mkdir(mode=0o700)
+    storage = PrivateStorage(root)
     storage.initialize()
 
     async def authorized() -> bool:

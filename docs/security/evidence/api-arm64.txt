@@ -1,0 +1,111 @@
+sha256:c8163db16fe99391e12ee10bfe9ea633b29e0969eeb4020d039fc09f98bc09c9 uvibe-security-api@sha256:8091f43931a42777d8de4e55b066b7cfa33c3353d423d80ebe4490b3ad2d27fe linux/arm64
+13.8
+adduser	3.152
+apt	3.0.4
+base-files	13.8+deb13u8
+base-passwd	3.6.7
+bash	5.2.37-2+b10
+bsdutils	1:2.41.5-0+deb13u1
+ca-certificates	20250419+deb13u1
+coreutils	9.7-3
+dash	0.5.12-12
+debconf	1.5.91
+debian-archive-keyring	2025.1
+debianutils	5.23.2
+diffutils	1:3.10-4
+dpkg	1.22.22
+findutils	4.10.0-3
+gcc-14-base:arm64	14.2.0-19
+grep	3.11-4+b1
+gzip	1.13-1+deb13u1
+hostname	3.25
+init-system-helpers	1.69~deb13u1
+libacl1:arm64	2.3.2-2+b1
+libapt-pkg7.0:arm64	3.0.4
+libattr1:arm64	1:2.5.2-3
+libaudit-common	1:4.0.2-2+deb13u1
+libaudit1:arm64	1:4.0.2-2+deb13u1
+libblkid1:arm64	2.41.5-0+deb13u1
+libbsd0:arm64	0.12.2-2
+libbz2-1.0:arm64	1.0.8-6
+libc-bin	2.41-12+deb13u5
+libc6:arm64	2.41-12+deb13u5
+libcap-ng0:arm64	0.8.5-4+b1
+libcap2:arm64	1:2.75-10+deb13u1+b3
+libcrypt1:arm64	1:4.4.38-1
+libdb5.3t64:arm64	5.3.28+dfsg2-9
+libdebconfclient0:arm64	0.280
+libffi8:arm64	3.4.8-2
+libgcc-s1:arm64	14.2.0-19
+libgdbm6t64:arm64	1.24-2
+libgmp10:arm64	2:6.3.0+dfsg-3
+libhogweed6t64:arm64	3.10.1-1
+liblastlog2-2:arm64	2.41.5-0+deb13u1
+liblz4-1:arm64	1.10.0-4
+liblzma5:arm64	5.8.1-1+deb13u2
+libmd0:arm64	1.1.0-2+b1
+libmount1:arm64	2.41.5-0+deb13u1
+libncursesw6:arm64	6.5+20250216-2
+libnettle8t64:arm64	3.10.1-1
+libpam-modules:arm64	1.7.0-5
+libpam-modules-bin	1.7.0-5
+libpam-runtime	1.7.0-5
+libpam0g:arm64	1.7.0-5
+libpcre2-8-0:arm64	10.46-1~deb13u3
+libreadline8t64:arm64	8.2-6
+libseccomp2:arm64	2.6.0-2
+libselinux1:arm64	3.8.1-1
+libsemanage-common	3.8.1-1
+libsemanage2:arm64	3.8.1-1
+libsepol2:arm64	3.8.1-1
+libsmartcols1:arm64	2.41.5-0+deb13u1
+libsqlite3-0:arm64	3.46.1-7+deb13u2
+libssl3t64:arm64	3.5.9-1~deb13u1
+libstdc++6:arm64	14.2.0-19
+libsystemd0:arm64	257.13-1~deb13u1
+libtinfo6:arm64	6.5+20250216-2
+libudev1:arm64	257.13-1~deb13u1
+libuuid1:arm64	2.41.5-0+deb13u1
+libxxhash0:arm64	0.8.3-2
+libzstd1:arm64	1.5.7+dfsg-1+deb13u1
+login	1:4.16.0-2+really2.41.5-0+deb13u1
+login.defs	1:4.17.4-2
+mawk	1.3.4.20250131-1
+mount	2.41.5-0+deb13u1
+ncurses-base	6.5+20250216-2
+ncurses-bin	6.5+20250216-2
+netbase	6.5
+openssl	3.5.9-1~deb13u1
+openssl-provider-legacy	3.5.9-1~deb13u1
+passwd	1:4.17.4-2
+perl-base	5.40.1-6+deb13u1
+readline-common	8.2-6
+sed	4.9-2+deb13u1
+sqv	1.3.0-3+b2
+sysvinit-utils	3.14-4
+tar	1.35+dfsg-3.1
+tzdata	2026f-0+deb13u1
+util-linux	2.41.5-0+deb13u1
+zlib1g:arm64	1:1.3.dfsg+really1.3.1-1+deb13u1
+ffmpeg absent
+ffprobe absent
+postgres absent
+psql absent
+gosu absent
+3.14.10 (main, Nov 24 2026, 05:04:45) [GCC 14.2.0]
+binary 180006 OpenSSL 3.5.9 29 Sep 2026
+[('annotated-doc', '0.0.7'), ('annotated-types', '0.8.0'), ('anyio', '4.16.0'), ('asgiref', '3.13.0'), ('attrs', '26.1.0'), ('click', '8.5.1'), ('croniter', '7.0.0'), ('fastapi', '0.165.0'), ('h11', '0.16.0'), ('idna', '3.20'), ('opentelemetry-api', '1.45.2'), ('packaging', '26.4'), ('procrastinate', '3.12.0'), ('psycopg', '3.3.9'), ('psycopg-binary', '3.3.9'), ('psycopg-pool', '3.3.3'), ('pydantic', '2.14.4'), ('pydantic-settings', '2.16.3'), ('pydantic_core', '2.50.5'), ('python-dateutil', '4.0.0'), ('python-dotenv', '1.2.4'), ('starlette', '1.10.0'), ('typing-inspection', '0.4.5'), ('typing_extensions', '4.16.0'), ('tzdata', '2026.6'), ('uvibe', '0.1.0'), ('uvicorn', '0.54.0')]
+/app/.venv/lib/python3.14/site-packages/psycopg_binary.libs/libcom_err-6d8d18aa.so.2.1
+/app/.venv/lib/python3.14/site-packages/psycopg_binary.libs/libcom_err-ade663e2.so.3.0
+/app/.venv/lib/python3.14/site-packages/psycopg_binary.libs/libcrypt-258f54d5.so.1.1.0
+/app/.venv/lib/python3.14/site-packages/psycopg_binary.libs/libcrypto-5e36fb0e.so.3
+/app/.venv/lib/python3.14/site-packages/psycopg_binary.libs/libgssapi_krb5-2d78fad2.so.2.2
+/app/.venv/lib/python3.14/site-packages/psycopg_binary.libs/libk5crypto-08068307.so.3.1
+/app/.venv/lib/python3.14/site-packages/psycopg_binary.libs/libkeyutils-fe6e95a9.so.1.6
+/app/.venv/lib/python3.14/site-packages/psycopg_binary.libs/libkrb5-138a6e7a.so.3.3
+/app/.venv/lib/python3.14/site-packages/psycopg_binary.libs/libkrb5support-bba7dd31.so.0.1
+/app/.venv/lib/python3.14/site-packages/psycopg_binary.libs/liblber-39a5c986.so.2.0.200
+/app/.venv/lib/python3.14/site-packages/psycopg_binary.libs/libldap-ed13728f.so.2.0.200
+/app/.venv/lib/python3.14/site-packages/psycopg_binary.libs/libpq-53e4e5f8.so.5.18
+/app/.venv/lib/python3.14/site-packages/psycopg_binary.libs/libsasl2-076b3c1f.so.3.0.0
+/app/.venv/lib/python3.14/site-packages/psycopg_binary.libs/libssl-8f8630a8.so.3

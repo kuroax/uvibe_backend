@@ -35,6 +35,8 @@ jobs:
           uv run --locked lint-imports
       - name: Run tests
         run: uv run --locked pytest
+      - name: Audit locked Python dependencies
+        run: uv audit --locked
       - name: Build package
         run: uv build
       - name: Build disposable integration images
@@ -43,6 +45,10 @@ jobs:
           docker buildx build --load --target worker --tag uvibe-multimedia-check:local .
           docker buildx build --load --target executor --tag uvibe-executor-check:local .
           docker buildx build --load --target verification --tag uvibe-durable-tests:local .
+      - name: Record built image identities
+        run: |
+          docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{json .RepoDigests}}' \
+            uvibe-durable-check:local uvibe-multimedia-check:local uvibe-executor-check:local
       - name: Verify durable processing and artifact storage on PostgreSQL and Docker
         env:
           UVIBE_CONTAINER_TESTS: "1"
