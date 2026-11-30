@@ -3,7 +3,7 @@
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv6Address, ip_address
-from typing import ClassVar, Protocol
+from typing import BinaryIO, ClassVar, Protocol
 
 from uvibe.features.media_sources.destinations import all_addresses_public_unicast
 from uvibe.features.media_sources.providers import (
@@ -110,3 +110,13 @@ class AcquisitionPolicy:
         if not self.permits_addresses(tuple(map(str, addresses))):
             raise AcquisitionRejected("destination_denied")
         return AuthorizedDestination(source, addresses[0], min(answer.expires_at, deadline))
+
+
+@dataclass(frozen=True, slots=True)
+class ReceivedBytes:
+    """Completed transfer. Its scratch stream is owned by the transfer context."""
+
+    stream: BinaryIO = field(repr=False)
+    size: int
+    sha256: str
+    source: SourceAssessment

@@ -21,19 +21,7 @@ from uvibe.features.artifacts.application import (
     StorageSpace,
     chunks,
 )
-
-OPEN_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-OPEN_NEW = os.O_WRONLY | os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL
-OPEN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-
-
-@contextmanager
-def directory_fd(path: Path | str, parent: int | None = None) -> Iterator[int]:
-    fd = os.open(path, OPEN_DIRECTORY, dir_fd=parent)
-    try:
-        yield fd
-    finally:
-        os.close(fd)
+from uvibe.filesystem import OPEN_NEW, OPEN_READ, directory_fd
 
 
 def validate(stream: BinaryIO, artifact: Artifact, copy: BinaryIO | None = None) -> None:

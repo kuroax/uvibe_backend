@@ -1,0 +1,20 @@
+"""Install the acquisition ledger in a disposable database and provision a test-only role."""
+
+import os
+from importlib.resources import files
+
+import psycopg
+from psycopg import sql
+
+with psycopg.connect(os.environ["UVIBE_SCOPED_ADMIN_DSN"]) as conn:
+    conn.execute("CREATE SCHEMA uvibe")
+    conn.execute(
+        files("uvibe.infrastructure.database").joinpath("004_scoped_acquisition.sql").read_text()
+    )
+    conn.execute(
+        sql.SQL("CREATE ROLE uvibe_scoped_test LOGIN PASSWORD {}").format(
+            sql.Literal(os.environ["UVIBE_SCOPED_PASSWORD"])
+        )
+    )
+    conn.execute("GRANT USAGE ON SCHEMA uvibe TO uvibe_scoped_test")
+    conn.execute("GRANT SELECT, INSERT, UPDATE ON uvibe.acquisitions TO uvibe_scoped_test")

@@ -191,6 +191,7 @@ def disposable_project(home: Path) -> Iterator[Project]:
             "Applied business 001",
             "Applied business 002",
             "Applied business 003",
+            "Applied business 004",
         ]
         eventually(lambda: sandbox.http("/health/ready")[0], lambda code: code == 200)
         code, data = sandbox.http("/conversions", method="POST", key="pending-storage-audit")
@@ -240,6 +241,15 @@ def test_durable_http_and_permissions(project: Project) -> None:
     assert api["HostConfig"]["PortBindings"]["8000/tcp"][0]["HostIp"] == "127.0.0.1"
     assert {mount["Destination"]: mount["RW"] for mount in api["Mounts"]}["/state"] is False
     assert all(mount["Destination"] != "/var/run/docker.sock" for mount in inspection["Mounts"])
+
+    for role in ("uvibe_api", "uvibe_worker", "uvibe_maintenance"):
+        assert (
+            project.sql(
+                f"SELECT has_table_privilege('{role}', 'uvibe.acquisitions', "
+                "'SELECT,INSERT,UPDATE');"
+            )
+            == "f"
+        )
 
     job = project.submit("flow")
     assert eventually(lambda: project.state(job), lambda value: value == "succeeded") == "succeeded"
@@ -395,7 +405,11 @@ def test_existing_schema_upgrade_preserves_retained_artifacts(project: Project) 
     finally:
         project.env["UVIBE_IMAGE"] = previous_image
     command = ("run", "--rm", "--no-deps", "-e", "UVIBE_DATABASE_NAME=uvibe_upgrade", "migrate")
-    assert project.compose(*command) == "Applied business 002\nApplied business 003"
+    assert project.compose(*command).splitlines() == [
+        "Applied business 002",
+        "Applied business 003",
+        "Applied business 004",
+    ]
     assert not project.compose(*command)
     assert project.sql(r"""
         \connect uvibe_upgrade

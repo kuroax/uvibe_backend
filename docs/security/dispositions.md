@@ -90,3 +90,5 @@ The [raw inventories](evidence/) retain the remaining medium, low and unspecifie
 The acquisition adapter uses CPython's TCP TLS client with trusted CA files and PKIX hostname verification. Its configuration leaves DANE, CRL checking, and Suite B off. Its request path uses neither QUIC, DTLS, CMS nor application-managed EVP ciphers. OpenSSL reports fixes in 3.5.10 for those prerequisite-specific issues affecting 3.5.9. The library-level dispositions remain open, and supported package availability must be reviewed before external activation. [OpenSSL 3.5 advisories](https://openssl-library.org/news/vulnerabilities-3.5/).
 
 The ARM64 transport review preserves the full API, Worker and Executor inventories. The only added advisory match compared with the multimedia trust inventories is the HEVC finding above. [Acquisition transport scan evidence](evidence/acquisition-transport-scans-arm64.tar.gz).
+
+The scoped quarantine ARM64 rebuild reproduced the previous API, Worker and Executor advisory IDs and severities. The existing dispositions continue to apply. [Scoped quarantine scan evidence](evidence/scoped-quarantine-scans-arm64.tar.gz).

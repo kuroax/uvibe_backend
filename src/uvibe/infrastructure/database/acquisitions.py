@@ -1,0 +1,300 @@
+"""PostgreSQL acquisition ledger. All deadlines and transitions use the database clock."""
+
+from dataclasses import dataclass
+from uuid import UUID, uuid4
+
+from psycopg.rows import class_row
+from psycopg_pool import AsyncConnectionPool
+
+from uvibe.features.media_sources.coordinator import Receipt
+from uvibe.features.media_sources.scoped import (
+    AcquisitionGrant,
+    Principal,
+    SealedInput,
+    TransferScope,
+)
+
+# Serialized admission, independent of the output artifact budget.
+_ADMISSION_LOCK = 8391045576241005
+_MAX_RESERVED_BYTES = 1024 * 1024
+_MAX_RESERVED = 128
+_MAX_OUTSTANDING = 4
+_BATCH = 16
+_SEAL_COLUMNS = """
+    id AS acquisition_id, principal_id, provider_id, source_id, final_origin,
+    received_bytes AS size, sha256, object_id, finished_at AS sealed_at,
+    expires_at, valid_until AS authorization_until
+"""
+_AUTHORIZED = """
+    revoked_at IS NULL AND valid_from <= clock_timestamp() AND valid_until > clock_timestamp()
+"""
+_REFERENCE_AVAILABLE = """
+    state = 'sealed' AND integrity_failed_at IS NULL AND deletion_started_at IS NULL
+    AND expires_at > clock_timestamp()
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class PostgresAcquisitions:
+    pool: AsyncConnectionPool
+    sealed_retention_seconds: int = 3600
+    partial_retention_seconds: int = 60
+
+    def __post_init__(self) -> None:
+        if (
+            not 1 <= self.sealed_retention_seconds <= 86400
+            or not 0 <= self.partial_retention_seconds <= 3600
+        ):
+            raise ValueError("invalid quarantine retention")
+
+    async def register(self, grant: AcquisitionGrant) -> None:
+        """Provision trusted synthetic authority. No runtime or client route calls this."""
+        if (
+            grant.valid_from.utcoffset() is None
+            or grant.valid_until.utcoffset() is None
+            or any(not host.endswith(".test") for host in grant.scope.destination_hosts)
+        ):
+            raise ValueError("invalid synthetic grant")
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """INSERT INTO uvibe.acquisitions (
+                    id, principal_id, provider_id, source_id, original_host, original_path,
+                    destination_hosts, operation, max_bytes, valid_from, valid_until
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    grant.acquisition_id,
+                    grant.principal_id,
+                    grant.scope.provider_id,
+                    grant.scope.source_id,
+                    grant.original_host,
+                    grant.original_path,
+                    list(grant.scope.destination_hosts),
+                    grant.operation,
+                    grant.scope.max_bytes,
+                    grant.valid_from,
+                    grant.valid_until,
+                ),
+            )
+
+    async def grant(self, acquisition_id: UUID) -> AcquisitionGrant | None:
+        async with self.pool.connection() as conn:
+            result = await conn.execute(
+                """SELECT id, principal_id, original_host, original_path, provider_id, source_id,
+                          destination_hosts, max_bytes, valid_from, valid_until
+                   FROM uvibe.acquisitions WHERE id = %s""",
+                (acquisition_id,),
+            )
+            row = await result.fetchone()
+        if row is None:
+            return None
+        return AcquisitionGrant(
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            TransferScope(row[4], row[5], tuple(row[6]), row[7]),
+            row[8],
+            row[9],
+        )
+
+    async def admit(self, grant: AcquisitionGrant, boundary_id: UUID) -> bool:
+        async with self.pool.connection() as conn:
+            await conn.execute("SELECT pg_advisory_xact_lock(%s)", (_ADMISSION_LOCK,))
+            result = await conn.execute(
+                """SELECT COALESCE(sum(reserved_bytes), 0), count(*),
+                          count(*) FILTER (WHERE state <> 'sealed')
+                   FROM uvibe.acquisitions WHERE reserved_bytes > 0"""
+            )
+            usage = await result.fetchone()
+            if usage is None or (
+                usage[0] + 2 * grant.scope.max_bytes > _MAX_RESERVED_BYTES
+                or usage[1] >= _MAX_RESERVED
+                or usage[2] >= _MAX_OUTSTANDING
+            ):
+                return False
+            update = await conn.execute(
+                f"""UPDATE uvibe.acquisitions
+                    SET state = 'pending', boundary_id = %s, admitted_at = clock_timestamp(),
+                        reserved_bytes = 2 * max_bytes
+                    WHERE id = %s AND principal_id = %s AND state = 'granted' AND {_AUTHORIZED}
+                """,  # noqa: S608
+                (boundary_id, grant.acquisition_id, grant.principal_id),
+            )
+            return update.rowcount == 1
+
+    async def claim(self, grant: AcquisitionGrant, boundary_id: UUID) -> UUID | None:
+        token = uuid4()
+        async with self.pool.connection() as conn:
+            update = await conn.execute(
+                f"""UPDATE uvibe.acquisitions
+                    SET state = 'transferring', token = %s, started_at = clock_timestamp(),
+                        attempt_until = clock_timestamp() + interval '20 seconds'
+                    WHERE id = %s AND principal_id = %s AND boundary_id = %s
+                      AND state = 'pending' AND {_AUTHORIZED}
+                      AND admitted_at + interval '60 seconds' > clock_timestamp()
+                """,  # noqa: S608
+                (token, grant.acquisition_id, grant.principal_id, boundary_id),
+            )
+            return token if update.rowcount == 1 else None
+
+    async def active(self, acquisition_id: UUID, token: UUID) -> bool:
+        async with self.pool.connection() as conn:
+            cursor = await conn.execute(
+                f"""SELECT 1 FROM uvibe.acquisitions
+                    WHERE id = %s AND token = %s AND state = 'transferring'
+                      AND attempt_until > clock_timestamp() AND {_AUTHORIZED}
+                """,  # noqa: S608
+                (acquisition_id, token),
+            )
+            return await cursor.fetchone() is not None
+
+    async def accept(self, grant: AcquisitionGrant, token: UUID, receipt: Receipt) -> bool:
+        async with self.pool.connection() as conn:
+            result = await conn.execute(
+                f"""UPDATE uvibe.acquisitions
+                    SET state = 'sealed', object_id = token, final_origin = %s,
+                        received_bytes = %s, sha256 = %s, finished_at = clock_timestamp(),
+                        expires_at = clock_timestamp() + make_interval(secs => %s),
+                        check_at = clock_timestamp(), reserved_bytes = %s
+                    WHERE id = %s AND principal_id = %s AND token = %s AND state = 'transferring'
+                      AND attempt_until > clock_timestamp() AND {_AUTHORIZED}
+                      AND %s BETWEEN 1 AND max_bytes
+                      AND EXISTS (SELECT 1 FROM unnest(destination_hosts) AS host
+                                  WHERE %s = 'https://' || host)
+                """,  # noqa: S608
+                (
+                    receipt.final_origin,
+                    receipt.size,
+                    receipt.sha256,
+                    self.sealed_retention_seconds,
+                    receipt.size,
+                    grant.acquisition_id,
+                    grant.principal_id,
+                    token,
+                    receipt.size,
+                    receipt.final_origin,
+                ),
+            )
+            return result.rowcount == 1
+
+    async def fail(self, acquisition_id: UUID, token: UUID, reason: str) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """UPDATE uvibe.acquisitions SET state = 'stopped', finished_at = clock_timestamp(),
+                       failure = CASE WHEN revoked_at IS NOT NULL THEN 'authorization_revoked'
+                           WHEN valid_until <= clock_timestamp() THEN 'authorization_expired'
+                           WHEN attempt_until <= clock_timestamp() THEN 'attempt_expired'
+                           ELSE %s END,
+                       cleanup_at = clock_timestamp() + make_interval(secs => %s)
+                   WHERE id = %s AND token = %s AND state = 'transferring'""",
+                (reason, self.partial_retention_seconds, acquisition_id, token),
+            )
+
+    async def cancel(self, acquisition_id: UUID, principal: Principal) -> bool:
+        async with self.pool.connection() as conn:
+            result = await conn.execute(
+                """UPDATE uvibe.acquisitions
+                   SET state = 'stopped', finished_at = clock_timestamp(), failure = 'cancelled',
+                       cleanup_at = clock_timestamp() + make_interval(secs => %s)
+                   WHERE id = %s AND principal_id = %s AND state IN ('pending', 'transferring')""",
+                (self.partial_retention_seconds, acquisition_id, principal.id),
+            )
+            return result.rowcount == 1
+
+    async def revoke(self, acquisition_id: UUID) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """UPDATE uvibe.acquisitions SET revoked_at = clock_timestamp()
+                   WHERE id = %s AND revoked_at IS NULL""",
+                (acquisition_id,),
+            )
+
+    async def reference(
+        self, acquisition_id: UUID, principal: Principal, boundary_id: UUID
+    ) -> SealedInput | None:
+        async with (
+            self.pool.connection() as conn,
+            conn.cursor(row_factory=class_row(SealedInput)) as cur,
+        ):
+            await cur.execute(
+                f"""SELECT {_SEAL_COLUMNS} FROM uvibe.acquisitions
+                    WHERE id = %s AND principal_id = %s AND boundary_id = %s
+                      AND {_REFERENCE_AVAILABLE}
+                      AND {_AUTHORIZED}""",  # noqa: S608
+                (acquisition_id, principal.id, boundary_id),
+            )
+            return await cur.fetchone()
+
+    async def due_integrity_checks(self, boundary_id: UUID) -> list[SealedInput]:
+        async with (
+            self.pool.connection() as conn,
+            conn.cursor(row_factory=class_row(SealedInput)) as cur,
+        ):
+            await cur.execute(
+                f"""SELECT {_SEAL_COLUMNS} FROM uvibe.acquisitions
+                    WHERE boundary_id = %s AND check_at <= clock_timestamp()
+                      AND {_REFERENCE_AVAILABLE}
+                      AND {_AUTHORIZED}
+                    ORDER BY check_at, id LIMIT %s""",  # noqa: S608
+                (boundary_id, _BATCH),
+            )
+            return await cur.fetchall()
+
+    async def record_integrity(self, acquisition_id: UUID, *, valid: bool) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """UPDATE uvibe.acquisitions SET
+                       check_at = CASE WHEN %s THEN clock_timestamp() + interval '60 seconds' END,
+                       integrity_failed_at = CASE WHEN NOT %s THEN clock_timestamp() END
+                   WHERE id = %s AND state = 'sealed' AND integrity_failed_at IS NULL
+                     AND deletion_started_at IS NULL""",
+                (valid, valid, acquisition_id),
+            )
+
+    async def prepare_cleanup(self, boundary_id: UUID) -> list[tuple[UUID, UUID | None]]:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """UPDATE uvibe.acquisitions SET state = 'stopped',
+                       finished_at = clock_timestamp(),
+                       failure = CASE WHEN revoked_at IS NOT NULL THEN 'authorization_revoked'
+                           WHEN valid_until <= clock_timestamp() THEN 'authorization_expired'
+                           WHEN state = 'pending' THEN 'pending_expired'
+                           ELSE 'interrupted' END,
+                       cleanup_at = clock_timestamp() + make_interval(secs => %s)
+                   WHERE boundary_id = %s AND reserved_bytes > 0
+                     AND state IN ('pending', 'transferring')
+                     AND (revoked_at IS NOT NULL OR valid_until <= clock_timestamp()
+                          OR attempt_until <= clock_timestamp()
+                          OR (state = 'pending'
+                              AND admitted_at + interval '60 seconds' <= clock_timestamp()))""",
+                (self.partial_retention_seconds, boundary_id),
+            )
+            result = await conn.execute(
+                """WITH due AS (
+                    SELECT id FROM uvibe.acquisitions
+                    WHERE boundary_id = %s AND reserved_bytes > 0 AND (
+                        cleanup_at <= clock_timestamp()
+                        OR (state = 'sealed' AND deletion_started_at IS NULL AND (
+                            expires_at <= clock_timestamp() OR valid_until <= clock_timestamp()
+                            OR revoked_at IS NOT NULL
+                            OR integrity_failed_at IS NOT NULL))
+                    )
+                    ORDER BY COALESCE(cleanup_at, expires_at, finished_at), id LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE uvibe.acquisitions a SET
+                    deletion_started_at = COALESCE(a.deletion_started_at, clock_timestamp()),
+                    cleanup_at = clock_timestamp() + interval '5 seconds'
+                FROM due WHERE a.id = due.id RETURNING a.id, a.token""",
+                (boundary_id, _BATCH),
+            )
+            return await result.fetchall()
+
+    async def release(self, acquisition_id: UUID) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """UPDATE uvibe.acquisitions SET deleted_at = clock_timestamp(), reserved_bytes = 0,
+                       cleanup_at = NULL, check_at = NULL
+                   WHERE id = %s AND deletion_started_at IS NOT NULL AND reserved_bytes > 0""",
+                (acquisition_id,),
+            )

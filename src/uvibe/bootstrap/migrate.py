@@ -75,6 +75,13 @@ def migration_scripts() -> tuple[tuple[str, str, str], ...]:
             "003",
             files("uvibe.infrastructure.database").joinpath("003_media_profiles.sql").read_text(),
         ),
+        (
+            "business",
+            "004",
+            files("uvibe.infrastructure.database")
+            .joinpath("004_scoped_acquisition.sql")
+            .read_text(),
+        ),
     )
 
 

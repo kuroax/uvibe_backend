@@ -6,8 +6,9 @@ import math
 import socket
 import ssl
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryFile
 from typing import BinaryIO
@@ -19,9 +20,12 @@ from uvibe.features.media_sources.acquisition import (
     AcquisitionPolicy,
     AcquisitionRejected,
     AuthorizedDestination,
+    ReceivedBytes,
     Resolution,
     Resolver,
 )
+from uvibe.features.media_sources.providers import SourcePolicy
+from uvibe.features.media_sources.scoped import MAX_INPUT_BYTES, TransferScope
 
 _CHUNK_BYTES = 8192
 _HEADER_BYTES = 8192
@@ -54,15 +58,6 @@ class TransferLimits:
             raise ValueError("invalid acquisition deadline")
 
 
-@dataclass(frozen=True, slots=True)
-class ReceivedBytes:
-    """A completed untrusted transfer, available within the download context only."""
-
-    stream: BinaryIO = field(repr=False)
-    size: int
-    sha256: str
-
-
 def _verify_peer(sock: socket.socket, destination: AuthorizedDestination) -> None:
     address = destination.address
     peer = sock.getpeername()
@@ -79,7 +74,7 @@ class HttpsTransport:
         self,
         resolver: Resolver,
         *,
-        scratch: Path,
+        scratch: Path | None,
         policy: AcquisitionPolicy | None = None,
         limits: TransferLimits = TransferLimits(),
         ca_file: Path | None = None,
@@ -176,6 +171,8 @@ class HttpsTransport:
             else:
                 # Once the streams adopt the socket, the TLS transport owns closure.
                 writer.transport.abort()
+                with suppress(OSError):
+                    await writer.wait_closed()
 
     async def _read(self, reader: asyncio.StreamReader, size: int = _CHUNK_BYTES) -> bytes:
         try:
@@ -259,7 +256,7 @@ class HttpsTransport:
         if location is not None:
             return location
         sink.seek(0)
-        return ReceivedBytes(sink, size, digest.hexdigest())
+        return ReceivedBytes(sink, size, digest.hexdigest(), destination.source)
 
     async def _download(self, url: str, sink: BinaryIO, deadline: float) -> ReceivedBytes:
         loop = asyncio.get_running_loop()
@@ -294,6 +291,17 @@ class HttpsTransport:
             url = result
         raise AssertionError("unreachable redirect state")
 
+    async def wait_for_resolution_exit(self) -> None:
+        """Keep the calling boundary occupied until even a slow resolver has exited."""
+        cancelled = False
+        while outstanding := {task for task in self._resolving if not task.done()}:
+            try:
+                await asyncio.wait(outstanding)
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+
     @asynccontextmanager
     async def download(self, url: str) -> AsyncIterator[ReceivedBytes]:
         """Expose completed bytes from a private, disposable scratch descriptor."""
@@ -303,7 +311,11 @@ class HttpsTransport:
         self._active += 1
         try:
             try:
-                sink = TemporaryFile(mode="w+b", dir=self._scratch)
+                sink: BinaryIO = (
+                    BytesIO()
+                    if self._scratch is None
+                    else TemporaryFile(mode="w+b", dir=self._scratch)
+                )
             except OSError:
                 raise AcquisitionRejected("private_scratch_unavailable") from None
             with sink:
@@ -319,3 +331,38 @@ class HttpsTransport:
                 yield result
         finally:
             self._active -= 1
+
+
+@dataclass(frozen=True, slots=True)
+class SyntheticHttpsTransfer:
+    """Explicit integration composition for loopback TLS and a disposable trust root."""
+
+    resolver: Resolver
+    sources: SourcePolicy
+    ca_file: Path
+
+    @asynccontextmanager
+    async def download(self, url: str, scope: TransferScope) -> AsyncIterator[ReceivedBytes]:
+        if not 0 < scope.max_bytes <= MAX_INPUT_BYTES or any(
+            not host.endswith(".test") for host in scope.destination_hosts
+        ):
+            raise AcquisitionRejected("invalid_synthetic_scope")
+        policy = AcquisitionPolicy(
+            self.sources,
+            permits_source=scope.permits,
+            permits_addresses=lambda records: all(
+                address in {"127.0.0.1", "::1"} for address in records
+            ),
+        )
+        transport = HttpsTransport(
+            self.resolver,
+            scratch=None,
+            policy=policy,
+            limits=TransferLimits(max_bytes=scope.max_bytes),
+            ca_file=self.ca_file,
+        )
+        try:
+            async with transport.download(url) as received:
+                yield received
+        finally:
+            await transport.wait_for_resolution_exit()
