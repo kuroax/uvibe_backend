@@ -1,6 +1,6 @@
 # Runtime security review
 
-The approved scope is local trusted synthetic media. See the [finding register](dispositions.md) and the [November 2026 engineering report](2026-11-runtime-review.md).
+The approved scope is local trusted synthetic media. See the [multimedia threat model and execution policy](multimedia-threat-model.md), the [multimedia engineering report](2026-11-multimedia-trust-review.md), the [finding register](dispositions.md) and the [runtime security engineering report](2026-11-runtime-review.md).
 
 ## Images and boundaries
 

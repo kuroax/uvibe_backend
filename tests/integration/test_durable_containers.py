@@ -45,13 +45,16 @@ class Project:
     port: int
     env: dict[str, str] = field(repr=False)
 
-    def docker(self, *args: str, stdin: str | None = None, check: bool = True) -> str:
+    def docker(
+        self, *args: str, stdin: str | None = None, check: bool = True, merge_output: bool = False
+    ) -> str:
         result = subprocess.run(  # noqa: S603 - Executable and arguments belong to this test suite.
             ["docker", *args],
             cwd=ROOT,
             env=self.env,
             input=stdin,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merge_output else subprocess.PIPE,
             text=True,
             timeout=120,
             check=False,
@@ -684,6 +687,9 @@ def test_trusted_multimedia_profiles(project: Project) -> None:
         {"operation": "extract-mp3", "fixture": "https://example.invalid/external.mp4"},
         {"operation": "extract-mp3", "fixture": "av-mp4", "args": "-filter_complex"},
         {"operation": "extract-mp3", "fixture": "av-mp4", "source_url": "https://example.invalid"},
+        {"operation": "extract-mp3", "fixture": "av-mp4", "input_trust": "trusted"},
+        {"operation": "extract-mp3", "fixture": "user-provided"},
+        {"operation": "extract-mp3", "fixture": "externally-acquired"},
     ):
         assert project.http("/conversions", method="POST", key="invalid", media=payload)[0] == 422
     job = project.submit("no-audio", {"operation": "extract-mp3", "fixture": "video-mp4"})
@@ -723,6 +729,13 @@ def test_executor_isolation_and_wire_limits(project: Project) -> None:
     for ns in ("pid", "net", "mnt"):
         args = ("readlink", f"/proc/1/ns/{ns}")
         assert project.docker("exec", worker, *args) != project.docker("exec", executor, *args)
+    assert project.docker("exec", executor, "cat", "/sys/fs/cgroup/pids.max") == "32"
+    assert project.docker("exec", executor, "cat", "/sys/fs/cgroup/memory.max") == str(
+        192 * 1024**2
+    )
+    assert project.docker("exec", executor, "cat", "/sys/fs/cgroup/memory.swap.max") == "0"
+    quota, period = project.docker("exec", executor, "cat", "/sys/fs/cgroup/cpu.max").split()
+    assert int(quota) == int(period) > 0
 
     token = secrets.token_hex(12)
     sentinel = f"/state/.isolation-{token}"
@@ -806,6 +819,67 @@ with socket.socket(socket.AF_UNIX) as peer:
             )
         project.docker(
             "exec",
+            "-i",
+            executor,
+            EXECUTOR_PYTHON,
+            "-",
+            stdin="""
+import asyncio, os
+from pathlib import Path
+from tempfile import TemporaryFile
+from uvibe.infrastructure.processes import supervise_command
+
+supervisor = Path('/proc/1/task/1/children').read_text().split()[0]
+probe = '''
+import errno, os, socket, sys
+from pathlib import Path
+sys.path.insert(0, '/app/src')
+from uvibe.infrastructure.multimedia.launcher import deny_socket_creation
+
+def denied(operation, codes):
+    try:
+        operation()
+    except OSError as error:
+        assert error.errno in codes
+    else:
+        raise AssertionError('unexpected access')
+
+deny_socket_creation()
+assert (os.geteuid(), os.getegid()) == (10003, 10001)
+assert dict(os.environ) == {'LANG': 'C.UTF-8'}
+assert Path('/etc/os-release').is_file()
+assert os.pread(int(sys.argv[1]), 8, 0) == b'sentinel'
+assert len(list(Path('/proc/self/fd').iterdir())) == 5
+parent = Path('/proc') / sys.argv[2]
+assert (parent / 'comm').read_text().strip() == 'python'
+denied(lambda: list((parent / 'fd').iterdir()), {errno.EACCES, errno.EPERM})
+denied(lambda: (parent / 'environ').read_bytes(), {errno.EACCES, errno.EPERM})
+denied(lambda: os.kill(int(sys.argv[2]), 0), {errno.EPERM})
+denied(lambda: socket.socket(socket.AF_UNIX), {errno.EPERM})
+denied(socket.socketpair, {errno.EPERM})
+'''
+
+async def owned():
+    return True
+
+async def main():
+    with TemporaryFile(dir='/scratch', buffering=0) as sentinel:
+        sentinel.write(b'sentinel')
+        descriptor = os.open(f'/proc/self/fd/{sentinel.fileno()}', os.O_RDONLY)
+        try:
+            result = await supervise_command(
+                ('/usr/local/bin/python', '-c', probe, str(descriptor), supervisor),
+                (descriptor,), owned, 3, drop_identity=False,
+            )
+        finally:
+            os.close(descriptor)
+        assert result.returncode == 0, result.stderr
+
+asyncio.run(main())
+""",
+        )
+        project.docker(
+            "exec",
             worker,
             PYTHON,
             "-c",
@@ -853,6 +927,160 @@ with connect() as peer:
     finally:
         project.docker("exec", worker, "unlink", sentinel)
         project.compose("stop", "worker", "maintenance")
+
+
+def test_executor_rejects_relaxed_memory_limit(project: Project, tmp_path: Path) -> None:
+    override = tmp_path / "limits.json"
+    override.write_text(
+        json.dumps(
+            {
+                "services": {
+                    EXECUTOR: {"mem_limit": "256m", "memswap_limit": "256m", "restart": "no"},
+                }
+            }
+        )
+    )
+    name = f"{project.name}-limits"
+    try:
+        project.compose(
+            "-f",
+            "compose.yaml",
+            "-f",
+            str(override),
+            "run",
+            "--no-deps",
+            "-d",
+            "--name",
+            name,
+            EXECUTOR,
+        )
+        assert project.docker("wait", name) == "1"
+        assert project.docker("logs", name, merge_output=True) == (
+            "media executor startup rejected: unbounded media executor cgroup"
+        )
+    finally:
+        project.docker("rm", "-f", name, check=False)
+
+
+def test_untrusted_executor_replies(fault_project: Project, tmp_path: Path) -> None:
+    project = fault_project
+    script = "/media-receipts.py"
+    source = ROOT / "tests/fixtures/media_receipts.py"
+    override = tmp_path / "replies.json"
+    override.write_text(
+        json.dumps(
+            {
+                "services": {
+                    EXECUTOR: {
+                        "command": [EXECUTOR_PYTHON, script, "executor"],
+                        "volumes": [f"{source}:{script}:ro"],
+                        "restart": "no",
+                    },
+                    "worker": {
+                        "command": [PYTHON, script, "worker"],
+                        "volumes": [f"{source}:{script}:ro"],
+                    },
+                }
+            }
+        )
+    )
+    files = ("-f", "compose.yaml", "-f", str(override))
+    project.compose(*files, "up", "--no-build", "-d", "--wait", "worker")
+    executor = project.identifier(EXECUTOR)
+    worker = project.identifier("worker")
+    media = {"operation": "wav-to-mp3", "fixture": "tone-wav"}
+    hold = "/tmp/hold-publication"  # noqa: S108 - Disposable Worker's private tmpfs.
+
+    def arm(case: str) -> None:
+        project.docker(
+            "exec",
+            executor,
+            EXECUTOR_PYTHON,
+            "-c",
+            "from pathlib import Path; import sys; "
+            "Path('/scratch/reply-fault').write_text(sys.argv[1])",
+            case,
+        )
+
+    def assert_terminal_dispatch_without_artifact(job: UUID) -> None:
+        eventually(
+            lambda: project.sql(
+                f"SELECT q.status FROM uvibe_queue.procrastinate_jobs q JOIN uvibe.attempts a "
+                f"ON q.id=a.dispatch_id WHERE a.job_id='{job}' AND a.generation=1;"
+            ),
+            lambda state: state in {"succeeded", "failed", "aborted"},
+        )
+        assert project.http(f"/conversions/{job}/result")[0] == 409
+        assert project.sql(f"SELECT count(*) FROM uvibe.artifacts WHERE job_id='{job}';") == "0"
+
+    try:
+        malformed_jobs = []
+        for case in (
+            "wrong-id",
+            "oversized-header",
+            "oversized-payload",
+            "invalid-status",
+            "duplicate-receipt",
+            "invalid-metadata",
+            "invalid-progress",
+        ):
+            arm(case)
+            job = project.submit(case, media)
+            eventually(lambda job=job: project.state(job), lambda state: state == "retryable")
+            assert_terminal_dispatch_without_artifact(job)
+            malformed_jobs.append(job)
+            assert project.http(f"/conversions/{job}/cancel", method="POST")[0] == 200
+
+        arm("forged-decode")
+        project.docker("exec", worker, "touch", hold)
+        job = project.submit("forged-decode", media)
+        eventually(
+            lambda: project.docker(
+                "exec",
+                worker,
+                "sh",
+                "-c",
+                "test -f /tmp/publication-ready && echo ready",
+                check=False,
+            ),
+            bool,
+        )
+        assert project.http(f"/conversions/{job}/cancel", method="POST")[0] == 200
+        project.docker("exec", worker, "rm", hold)
+        assert_terminal_dispatch_without_artifact(job)
+        assert project.state(job) == "cancelled"
+        assert (
+            project.sql(f"SELECT exited_at IS NOT NULL FROM uvibe.attempts WHERE job_id='{job}';")
+            == "t"
+        )
+
+        project.compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "maintenance",
+            PYTHON,
+            "-m",
+            "uvibe.bootstrap.maintenance",
+            "once",
+        )
+        for job in malformed_jobs:
+            assert (
+                project.sql(
+                    f"SELECT (exited_at IS NULL), reserved FROM uvibe.attempts "
+                    f"WHERE job_id='{job}' AND generation=1;"
+                )
+                == "t|t"
+            )
+        assert "publication_revoked" in project.compose("logs", "--no-log-prefix", "worker")
+        assert project.docker("exec", executor, "ls", "-A", "/scratch") == "ready"
+        successor = project.submit("after-invalid-receipts", media)
+        eventually(lambda: project.state(successor), lambda state: state == "succeeded")
+        assert project.http(f"/conversions/{successor}/result")[0] == 200
+        assert project.docker("inspect", "--format", "{{.RestartCount}}", executor) == "0"
+    finally:
+        project.docker("exec", worker, "rm", "-f", hold, check=False)
+        project.compose(*files, "stop", "worker", EXECUTOR)
 
 
 SLOW_NATIVE = """

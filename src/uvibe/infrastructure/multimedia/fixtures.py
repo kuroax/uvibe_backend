@@ -21,13 +21,19 @@ FIXTURE_FILE = {
 
 @contextmanager
 def open_fixture(fixture: Fixture) -> Iterator[int]:
+    if not isinstance(fixture, Fixture):
+        raise ProcessingFailed(Failure.UNSUPPORTED)
     try:
         directory = os.open(FIXTURES, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
         raise ProcessingFailed(Failure.PROCESS) from None
     try:
         info = os.fstat(directory)
-        if info.st_uid != 0 or info.st_mode & 0o222:
+        if (
+            info.st_uid != 0
+            or info.st_mode & 0o222
+            or not os.fstatvfs(directory).f_flag & os.ST_RDONLY
+        ):
             raise ProcessingFailed(Failure.PROCESS)
         try:
             fd = os.open(
@@ -41,6 +47,7 @@ def open_fixture(fixture: Fixture) -> Iterator[int]:
                 not stat.S_ISREG(info.st_mode)
                 or info.st_uid != 0
                 or info.st_mode & 0o222
+                or not os.fstatvfs(fd).f_flag & os.ST_RDONLY
                 or not 0 < info.st_size <= MAX_INPUT_BYTES
             ):
                 raise ProcessingFailed(Failure.PROCESS)

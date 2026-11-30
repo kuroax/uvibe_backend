@@ -15,11 +15,13 @@ from uvibe.features.conversions.media import (
     plan_media,
     verify_media,
 )
-from uvibe.infrastructure.multimedia.inspection import parse_probe
+from uvibe.infrastructure.multimedia.inspection import parse_probe, parse_progress
 
 
 def test_probe_maps_typed_metadata_and_tolerates_unknown_optional_values() -> None:
     metadata = {
+        "programs": [],
+        "stream_groups": [],
         "format": {
             "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
             "tags": {"major_brand": "isom"},
@@ -45,7 +47,7 @@ def test_probe_maps_typed_metadata_and_tolerates_unknown_optional_values() -> No
                 "height": 96,
                 "avg_frame_rate": "24000/1000",
             },
-            {"index": 7, "codec_type": "new-stream", "codec_name": {}, "avg_frame_rate": "0/0"},
+            {"index": 7, "codec_type": "new-stream", "codec_name": "N/A", "avg_frame_rate": "0/0"},
         ],
     }
     result = parse_probe(json.dumps(metadata).encode(), 1234)
@@ -74,11 +76,44 @@ def test_probe_maps_typed_metadata_and_tolerates_unknown_optional_values() -> No
         b'{"format":{"size":"100"},"streams":[{"index":true}]}',
         b'{"format":{"size":"100"},"streams":[{"index":0},{"index":0}]}',
         b'{"format":{"size":"99"},"streams":[{"index":0}]}',
+        b'{"format":{"size":"99","size":"100"},"streams":[{"index":0}]}',
+        b'{"format":{"size":"100","tags":{"major_brand":["isom"]}},"streams":[{"index":0}]}',
+        b'{"format":{"size":"100","duration":1e999},"streams":[{"index":0}]}',
+        b'{"format":{"size":"100"},"streams":[{"index":0,"codec_name":{}}]}',
+        b'{"format":{"size":"100"},"streams":[{"index":0,"surplus":""}]}',
+        b'{"format":{"size":"100"},"streams":[{"index":0}],"extra":[]}',
+        b'{"format":{"size":"100"},"streams":[{"index":0}],"programs":[{}]}',
+        b'{"format":{"size":"100"},"streams":[{"index":0}]}' + b" " * 16384,
     ],
 )
 def test_malformed_probe_is_rejected(payload: bytes) -> None:
     with pytest.raises(MediaInspectionError):
         parse_probe(payload, 100)
+
+
+def test_matroska_probe_accepts_ffprobe_uppercase_tag() -> None:
+    payload = (
+        b'{"format":{"format_name":"matroska,webm","size":"100",'
+        b'"tags":{"MAJOR_BRAND":"isom"}},"streams":[{"index":0}]}'
+    )
+    assert parse_probe(payload, 100).container == Container.MKV
+
+
+def test_decode_progress_requires_terminal_bounded_duration() -> None:
+    assert (
+        parse_progress(b"out_time_us=0\nprogress=continue\nout_time_us=2000000\nprogress=end\n")
+        == 2
+    )
+    for payload in (
+        b"out_time_us=2000000\nprogress=continue\nprogress=end\n",
+        b"out_time_us=1000000\nout_time_us=2000000\nprogress=end\n",
+        b"out_time_us=2000000\nsurplus=1\nprogress=end\n",
+        b"out_time_us=2000000\nprogress=end\nprogress=end\n",
+        b"out_time_us=999999999\nprogress=end\n",
+    ):
+        with pytest.raises(ProcessingFailed) as error:
+            parse_progress(payload)
+        assert error.value.failure == Failure.INTEGRITY
 
 
 def test_remux_selects_inspected_streams_and_validates_output_characteristics() -> None:

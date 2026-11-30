@@ -94,7 +94,12 @@ class MediaEngine(Protocol):
 
 
 def require_supported_source(request: MediaRequest) -> None:
-    if FIXTURE_FORMAT[request.fixture] != INPUT_FORMAT[request.operation]:
+    # The only admitted source contract is a generated fixture selected by its packaged ID.
+    if (
+        not isinstance(request.fixture, Fixture)
+        or not isinstance(request.operation, Operation)
+        or FIXTURE_FORMAT[request.fixture] != INPUT_FORMAT[request.operation]
+    ):
         raise ProcessingFailed(Failure.UNSUPPORTED)
 
 
@@ -110,7 +115,12 @@ def plan_media(request: MediaRequest, source: Media) -> MediaPlan:
     if len(audio) != 1 or audio[0].codec != codec:
         raise ProcessingFailed(Failure.UNSUPPORTED)
     track = audio[0]
-    if track.sample_rate not in {16000, 48000} or track.channels != 1:
+    if (
+        track.sample_rate not in {16000, 48000}
+        or track.channels != 1
+        or track.duration is not None
+        and track.duration > MAX_MEDIA_SECONDS + DURATION_TOLERANCE
+    ):
         raise ProcessingFailed(Failure.UNSUPPORTED)
     if request.operation in {Operation.EXTRACT_MP3, Operation.WAV_TO_MP3}:
         return MediaPlan(

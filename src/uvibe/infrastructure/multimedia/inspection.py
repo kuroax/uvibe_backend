@@ -1,17 +1,26 @@
 """Parse the bounded FFprobe JSON contract independently of executable invocation."""
 
 import json
+import math
 import re
 from fractions import Fraction
 
 from uvibe.features.conversions.application import ProcessingFailed
 from uvibe.features.conversions.domain import Failure
 from uvibe.features.conversions.media import (
+    DURATION_TOLERANCE,
+    MAX_MEDIA_SECONDS,
     Container,
     Media,
     MediaInspectionError,
     Stream,
     StreamType,
+)
+from uvibe.infrastructure.multimedia.protocol import (
+    PROBE_OUTPUT_BYTES,
+    ProtocolError,
+    reject_constant,
+    unique_fields,
 )
 
 FORMATS = {
@@ -19,6 +28,32 @@ FORMATS = {
     "matroska,webm": Container.MKV,
     "wav": Container.WAV,
     "mp3": Container.MP3,
+}
+FORMAT_FIELDS = {"format_name", "duration", "size", "bit_rate"}
+EMPTY_PROBE_SECTIONS = {"programs", "stream_groups"}
+STREAM_FIELDS = {
+    "index",
+    "codec_type",
+    "codec_name",
+    "duration",
+    "width",
+    "height",
+    "avg_frame_rate",
+    "sample_rate",
+    "channels",
+    "bit_rate",
+}
+PROGRESS_FIELDS = {
+    b"frame",
+    b"fps",
+    b"bitrate",
+    b"total_size",
+    b"out_time_us",
+    b"out_time_ms",
+    b"out_time",
+    b"dup_frames",
+    b"drop_frames",
+    b"speed",
 }
 
 
@@ -48,8 +83,23 @@ def rate(value: object) -> Fraction | None:
     return None
 
 
+def flat_fields(fields: dict[str, object], allowed: set[str]) -> bool:
+    return fields.keys() <= allowed and all(
+        value is None
+        or type(value) is int
+        and -(2**63) <= value < 2**63
+        or type(value) is float
+        and math.isfinite(value)
+        or isinstance(value, str)
+        and len(value) <= 80
+        and value.isascii()
+        and value.isprintable()
+        for value in fields.values()
+    )
+
+
 def stream_metadata(row: object) -> Stream:
-    if not isinstance(row, dict):
+    if not isinstance(row, dict) or not flat_fields(row, STREAM_FIELDS):
         raise MediaInspectionError
     index = integer(row.get("index"), minimum=0, maximum=31)
     if index is None:
@@ -74,24 +124,38 @@ def stream_metadata(row: object) -> Stream:
 
 
 def parse_probe(payload: bytes, size: int) -> Media:
+    if not 0 < len(payload) <= PROBE_OUTPUT_BYTES:
+        raise MediaInspectionError
     try:
-        parsed = json.loads(payload.decode("utf-8"))
-    except ValueError, RecursionError:
+        parsed = json.loads(
+            payload.decode("utf-8"), object_pairs_hook=unique_fields, parse_constant=reject_constant
+        )
+    except ValueError, RecursionError, ProtocolError:
         raise MediaInspectionError from None
-    if not isinstance(parsed, dict):
+    if (
+        not isinstance(parsed, dict)
+        or parsed.keys() - EMPTY_PROBE_SECTIONS != {"format", "streams"}
+        or any(parsed[key] != [] for key in EMPTY_PROBE_SECTIONS & parsed.keys())
+    ):
         raise MediaInspectionError
     reported = parsed.get("format")
     streams = parsed.get("streams")
     if not isinstance(reported, dict) or not isinstance(streams, list) or not 0 < len(streams) <= 8:
         raise MediaInspectionError
+    tags = reported.pop("tags", {})
+    if (
+        not isinstance(tags, dict)
+        or len(tags) > 1
+        or not flat_fields(tags, {"major_brand", "MAJOR_BRAND"})
+        or not flat_fields(reported, FORMAT_FIELDS)
+    ):
+        raise MediaInspectionError
     if size <= 0 or integer(reported.get("size")) != size:
         raise MediaInspectionError
     name = reported.get("format_name")
     container = FORMATS.get(name, Container.UNKNOWN) if isinstance(name, str) else Container.UNKNOWN
-    if container == Container.MP4:
-        tags = reported.get("tags")
-        if not isinstance(tags, dict) or tags.get("major_brand") not in ("isom", "mp41", "mp42"):
-            container = Container.UNKNOWN
+    if container == Container.MP4 and tags.get("major_brand") not in ("isom", "mp41", "mp42"):
+        container = Container.UNKNOWN
     tracks = tuple(stream_metadata(row) for row in streams)
     if len({track.index for track in tracks}) != len(tracks):
         raise MediaInspectionError
@@ -105,13 +169,31 @@ def parse_probe(payload: bytes, size: int) -> Media:
 
 
 def parse_progress(payload: bytes) -> float:
-    progress = payload.splitlines()
-    elapsed = [line.partition(b"=")[2] for line in progress if line.startswith(b"out_time_us=")]
-    if (
-        not progress
-        or progress[-1] != b"progress=end"
-        or not elapsed
-        or not re.fullmatch(rb"[0-9]{1,9}", elapsed[-1])
-    ):
+    if not 0 < len(payload) <= PROBE_OUTPUT_BYTES or not payload.endswith(b"\n"):
         raise ProcessingFailed(Failure.INTEGRITY)
-    return int(elapsed[-1]) / 1_000_000
+    lines = payload[:-1].split(b"\n")
+    if len(lines) > 64:
+        raise ProcessingFailed(Failure.INTEGRITY)
+    fields: dict[bytes, bytes] = {}
+    for line_number, line in enumerate(lines, start=1):
+        key, separator, value = line.partition(b"=")
+        if key == b"progress":
+            if value == b"end" and line_number == len(lines):
+                elapsed = fields.get(b"out_time_us", b"")
+                if re.fullmatch(rb"[0-9]{1,9}", elapsed):
+                    seconds = int(elapsed) / 1_000_000
+                    if 0 < seconds <= MAX_MEDIA_SECONDS + DURATION_TOLERANCE:
+                        return seconds
+            if value == b"continue" and line_number < len(lines) and b"out_time_us" in fields:
+                fields.clear()
+                continue
+            break
+        if (
+            not separator
+            or key in fields
+            or (key not in PROGRESS_FIELDS and not re.fullmatch(rb"stream_[0-9]+_[0-9]+_q", key))
+            or not re.fullmatch(rb"[ -~]{1,80}", value)
+        ):
+            break
+        fields[key] = value
+    raise ProcessingFailed(Failure.INTEGRITY)

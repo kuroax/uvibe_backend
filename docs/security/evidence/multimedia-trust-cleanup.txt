@@ -1,0 +1,8 @@
+Disposable test containers: 0
+Disposable test volumes: 0
+Disposable test networks: 0
+Disposable Compose credential files: 0
+Dedicated verification image tags remaining: 0
+Active FFmpeg or FFprobe processes in Uvibe Compose containers: 0
+Temporary working directories and test artifacts removed after preserving evidence.
+Existing uvibe_pgdata volume present. No application volume was removed.

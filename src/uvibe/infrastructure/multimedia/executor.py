@@ -38,6 +38,7 @@ from uvibe.infrastructure.multimedia.protocol import (
 from uvibe.infrastructure.processes import abort_boundary
 
 SCRATCH = Path("/scratch")
+CGROUP = Path("/sys/fs/cgroup")
 KERNEL_TUNNELS = {
     "tunl0",
     "gre0",
@@ -221,6 +222,46 @@ async def serve() -> None:
             await server.serve_forever()
 
 
+def require_resource_limits() -> None:
+    if Path("/proc/self/cgroup").read_text().strip() != "0::/":
+        raise RuntimeError("media executor requires private cgroup v2")
+    try:
+        quota, period = (CGROUP / "cpu.max").read_text().split()
+        limited = (
+            0 < int(quota) <= int(period)
+            and 0 < int((CGROUP / "memory.max").read_text()) <= 192 * 1024**2
+            and int((CGROUP / "memory.swap.max").read_text()) == 0
+            and 0 < int((CGROUP / "pids.max").read_text()) <= 32
+        )
+    except OSError, ValueError:
+        raise RuntimeError("missing media executor cgroup limits") from None
+    if not limited:
+        raise RuntimeError("unbounded media executor cgroup")
+
+    mounts = {}
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        before, _, after = line.partition(" - ")
+        point, mount_options = before.split()[4:6]
+        filesystem = after.split()[0]
+        mounts[point] = (filesystem, set(mount_options.split(",")))
+    for directory, mode, byte_limit, inode_limit in (
+        (SCRATCH, 0o700, 1024**2, 64),
+        (Path(SOCKET_PATH).parent, 0o711, 64 * 1024, 32),
+    ):
+        filesystem, options = mounts.get(str(directory), ("", set()))
+        info = directory.stat()
+        space = os.statvfs(directory)
+        if (
+            filesystem != "tmpfs"
+            or not {"rw", "nodev", "nosuid", "noexec"} <= options
+            or (info.st_uid, info.st_gid) != EXECUTOR_PEER
+            or stat.S_IMODE(info.st_mode) != mode
+            or not 0 < space.f_blocks * space.f_frsize <= byte_limit
+            or not 0 < space.f_files <= inode_limit
+        ):
+            raise RuntimeError(f"invalid media executor mount: {directory}")
+
+
 def require_container() -> None:
     if (
         sys.platform != "linux"
@@ -250,12 +291,7 @@ def require_container() -> None:
         or any(int(status[key], 16) for key in ("CapEff", "CapPrm", "CapBnd", "CapAmb"))
     ):
         raise RuntimeError("missing media executor confinement")
-    scratch = os.statvfs(SCRATCH)
-    if not 0 < scratch.f_blocks * scratch.f_frsize <= 1024**2:
-        raise RuntimeError("unbounded media scratch")
-    directory = Path(SOCKET_PATH).parent.stat()
-    if directory.st_uid != EXECUTOR_PEER[0] or stat.S_IMODE(directory.st_mode) != 0o711:
-        raise RuntimeError("invalid media socket directory")
+    require_resource_limits()
     # Linux PR_SET_DUMPABLE prevents the same-UID native child opening our /proc descriptors.
     if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) != 0:
         raise RuntimeError("cannot protect media executor descriptors")

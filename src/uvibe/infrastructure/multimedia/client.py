@@ -3,6 +3,7 @@
 import asyncio
 import os
 import stat
+from collections.abc import Callable
 from time import monotonic
 from uuid import uuid4
 
@@ -97,7 +98,7 @@ async def watch_authority(checkpoint: Checkpoint) -> None:
         await asyncio.sleep(POLL_SECONDS)
 
 
-async def exchange(
+async def exchange[T](
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     request: Request,
@@ -105,12 +106,20 @@ async def exchange(
     target: int | None,
     checkpoint: Checkpoint,
     deadline: float,
-) -> bytes | None:
+    parse_payload: Callable[[bytes, int], T],
+) -> T | None:
     stopping = asyncio.Event()
 
-    async def transfer() -> tuple[Receipt, bytes]:
+    async def transfer() -> tuple[Receipt, T | None]:
         await upload(writer, source, request, stopping)
-        return await receive(reader, request, target, stopping)
+        receipt, payload = await receive(reader, request, target, stopping)
+        if receipt.status != Status.OK:
+            return receipt, None
+        try:
+            return receipt, parse_payload(payload, request.size)
+        except MediaInspectionError, ProcessingFailed:
+            # An invalid success payload cannot serve as exit evidence for this request.
+            raise ProtocolError from None
 
     response = asyncio.create_task(transfer())
     authority = asyncio.create_task(watch_authority(checkpoint))
@@ -151,17 +160,18 @@ async def exchange(
 
 
 class IsolatedMedia:
-    async def request(
+    async def request[T](
         self,
         action: Action,
         source: int,
         container: Container,
         checkpoint: Checkpoint,
         deadline: float,
+        parse_payload: Callable[[bytes, int], T],
         *,
         target: int | None = None,
         profile: Profile | None = None,
-    ) -> tuple[int, bytes] | None:
+    ) -> T | None:
         if not await observe_checkpoint(checkpoint):
             return None
         info = os.fstat(source)
@@ -186,8 +196,9 @@ class IsolatedMedia:
             if budget <= 0:
                 raise ProcessingFailed(Failure.DEADLINE)
             request = Request(uuid4().hex, action, container, info.st_size, budget, profile)
-            payload = await exchange(reader, writer, request, source, target, checkpoint, deadline)
-            return None if payload is None else (info.st_size, payload)
+            return await exchange(
+                reader, writer, request, source, target, checkpoint, deadline, parse_payload
+            )
         finally:
             if writer is not None:
                 writer.close()
@@ -203,8 +214,7 @@ class IsolatedMedia:
     async def inspect(
         self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
     ) -> Media | None:
-        result = await self.request(Action.INSPECT, fd, container, checkpoint, deadline)
-        return None if result is None else parse_probe(result[1], result[0])
+        return await self.request(Action.INSPECT, fd, container, checkpoint, deadline, parse_probe)
 
     async def convert(
         self, source: int, target: int, plan: MediaPlan, checkpoint: Checkpoint, deadline: float
@@ -216,6 +226,7 @@ class IsolatedMedia:
                 plan.source,
                 checkpoint,
                 deadline,
+                lambda _payload, _size: True,
                 target=target,
                 profile=Profile.from_plan(plan),
             )
@@ -225,5 +236,11 @@ class IsolatedMedia:
     async def decode(
         self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
     ) -> float | None:
-        result = await self.request(Action.DECODE, fd, container, checkpoint, deadline)
-        return None if result is None else parse_progress(result[1])
+        return await self.request(
+            Action.DECODE,
+            fd,
+            container,
+            checkpoint,
+            deadline,
+            lambda payload, _size: parse_progress(payload),
+        )

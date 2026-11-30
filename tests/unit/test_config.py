@@ -50,3 +50,11 @@ def test_artifact_availability_requires_bounded_positive_seconds(
     monkeypatch.setenv("UVIBE_ARTIFACT_AVAILABILITY_SECONDS", seconds)
     with pytest.raises(ValidationError, match="artifact_availability_seconds"):
         Settings()
+
+
+def test_trusted_jobs_cannot_be_enabled_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UVIBE_ENVIRONMENT", "production")
+    monkeypatch.setenv("UVIBE_TRUSTED_JOBS", "true")
+    monkeypatch.setenv("UVIBE_DATABASE_PASSWORD", "disposable")
+    with pytest.raises(ValidationError, match="trusted jobs require local mode"):
+        Settings()

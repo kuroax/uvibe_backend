@@ -206,12 +206,20 @@ def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
+def reject_constant(value: str) -> None:
+    raise ProtocolError
+
+
 async def read_header(reader: asyncio.StreamReader) -> dict[str, object]:
     (size,) = struct.unpack("!H", await reader.readexactly(2))
     if not 0 < size <= HEADER_BYTES:
         raise ProtocolError
     try:
-        data = json.loads(await reader.readexactly(size), object_pairs_hook=unique_fields)
+        data = json.loads(
+            (await reader.readexactly(size)).decode("ascii"),
+            object_pairs_hook=unique_fields,
+            parse_constant=reject_constant,
+        )
     except ValueError, RecursionError:
         raise ProtocolError from None
     if not isinstance(data, dict) or bounded_int(data.get("v"), VERSION, VERSION) != VERSION:
