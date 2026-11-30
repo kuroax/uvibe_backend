@@ -133,3 +133,21 @@ forbidden_modules = [
     "uvibe.infrastructure.multimedia.ffmpeg",
     "uvibe.infrastructure.multimedia.launcher",
 ]
+
+[[tool.importlinter.contracts]]
+name = "Media sources own offline policy independently of runtimes and other features"
+type = "forbidden"
+source_modules = ["uvibe.features.media_sources"]
+forbidden_modules = [
+    "uvibe.bootstrap", "uvibe.config", "uvibe.infrastructure",
+    "uvibe.features.conversions", "uvibe.features.artifacts",
+]
+
+[[tool.importlinter.contracts]]
+name = "Conversion and native multimedia code use only the shared source identity"
+type = "forbidden"
+source_modules = ["uvibe.features.conversions", "uvibe.infrastructure.multimedia"]
+forbidden_modules = [
+    "uvibe.features.media_sources.urls", "uvibe.features.media_sources.providers",
+    "uvibe.features.media_sources.destinations",
+]

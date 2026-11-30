@@ -52,6 +52,7 @@ COPY src/uvibe/infrastructure/processes.py /app/src/uvibe/infrastructure/
 COPY src/uvibe/infrastructure/multimedia/executor.py src/uvibe/infrastructure/multimedia/ffmpeg.py src/uvibe/infrastructure/multimedia/inspection.py src/uvibe/infrastructure/multimedia/launcher.py src/uvibe/infrastructure/multimedia/protocol.py /app/src/uvibe/infrastructure/multimedia/
 COPY src/uvibe/features/artifacts/application.py /app/src/uvibe/features/artifacts/
 COPY src/uvibe/features/conversions/application.py src/uvibe/features/conversions/domain.py src/uvibe/features/conversions/media.py /app/src/uvibe/features/conversions/
+COPY src/uvibe/features/media_sources/__init__.py /app/src/uvibe/features/media_sources/
 USER 10003:10001
 CMD ["/usr/local/bin/python", "-m", "uvibe.infrastructure.multimedia.executor"]
 

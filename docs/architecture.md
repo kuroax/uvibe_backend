@@ -8,11 +8,20 @@ Uvibe is a feature-first modular monolith with independent API, Worker, and Main
 | --- | --- |
 | `features.conversions` | Logical jobs, execution attempts, ownership, cancellation, retry, recovery, media planning and verification policy, and the local HTTP contract |
 | `features.artifacts` | Public artifact metadata, private staging and storage, integrity verification, delivery, and storage cleanup |
+| `features.media_sources` | Source identity and provenance, offline HTTPS validation, exact provider identification, and destination classification |
 | `infrastructure` | Psycopg connections, Procrastinate dispatch and administration, Linux process supervision, and structured logging |
 | `infrastructure.multimedia` | Trusted fixtures, a bounded Unix socket protocol and Worker adapter, native argument construction and an isolated executor entry point |
 | `bootstrap` | Composition and lifecycle for API, Worker, Maintenance, and explicit database setup |
 
-Domain and application modules depend on business contracts. Conversions uses the artifacts feature's public metadata and its storage adapter at the adapter boundary. Artifacts has no conversion dependency. Import Linter enforces the configuration, bootstrap, domain, conversion use-case, and artifact dependency boundaries.
+Domain and application modules depend on business contracts. Conversions uses the artifacts feature's public metadata and its storage adapter at the adapter boundary. Artifacts has no conversion dependency. Media Sources is independent of other features and runtime adapters. Conversions and native multimedia use its public fixture identity. Import Linter enforces these boundaries.
+
+## Media sources
+
+The local API accepts a fixed fixture ID and conversion operation. The application assigns generated-fixture provenance through the closed fixture catalog and binds the ID to packaged bytes. Conversion submission and processing both check the workload type. An external URL always produces external-candidate provenance. The candidate type cannot select fixture bytes. The database and executor wire format keep their existing contracts.
+
+URL parsing is an internal step. Successful validation produces a typed external candidate with a canonical hostname and the original path and query. The offline policy can also return a provider and provider-specific source ID. Provider matching and destination classification are independent decisions. Every external candidate remains ineligible for acquisition and execution, and the application grants no content authorization. The default provider policy is empty. The feature has no HTTP routes or persistence.
+
+The [source and acquisition security policy](security/multimedia-threat-model.md#media-source-and-acquisition-policy) defines the implemented URL and address rules and the requirements for a future resolver, fetcher, and quarantine.
 
 ## Lifecycle and database transactions
 

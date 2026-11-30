@@ -1,0 +1,313 @@
+import logging
+import socket
+
+import pytest
+
+from uvibe.features.media_sources import SourceProvenance
+from uvibe.features.media_sources.destinations import (
+    DestinationClass,
+    all_addresses_public_unicast,
+    classify_destination,
+)
+from uvibe.features.media_sources.providers import (
+    AcquisitionEligibility,
+    ProviderPolicy,
+    SourcePolicy,
+)
+from uvibe.features.media_sources.urls import (
+    MAX_URL_LENGTH,
+    InvalidSourceURL,
+    URLRejection,
+    validate_source_url,
+)
+
+
+@pytest.fixture(autouse=True)
+def prohibit_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("offline source policy attempted network I/O")
+
+    for name in (
+        "socket",
+        "create_connection",
+        "getaddrinfo",
+        "getnameinfo",
+        "gethostbyname",
+        "gethostbyname_ex",
+        "gethostbyaddr",
+    ):
+        monkeypatch.setattr(socket, name, forbidden)
+
+
+CATALOG = ProviderPolicy(
+    "catalog", frozenset({"catalog.example", "video.catalog.example"}), "/clip/", True
+)
+
+
+@pytest.mark.parametrize(
+    ("url", "path", "query"),
+    [
+        ("HTTPS://ViDeO.CATALOG.Example:443/clip/Alpha-1", "/clip/Alpha-1", None),
+        ("https://video.catalog.example", "", None),
+        ("https://video.catalog.example?", "", ""),
+        ("https://video.catalog.example/", "/", None),
+        (
+            "https://video.catalog.example/R%65sum%C3%A9?k=1+2&k=%2f&next=/a?b",
+            "/R%65sum%C3%A9",
+            "k=1+2&k=%2f&next=/a?b",
+        ),
+    ],
+)
+def test_valid_urls_preserve_resource_components(url: str, path: str, query: str | None) -> None:
+    candidate = validate_source_url(url)
+    assert candidate.hostname == "video.catalog.example"
+    assert (candidate.path, candidate.query) == (path, query)
+    assert candidate.provenance is SourceProvenance.EXTERNAL_CANDIDATE
+    assert candidate.execution_eligible is False
+
+
+@pytest.mark.parametrize(
+    ("url", "reason"),
+    [
+        ("", URLRejection.LENGTH),
+        ("/clip/one", URLRejection.SCHEME),
+        ("//catalog.example/clip/one", URLRejection.SCHEME),
+        ("http://catalog.example/clip/one", URLRejection.SCHEME),
+        ("file:///clip/one", URLRejection.SCHEME),
+        ("https:/catalog.example/clip/one", URLRejection.SCHEME),
+        ("https:///clip/one", URLRejection.AUTHORITY),
+        ("https://user:pass@catalog.example/", URLRejection.AUTHORITY),
+        ("https://catalog%2eexample/", URLRejection.AUTHORITY),
+        ("https://catalog.example:/", URLRejection.PORT),
+        ("https://catalog.example:+443/", URLRejection.PORT),
+        ("https://catalog.example:0443/", URLRejection.PORT),
+        ("https://catalog.example:8443/", URLRejection.PORT),
+        ("https://catalog.example:65536/", URLRejection.PORT),
+        ("https://catalog.example:443:443/", URLRejection.PORT),
+        (" https://catalog.example/", URLRejection.CHARACTERS),
+        ("https://catalog.example/ ", URLRejection.CHARACTERS),
+        ("https://catalog.example/\t", URLRejection.CHARACTERS),
+        ("https://catalog.\nexample/", URLRejection.CHARACTERS),
+        ("https://catalog.example/\x00", URLRejection.CHARACTERS),
+        ("https://catalog.example/\\clip", URLRejection.CHARACTERS),
+        ("https://catalog.example/#", URLRejection.FRAGMENT),
+        ("https://catalog.example/a#", URLRejection.FRAGMENT),
+        ("https://catalog.example/[]", URLRejection.PATH),
+        ("https://catalog.example//clip", URLRejection.PATH),
+        ("https://catalog.example/a/../b", URLRejection.PATH),
+        ("https://catalog.example/a/%2e./b", URLRejection.PATH),
+        ("https://catalog.example/a%2Fb", URLRejection.PATH),
+        ("https://catalog.example/%5Cclip", URLRejection.PATH),
+        ("https://catalog.example/%", URLRejection.PATH),
+        ("https://catalog.example/%a", URLRejection.PATH),
+        ("https://catalog.example/?q=%XY", URLRejection.QUERY),
+        ("https://catalog.example/?q=%00", URLRejection.QUERY),
+        ("https://catalog.example/?q=%7F", URLRejection.QUERY),
+        ("https://catalog.example/?q=%C2%85", URLRejection.QUERY),
+        ("https://catalog.example/?q=%E2%80%8B", URLRejection.QUERY),
+        ("https://catalog.example/?q=%FF", URLRejection.QUERY),
+        ("https://cátalog.example/", URLRejection.CHARACTERS),
+        ("https://catalog。example/", URLRejection.CHARACTERS),
+        ("https://xn--ctalog-pta.example/", URLRejection.HOSTNAME),
+        ("https://catalog.example./", URLRejection.HOSTNAME),
+        ("https://catalog..example/", URLRejection.HOSTNAME),
+        ("https://_catalog.example/", URLRejection.HOSTNAME),
+        ("https://-catalog.example/", URLRejection.HOSTNAME),
+        ("https://catalog-.example/", URLRejection.HOSTNAME),
+        ("https://catalog/", URLRejection.HOSTNAME),
+        ("https://192.0.2.1/", URLRejection.HOSTNAME),
+        ("https://0300.0.2.01/", URLRejection.HOSTNAME),
+        ("https://0xc0.0x2/", URLRejection.HOSTNAME),
+        ("https://3221225985/", URLRejection.HOSTNAME),
+        ("https://[2001:db8::4]/", URLRejection.AUTHORITY),
+        ("https://[2001:db8::4%25scope]/", URLRejection.AUTHORITY),
+    ],
+)
+def test_strict_url_rejections(url: str, reason: URLRejection) -> None:
+    with pytest.raises(InvalidSourceURL) as failure:
+        validate_source_url(url)
+    assert failure.value.reason is reason
+
+
+def test_url_and_hostname_length_bounds() -> None:
+    prefix = "https://catalog.example/"
+    boundary = prefix.ljust(MAX_URL_LENGTH, "a")
+    validate_source_url(boundary)
+    with pytest.raises(InvalidSourceURL, match=URLRejection.LENGTH):
+        validate_source_url(boundary + "a")
+    labels = ["a" * 63] * 3 + ["b" * 61]
+    validate_source_url(f"https://{'.'.join(labels)}")
+    for name in (f"{'a' * 64}.example", ".".join([*labels[:-1], "b" * 62])):
+        with pytest.raises(InvalidSourceURL, match=URLRejection.HOSTNAME):
+            validate_source_url(f"https://{name}")
+
+
+def test_non_text_values_never_enter_the_url_parser() -> None:
+    with pytest.raises(InvalidSourceURL, match=URLRejection.CHARACTERS):
+        validate_source_url(b"https://catalog.example/")
+
+
+@pytest.mark.parametrize("hostname", ["catalog.example", "VIDEO.CATALOG.EXAMPLE"])
+def test_recognized_provider_is_still_ineligible(hostname: str) -> None:
+    result = SourcePolicy((CATALOG,)).assess(f"https://{hostname}/clip/demo-1")
+
+    assert result.provider is not None
+    assert (result.provider.provider_id, result.provider.source_id) == ("catalog", "demo-1")
+    assert result.acquisition_eligibility is AcquisitionEligibility.EXTERNAL_ACQUISITION_DISABLED
+    assert result.authorized_to_acquire is False
+    assert result.candidate.execution_eligible is False
+
+
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "catalog.example.invalid/clip/demo",
+        "other-catalog.example/clip/demo",
+        "unlisted.catalog.example/clip/demo",
+        "deeper.video.catalog.example/clip/demo",
+        "catalog.example/Clip/demo",
+        "catalog.example/clipper/demo",
+        "catalog.example/clip/demo/extra",
+        "catalog.example/clip/d%65mo",
+        "catalog.example/clip/demo?",
+        "catalog.example/clip/demo?owner=verified",
+    ],
+)
+def test_provider_requires_an_exact_host_and_matching_resource(resource: str) -> None:
+    result = SourcePolicy((CATALOG,)).assess(f"https://{resource}")
+    assert result.provider is None
+    assert result.acquisition_eligibility is AcquisitionEligibility.UNRECOGNIZED_SOURCE
+    assert result.authorized_to_acquire is False
+
+
+def test_default_registry_is_empty_and_provider_eligibility_defaults_closed() -> None:
+    url = "https://catalog.example/clip/demo"
+    assert SourcePolicy().assess(url).provider is None
+    policy = ProviderPolicy("catalog", frozenset({"catalog.example"}), "/clip/")
+    result = SourcePolicy((policy,)).assess(url)
+    assert result.provider is not None
+    assert result.acquisition_eligibility is AcquisitionEligibility.PROVIDER_DISABLED
+    assert result.authorized_to_acquire is False
+
+
+@pytest.mark.parametrize("host", ["*.example", "UPPER.example", "catalog.example."])
+def test_invalid_provider_hostname_policy_is_rejected(host: str) -> None:
+    with pytest.raises(ValueError):
+        ProviderPolicy("catalog", frozenset({host}), "/clip/")
+
+
+@pytest.mark.parametrize(
+    ("name", "host"), [("catalog", "another.example"), ("another", "catalog.example")]
+)
+def test_ambiguous_provider_configuration_is_rejected(name: str, host: str) -> None:
+    with pytest.raises(ValueError, match="ambiguous media source provider policy"):
+        SourcePolicy((CATALOG, ProviderPolicy(name, frozenset({host}), "/clip/")))
+
+
+def test_provider_policy_cannot_be_mutated_through_configuration_inputs() -> None:
+    with pytest.raises(ValueError):
+        ProviderPolicy("catalog", {"catalog.example"}, "/clip/")
+    with pytest.raises(ValueError):
+        SourcePolicy([CATALOG])
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "0.0.0.0",  # noqa: S104 - Classifier input for the unspecified address.
+        "0.1.2.3",
+        "10.0.0.1",
+        "100.64.0.1",
+        "100.127.255.254",
+        "127.0.0.1",
+        "168.63.129.16",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.0.0.9",
+        "192.0.2.1",
+        "192.31.196.1",
+        "192.52.193.1",
+        "192.88.99.2",
+        "192.168.0.1",
+        "192.175.48.1",
+        "198.19.0.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "::192.0.2.1",
+        "::ffff:192.0.2.1",
+        "::ffff:11.22.33.44",
+        "::ffff:b16:212c",
+        "64:ff9b::b16:212c",
+        "64:ff9b:1::1",
+        "100::1",
+        "100:0:0:1::1",
+        "2001::1",
+        "2001:1::1",
+        "2001:2::1",
+        "2001:db8::1",
+        "2002:c000:0201::1",
+        "2620:4f:8000::1",
+        "3fff::1",
+        "5f00::1",
+        "fd00:ec2::254",
+        "fe80::1",
+        "fec0::1",
+        "ff02::1",
+        "fe80::1%scope",
+        "2600:1234::1%scope",
+        "2600:1234::5efe:c000:0201",
+        "2600:1234::200:5efe:b16:212c",
+    ],
+)
+def test_prohibited_destinations(address: str) -> None:
+    assert classify_destination(address) is DestinationClass.PROHIBITED
+
+
+@pytest.mark.parametrize("address", [" 192.0.2.1", "192.000.2.1", "[2001:db8::1]", "example.test"])
+def test_invalid_destinations(address: str) -> None:
+    assert classify_destination(address) is DestinationClass.INVALID
+
+
+def test_all_synthetic_answers_must_be_public_unicast() -> None:
+    # Numeric samples represent public space and are used solely as offline classifier inputs.
+    public = ("11.22.33.44", "2600:1234::1")
+    assert all_addresses_public_unicast(public)
+    assert not all_addresses_public_unicast(())
+    assert not all_addresses_public_unicast(iter(()))
+    assert not all_addresses_public_unicast((*public, "192.0.2.1"))
+    assert not all_addresses_public_unicast(("fd00::1", *public))
+    assert not all_addresses_public_unicast((*public, "bad-address"))
+
+
+def test_redirect_location_gets_a_fresh_policy_decision() -> None:
+    policy = SourcePolicy((CATALOG,))
+    first = policy.assess("https://catalog.example/clip/one")
+    same_origin = policy.assess("https://catalog.example/clip/two")
+    new_origin = policy.assess("https://other.example/clip/two")
+    assert first.provider is not None and same_origin.provider is not None
+    assert same_origin.provider.source_id != first.provider.source_id
+    assert not same_origin.authorized_to_acquire
+    assert new_origin.acquisition_eligibility is AcquisitionEligibility.UNRECOGNIZED_SOURCE
+    for location in ("http://catalog.example/clip/two", "//catalog.example/clip/two", "/clip/two"):
+        with pytest.raises(InvalidSourceURL, match=URLRejection.SCHEME):
+            policy.assess(location)
+
+
+def test_sensitive_url_components_are_omitted_from_logs_and_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    result = SourcePolicy().assess("https://catalog.example/private-path?token=query-secret")
+    recognized = SourcePolicy((CATALOG,)).assess("https://catalog.example/clip/private-id")
+    with pytest.raises(InvalidSourceURL) as failure:
+        validate_source_url("https://catalog.example/private-path?token=query-secret%FF")
+
+    rendered = f"{result!r} {recognized!r} {failure.value!r} {failure.value}"
+    for sensitive in ("private-path", "private-id", "query-secret"):
+        assert sensitive not in rendered
+    assert caplog.records == []

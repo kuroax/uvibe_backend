@@ -20,6 +20,7 @@ from uvibe.features.conversions.application import (
     Checkpoint,
     PreparedResult,
     ProcessingFailed,
+    require_trusted_workload,
 )
 from uvibe.features.conversions.domain import Attempt, Failure, Fixture, MediaRequest
 from uvibe.features.conversions.media import (
@@ -47,6 +48,7 @@ class TrustedProcessor:
     open_fixture: OpenFixture
 
     async def prepare(self, attempt: Attempt, checkpoint: Checkpoint) -> PreparedResult | None:
+        require_trusted_workload(attempt.workload)
         if not await observe_checkpoint(checkpoint):
             logger.warning(
                 "processing_authority_unavailable", extra={"job_id": attempt.dispatch.job_id}

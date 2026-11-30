@@ -7,7 +7,16 @@ from typing import BinaryIO, Protocol
 from uuid import UUID
 
 from uvibe.features.artifacts.application import Artifact, InvalidArtifact
-from uvibe.features.conversions.domain import Attempt, Dispatch, Failure, Job, Operation, Workload
+from uvibe.features.conversions.domain import (
+    Attempt,
+    Dispatch,
+    Failure,
+    Job,
+    MediaRequest,
+    Operation,
+    Workload,
+)
+from uvibe.features.media_sources import Fixture
 
 logger = logging.getLogger(__name__)
 Checkpoint = Callable[[], Awaitable[bool]]
@@ -57,6 +66,15 @@ class ExecutionUnconfirmed(ProcessingFailed):
     """Execution ended locally without a receipt from the remote execution boundary."""
 
 
+def require_trusted_workload(workload: object) -> None:
+    if isinstance(workload, MediaRequest):
+        if isinstance(workload.fixture, Fixture) and isinstance(workload.operation, Operation):
+            return
+    elif type(workload) is int and 1 <= workload <= 1024:
+        return
+    raise ProcessingFailed(Failure.UNSUPPORTED)
+
+
 class JobStore(Protocol):
     async def submit(self, key: str, workload: Workload) -> Job: ...
     async def get(self, job_id: UUID) -> Job | None: ...
@@ -78,6 +96,7 @@ class Conversions:
     store: JobStore
 
     async def submit(self, key: str, workload: Workload) -> Job:
+        require_trusted_workload(workload)
         return await self.store.submit(key, workload)
 
     async def status(self, job_id: UUID) -> Job | None:

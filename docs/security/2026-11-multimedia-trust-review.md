@@ -56,7 +56,7 @@ The normal launcher gives the native child the executor's UID/GID, a minimal env
 
 ## 14. Future Acquisition Requirements
 
-**DOCUMENTED.** A future fetcher needs provider authorization, a narrow URL contract, validated DNS and addresses bound to the connection, redirect revalidation, private and reserved IP denial and controlled egress. Download bytes, time and concurrency need a separate reservation. Transfer through private quarantine with coordinator-assigned provenance and independent size and integrity accounting. The fetcher has no publication authority. The native executor stays network-denied. [Acquisition boundary](multimedia-threat-model.md#future-acquisition-and-owner-decisions).
+**DOCUMENTED.** A future fetcher needs provider authorization, a narrow URL contract, validated DNS and addresses bound to the connection, redirect revalidation, private and reserved IP denial and controlled egress. Download bytes, time and concurrency need a separate reservation. Transfer through private quarantine with coordinator-assigned provenance and independent size and integrity accounting. The fetcher has no publication authority. The native executor stays network-denied. [Acquisition boundary](multimedia-threat-model.md#media-source-and-acquisition-policy).
 
 ## 15. Implemented Security Improvements
 

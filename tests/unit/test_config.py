@@ -7,11 +7,13 @@ from uvibe.config import Settings
 def test_settings_have_production_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("UVIBE_ENVIRONMENT", raising=False)
     monkeypatch.delenv("UVIBE_LOG_LEVEL", raising=False)
+    monkeypatch.delenv("UVIBE_TRUSTED_JOBS", raising=False)
 
     settings = Settings()
 
     assert settings.environment == "production"
     assert settings.log_level == "INFO"
+    assert settings.trusted_jobs is False
 
 
 def test_settings_read_process_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -57,4 +59,11 @@ def test_trusted_jobs_cannot_be_enabled_in_production(monkeypatch: pytest.Monkey
     monkeypatch.setenv("UVIBE_TRUSTED_JOBS", "true")
     monkeypatch.setenv("UVIBE_DATABASE_PASSWORD", "disposable")
     with pytest.raises(ValidationError, match="trusted jobs require local mode"):
+        Settings()
+
+
+def test_invalid_trusted_jobs_setting_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UVIBE_ENVIRONMENT", "local")
+    monkeypatch.setenv("UVIBE_TRUSTED_JOBS", "allow-external")
+    with pytest.raises(ValidationError, match="trusted_jobs"):
         Settings()

@@ -6,6 +6,7 @@ from enum import StrEnum
 from uuid import UUID
 
 from uvibe.features.artifacts.application import Artifact
+from uvibe.features.media_sources import Fixture as Fixture
 
 
 class State(StrEnum):
@@ -33,13 +34,6 @@ class Operation(StrEnum):
     WAV_TO_MP3 = "wav-to-mp3"
     REMUX_MP4 = "remux-mp4"
     TRANSCODE_MP4 = "transcode-mp4"
-
-
-class Fixture(StrEnum):
-    AV_MP4 = "av-mp4"
-    VIDEO_MP4 = "video-mp4"
-    AV_MKV = "av-mkv"
-    TONE_WAV = "tone-wav"
 
 
 @dataclass(frozen=True)

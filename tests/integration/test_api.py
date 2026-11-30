@@ -4,7 +4,7 @@ from typing import Literal
 
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from uvibe.bootstrap.api import create_app
 from uvibe.config import Settings
@@ -69,3 +69,26 @@ def test_factory_rejects_an_invalid_environment(monkeypatch: pytest.MonkeyPatch)
 
     with pytest.raises(ValidationError, match="environment"):
         create_app()
+
+
+@pytest.mark.parametrize(
+    "extra_fields",
+    [
+        {"provenance": "generated_fixture"},
+        {"source_url": "https://catalog.example/clip/one?token=query-secret"},
+        {"fixture": "https://catalog.example/clip/one?token=query-secret"},
+    ],
+)
+def test_trusted_http_contract_rejects_client_source_claims(extra_fields: dict[str, str]) -> None:
+    app = create_app(
+        Settings(environment="local", trusted_jobs=True, database_password=SecretStr("disposable"))
+    )
+    # Skip lifespan so these rejected requests have no database connection.
+    with closing(TestClient(app)) as client:
+        response = client.post(
+            "/conversions",
+            json={"operation": "extract-mp3", "fixture": "av-mp4", **extra_fields},
+            headers={"Idempotency-Key": "synthetic"},
+        )
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Invalid request"}
