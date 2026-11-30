@@ -1,5 +1,7 @@
 # Runtime security review
 
+External acquisition has no runtime composition. Local transport verification uses disposable trust roots and synthetic DNS, and checks kernel egress isolation separately from URL policy. Production egress, a controlled resolver, scoped authorization and quarantine require their own review. [Acquisition threat model](multimedia-threat-model.md#media-source-and-acquisition-policy).
+
 The approved scope is local trusted synthetic media. See the [multimedia threat model and execution policy](multimedia-threat-model.md), the [multimedia engineering report](2026-11-multimedia-trust-review.md), the [finding register](dispositions.md) and the [runtime security engineering report](2026-11-runtime-review.md).
 
 ## Images and boundaries

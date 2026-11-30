@@ -8,8 +8,9 @@ Uvibe is a feature-first modular monolith with independent API, Worker, and Main
 | --- | --- |
 | `features.conversions` | Logical jobs, execution attempts, ownership, cancellation, retry, recovery, media planning and verification policy, and the local HTTP contract |
 | `features.artifacts` | Public artifact metadata, private staging and storage, integrity verification, delivery, and storage cleanup |
-| `features.media_sources` | Source identity and provenance, offline HTTPS validation, exact provider identification, and destination classification |
+| `features.media_sources` | Source identity and provenance, offline HTTPS validation, provider identification, resolver result contract, and destination authorization |
 | `infrastructure` | Psycopg connections, Procrastinate dispatch and administration, Linux process supervision, and structured logging |
+| `infrastructure.acquisition` | One-shot numeric TCP and hostname-verified HTTPS, bounded response handling, and disposable private scratch |
 | `infrastructure.multimedia` | Trusted fixtures, a bounded Unix socket protocol and Worker adapter, native argument construction and an isolated executor entry point |
 | `bootstrap` | Composition and lifecycle for API, Worker, Maintenance, and explicit database setup |
 
@@ -21,7 +22,7 @@ The local API accepts a fixed fixture ID and conversion operation. The applicati
 
 URL parsing is an internal step. Successful validation produces a typed external candidate with a canonical hostname and the original path and query. The offline policy can also return a provider and provider-specific source ID. Provider matching and destination classification are independent decisions. Every external candidate remains ineligible for acquisition and execution, and the application grants no content authorization. The default provider policy is empty. The feature has no HTTP routes or persistence.
 
-The [source and acquisition security policy](security/multimedia-threat-model.md#media-source-and-acquisition-policy) defines the implemented URL and address rules and the requirements for a future resolver, fetcher, and quarantine.
+The transport uses Media Sources to assess every request and redirect and bind a complete resolution to a single connection. Trusted composition must supply an independent request scope and an asynchronous bounded resolver. No API, Worker, Maintenance or executor composition imports the adapter. Its verification composition uses only synthetic addresses, disposable trust roots and scratch. The adapter has no conversion, queue, database or publication authority. [Source and acquisition security policy](security/multimedia-threat-model.md#media-source-and-acquisition-policy), [Acquisition transport ADR](adr/0005-secure-acquisition-transport.md).
 
 ## Lifecycle and database transactions
 

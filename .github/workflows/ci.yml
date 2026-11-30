@@ -53,3 +53,5 @@ jobs:
         env:
           UVIBE_CONTAINER_TESTS: "1"
         run: uv run --locked pytest -s tests/integration/test_durable_containers.py
+      - name: Verify acquisition transport and isolated egress
+        run: sh docker/verify-acquisition.sh

@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "fastapi>=0.165,<0.166",
+    "h11==0.16.0",
     "procrastinate==3.12.0",
     "psycopg[binary,pool]>=3.3.9,<3.4",
     "pydantic>=2.14.4,<3",
@@ -149,5 +150,20 @@ type = "forbidden"
 source_modules = ["uvibe.features.conversions", "uvibe.infrastructure.multimedia"]
 forbidden_modules = [
     "uvibe.features.media_sources.urls", "uvibe.features.media_sources.providers",
-    "uvibe.features.media_sources.destinations",
+    "uvibe.features.media_sources.destinations", "uvibe.features.media_sources.acquisition",
+]
+
+[[tool.importlinter.contracts]]
+name = "Application runtimes cannot activate acquisition transport"
+type = "forbidden"
+source_modules = ["uvibe.bootstrap", "uvibe.features.conversions", "uvibe.infrastructure.multimedia"]
+forbidden_modules = ["uvibe.infrastructure.acquisition"]
+
+[[tool.importlinter.contracts]]
+name = "Acquisition has no conversion, artifact, database, queue or runtime authority"
+type = "forbidden"
+source_modules = ["uvibe.infrastructure.acquisition"]
+forbidden_modules = [
+    "uvibe.bootstrap", "uvibe.config", "uvibe.features.artifacts", "uvibe.features.conversions",
+    "uvibe.infrastructure.database", "uvibe.infrastructure.multimedia", "uvibe.infrastructure.queue",
 ]
