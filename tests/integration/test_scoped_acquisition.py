@@ -517,6 +517,8 @@ def test_admission_respects_aggregate_bytes_including_sealed_inputs(tmp_path, ce
 
 def test_sealed_copy_survives_scratch_mutation_and_other_root_recovery(tmp_path, certificates):
     class MutatingScratch:
+        boundary_id = None
+
         @asynccontextmanager
         async def download(self, url, scope):
             async with transport.download(url, scope) as received:

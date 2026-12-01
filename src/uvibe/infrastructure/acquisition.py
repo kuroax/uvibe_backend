@@ -5,7 +5,7 @@ import hashlib
 import math
 import socket
 import ssl
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from io import BytesIO
@@ -20,6 +20,7 @@ from uvibe.features.media_sources.acquisition import (
     AcquisitionPolicy,
     AcquisitionRejected,
     AuthorizedDestination,
+    NumericAddress,
     ReceivedBytes,
     Resolution,
     Resolver,
@@ -33,6 +34,19 @@ _MAX_REDIRECTS = 3
 _MAX_IN_FLIGHT = 4
 _HOP_SECONDS = 5.0
 _REDIRECTS = {301, 302, 303, 307, 308}
+
+
+async def connect_numeric(address: NumericAddress, port: int) -> socket.socket:
+    family = socket.AF_INET if address.version == 4 else socket.AF_INET6
+    sock = socket.socket(family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+    try:
+        sock.setblocking(False)
+        await asyncio.get_running_loop().sock_connect(sock, (str(address), port))
+        verify_numeric_peer(sock, address, port)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,13 +72,12 @@ class TransferLimits:
             raise ValueError("invalid acquisition deadline")
 
 
-def _verify_peer(sock: socket.socket, destination: AuthorizedDestination) -> None:
-    address = destination.address
+def verify_numeric_peer(sock: socket.socket, address: NumericAddress, port: int) -> None:
     peer = sock.getpeername()
     if address.version == 4:
-        matches = sock.family == socket.AF_INET and peer == (str(address), destination.port)
+        matches = sock.family == socket.AF_INET and peer == (str(address), port)
     else:
-        matches = sock.family == socket.AF_INET6 and peer == (str(address), destination.port, 0, 0)
+        matches = sock.family == socket.AF_INET6 and peer == (str(address), port, 0, 0)
     if not matches:
         raise AcquisitionRejected("connected_peer_mismatch")
 
@@ -78,11 +91,14 @@ class HttpsTransport:
         policy: AcquisitionPolicy | None = None,
         limits: TransferLimits = TransferLimits(),
         ca_file: Path | None = None,
+        dial: Callable[[NumericAddress, int], Awaitable[socket.socket]] = connect_numeric,
     ) -> None:
         self._resolver = resolver
         self._scratch = scratch
         self._policy = policy if policy is not None else AcquisitionPolicy()
         self._limits = limits
+        # A dialer must verify the actual numeric peer before returning a stream.
+        self._dial = dial
         self._active = 0
         self._resolving: set[asyncio.Task[Resolution]] = set()
         self._tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -131,20 +147,15 @@ class HttpsTransport:
         destination: AuthorizedDestination,
     ) -> AsyncIterator[tuple[asyncio.StreamReader, asyncio.StreamWriter]]:
         loop = asyncio.get_running_loop()
-        address = destination.address
-        family = socket.AF_INET if address.version == 4 else socket.AF_INET6
-        endpoint = (str(address), destination.port)
-        sock = socket.socket(family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        sock = None
         writer = None
         try:
-            sock.setblocking(False)
             connect_by = min(destination.expires_at, loop.time() + self._limits.connect_seconds)
             if loop.time() >= connect_by:
                 raise AcquisitionRejected("destination_expired")
             try:
                 async with asyncio.timeout_at(connect_by):
-                    await loop.sock_connect(sock, endpoint)
-                _verify_peer(sock, destination)
+                    sock = await self._dial(destination.address, destination.port)
             except TimeoutError:
                 raise AcquisitionRejected("connection_timeout") from None
 
@@ -166,13 +177,13 @@ class HttpsTransport:
                 raise AcquisitionRejected("destination_expired")
             yield reader, writer
         finally:
-            if writer is None:
-                sock.close()
-            else:
+            if writer is not None:
                 # Once the streams adopt the socket, the TLS transport owns closure.
                 writer.transport.abort()
                 with suppress(OSError):
                     await writer.wait_closed()
+            elif sock is not None:
+                sock.close()
 
     async def _read(self, reader: asyncio.StreamReader, size: int = _CHUNK_BYTES) -> bytes:
         try:
@@ -340,6 +351,7 @@ class SyntheticHttpsTransfer:
     resolver: Resolver
     sources: SourcePolicy
     ca_file: Path
+    boundary_id = None
 
     @asynccontextmanager
     async def download(self, url: str, scope: TransferScope) -> AsyncIterator[ReceivedBytes]:

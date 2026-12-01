@@ -33,6 +33,9 @@ class Receipt:
 
 
 class Transfer(Protocol):
+    @property
+    def boundary_id(self) -> UUID | None: ...
+
     def download(
         self, url: str, scope: TransferScope
     ) -> AbstractAsyncContextManager[ReceivedBytes]: ...
@@ -52,8 +55,12 @@ class Quarantine(Protocol):
 
 class AcquisitionStore(Protocol):
     async def grant(self, acquisition_id: UUID) -> AcquisitionGrant | None: ...
-    async def admit(self, grant: AcquisitionGrant, boundary_id: UUID) -> bool: ...
-    async def claim(self, grant: AcquisitionGrant, boundary_id: UUID) -> UUID | None: ...
+    async def admit(
+        self, grant: AcquisitionGrant, boundary_id: UUID, *, fetch_boundary_id: UUID | None
+    ) -> bool: ...
+    async def claim(
+        self, grant: AcquisitionGrant, boundary_id: UUID, *, fetch_boundary_id: UUID | None
+    ) -> UUID | None: ...
     async def active(self, acquisition_id: UUID, token: UUID) -> bool: ...
     async def accept(self, grant: AcquisitionGrant, token: UUID, receipt: Receipt) -> bool: ...
     async def fail(self, acquisition_id: UUID, token: UUID, reason: str) -> None: ...
@@ -89,15 +96,23 @@ class AcquisitionCoordinator:
         return grant
 
     async def admit(self, principal: Principal, acquisition_id: UUID, url: str) -> None:
+        if self.transfer is None:
+            raise AcquisitionRejected("acquisition_disabled")
         grant = await self._authorize(principal, acquisition_id, url)
         with self.quarantine.access() as files:
-            if not await self.store.admit(grant, files.boundary_id):
+            if not await self.store.admit(
+                grant, files.boundary_id, fetch_boundary_id=self.transfer.boundary_id
+            ):
                 raise AcquisitionRejected("acquisition_admission_denied")
 
     async def run(self, principal: Principal, acquisition_id: UUID, url: str) -> bool:
+        if self.transfer is None:
+            raise AcquisitionRejected("acquisition_disabled")
         grant = await self._authorize(principal, acquisition_id, url)
         with self.quarantine.access() as files:
-            token = await self.store.claim(grant, files.boundary_id)
+            token = await self.store.claim(
+                grant, files.boundary_id, fetch_boundary_id=self.transfer.boundary_id
+            )
             if token is None:
                 return False
             try:
@@ -132,6 +147,8 @@ class AcquisitionCoordinator:
             async with self.transfer.download(url, grant.scope) as received:
                 if not grant.scope.permits(received.source):
                     return "final_destination_denied"
+                if not await self.store.active(grant.acquisition_id, token):
+                    return "authority_lost"
                 files.protect(token, received, grant.scope.max_bytes)
                 return Receipt(
                     f"https://{received.source.candidate.hostname}", received.size, received.sha256

@@ -97,17 +97,20 @@ class PostgresAcquisitions:
             row[9],
         )
 
-    async def admit(self, grant: AcquisitionGrant, boundary_id: UUID) -> bool:
+    async def admit(
+        self, grant: AcquisitionGrant, boundary_id: UUID, *, fetch_boundary_id: UUID | None = None
+    ) -> bool:
+        fetch_bytes = grant.scope.max_bytes if fetch_boundary_id is not None else 0
         async with self.pool.connection() as conn:
             await conn.execute("SELECT pg_advisory_xact_lock(%s)", (_ADMISSION_LOCK,))
             result = await conn.execute(
-                """SELECT COALESCE(sum(reserved_bytes), 0), count(*),
-                          count(*) FILTER (WHERE state <> 'sealed')
+                """SELECT COALESCE(sum(reserved_bytes + fetch_reserved_bytes), 0), count(*),
+                          count(*) FILTER (WHERE state <> 'sealed' OR fetch_reserved_bytes > 0)
                    FROM uvibe.acquisitions WHERE reserved_bytes > 0"""
             )
             usage = await result.fetchone()
             if usage is None or (
-                usage[0] + 2 * grant.scope.max_bytes > _MAX_RESERVED_BYTES
+                usage[0] + 2 * grant.scope.max_bytes + fetch_bytes > _MAX_RESERVED_BYTES
                 or usage[1] >= _MAX_RESERVED
                 or usage[2] >= _MAX_OUTSTANDING
             ):
@@ -115,14 +118,25 @@ class PostgresAcquisitions:
             update = await conn.execute(
                 f"""UPDATE uvibe.acquisitions
                     SET state = 'pending', boundary_id = %s, admitted_at = clock_timestamp(),
-                        reserved_bytes = 2 * max_bytes
+                        reserved_bytes = 2 * max_bytes, fetch_boundary_id = %s,
+                        fetch_reserved_bytes = CASE WHEN %s::uuid IS NULL THEN 0 ELSE max_bytes END
                     WHERE id = %s AND principal_id = %s AND state = 'granted' AND {_AUTHORIZED}
+                      AND NOT EXISTS (SELECT 1 FROM uvibe.acquisitions WHERE fetch_boundary_id = %s)
                 """,  # noqa: S608
-                (boundary_id, grant.acquisition_id, grant.principal_id),
+                (
+                    boundary_id,
+                    fetch_boundary_id,
+                    fetch_boundary_id,
+                    grant.acquisition_id,
+                    grant.principal_id,
+                    fetch_boundary_id,
+                ),
             )
             return update.rowcount == 1
 
-    async def claim(self, grant: AcquisitionGrant, boundary_id: UUID) -> UUID | None:
+    async def claim(
+        self, grant: AcquisitionGrant, boundary_id: UUID, *, fetch_boundary_id: UUID | None = None
+    ) -> UUID | None:
         token = uuid4()
         async with self.pool.connection() as conn:
             update = await conn.execute(
@@ -131,11 +145,25 @@ class PostgresAcquisitions:
                         attempt_until = clock_timestamp() + interval '20 seconds'
                     WHERE id = %s AND principal_id = %s AND boundary_id = %s
                       AND state = 'pending' AND {_AUTHORIZED}
+                      AND fetch_boundary_id IS NOT DISTINCT FROM %s::uuid
+                      AND fetch_exited_at IS NULL
                       AND admitted_at + interval '60 seconds' > clock_timestamp()
                 """,  # noqa: S608
-                (token, grant.acquisition_id, grant.principal_id, boundary_id),
+                (token, grant.acquisition_id, grant.principal_id, boundary_id, fetch_boundary_id),
             )
             return token if update.rowcount == 1 else None
+
+    async def confirm_fetch_exit(self, fetch_boundary_id: UUID) -> bool:
+        """Record trusted operator evidence of termination for a non-restartable generation."""
+        async with self.pool.connection() as conn:
+            update = await conn.execute(
+                """UPDATE uvibe.acquisitions
+                   SET fetch_exited_at = COALESCE(fetch_exited_at, clock_timestamp()),
+                       fetch_reserved_bytes = 0
+                   WHERE fetch_boundary_id = %s""",
+                (fetch_boundary_id,),
+            )
+            return update.rowcount == 1
 
     async def active(self, acquisition_id: UUID, token: UUID) -> bool:
         async with self.pool.connection() as conn:
@@ -264,7 +292,7 @@ class PostgresAcquisitions:
                    WHERE boundary_id = %s AND reserved_bytes > 0
                      AND state IN ('pending', 'transferring')
                      AND (revoked_at IS NOT NULL OR valid_until <= clock_timestamp()
-                          OR attempt_until <= clock_timestamp()
+                          OR attempt_until <= clock_timestamp() OR fetch_exited_at IS NOT NULL
                           OR (state = 'pending'
                               AND admitted_at + interval '60 seconds' <= clock_timestamp()))""",
                 (self.partial_retention_seconds, boundary_id),
@@ -272,7 +300,7 @@ class PostgresAcquisitions:
             result = await conn.execute(
                 """WITH due AS (
                     SELECT id FROM uvibe.acquisitions
-                    WHERE boundary_id = %s AND reserved_bytes > 0 AND (
+                    WHERE boundary_id = %s AND reserved_bytes > 0 AND fetch_reserved_bytes = 0 AND (
                         cleanup_at <= clock_timestamp()
                         OR (state = 'sealed' AND deletion_started_at IS NULL AND (
                             expires_at <= clock_timestamp() OR valid_until <= clock_timestamp()

@@ -1,0 +1,84 @@
+Isolated Fetch Runtime verification
+Docker Desktop engine 29.9.3 linux/arm64. CPython 3.14.10. PostgreSQL 18.7. CoreDNS 1.15.0.
+
+Reproduce with the standard fetch and verification Dockerfile targets and
+sh docker/verify-fetch.sh. Docker exit was inspected from the host operator.
+The suite reserved capacity before launch and recorded observed exit before
+disposing of both non-restarting containers and their IPC volumes.
+
+Acceptance evidence
+PASS 01. Authorized synthetic acquisition with the separate runtime and actual PostgreSQL.
+PASS 02. Scoped principal, source, generation and destination authorization.
+PASS 03. Authoritative A and AAAA, NODATA, record budget, concurrency, expiry,
+         mixed prohibited addresses, alias rejection and DNS failure.
+PASS 04. Numeric IPv4 and IPv6 peer binding, including a cross-family redirect.
+PASS 05. TLS SAN identity rejection and allowed and denied redirects.
+PASS 06. Live unrelated TCP and UDP positive controls and raw IPv4, IPv6,
+         mapped IPv4 and DNS denial from Fetch. Numeric relay allowlist denial.
+PASS 07. Live PostgreSQL TCP and local-socket isolation.
+PASS 08. Fetch credentials absent from the launch environment and image.
+PASS 09. Protected quarantine, artifacts and Docker control unavailable inside Fetch.
+PASS 10. Unix socket permission and credential enforcement.
+PASS 11. Malformed framing, oversized receipts and wrong correlation rejection.
+PASS 12. Exact 64 KiB limit and short, trailing and unclosed stream rejection.
+PASS 13. Coordinator SHA-256 and protected-file bytes checked independently.
+PASS 14. Cancellation during DNS, TCP connect, TLS, HTTP and IPC.
+PASS 15. Coordinator SIGKILL, Fetch SIGKILL, partial transfer and lost EOF.
+PASS 16. Independent Docker state and zero PID for both execution containers.
+PASS 17. Reservations retained before independent exit settlement.
+PASS 18. Stale and expired attempts cannot seal. Existing final-seal fence cases passed.
+PASS 19. Actual filesystem reconciliation and interrupted deletion regressions.
+PASS 20. Existing quarantine authorization, ownership, integrity and retention.
+PASS 21. 34 existing real TCP and TLS security scenarios.
+PASS 22. Extract MP3, WAV to MP3, remux MP4 and transcode MP4.
+PASS 23. Media Executor network denial regression.
+PASS 24. Standard application acquisition remains disabled.
+PASS 25. Acquired bytes remain ineligible for multimedia execution.
+
+Other checks
+PASS uv lock --check, uv sync --locked, Ruff lint and format, mypy, uv build,
+     git diff --check, and 13 Import Linter contracts.
+PASS Default pytest. 192 passed and 107 environment-gated cases skipped.
+PASS Existing scoped acquisition and quarantine. 25 passed.
+PASS Docker durability and conversion. 24 passed with 24 nested PostgreSQL
+     and Linux checks.
+PASS Built standard runtime, worker, executor, fetch and verification targets.
+PASS uv audit --locked. No known vulnerabilities or adverse project statuses
+     in the 47 audited dependencies.
+PASS Docker Scout reports captured for four distinct runtime images and the
+     verification image. Existing runtime advisory IDs and severities match the
+     scoped-quarantine baseline. The Fetch SBOM is included with the scan evidence.
+PASS Disposable containers, networks, volumes and host markers removed.
+NOT RUN Hosted CI, Linux amd64 execution, external provider acquisition,
+        acquired-media decoding and public deployment.
+
+Final Fetch integration output
+PASS live IPv4/IPv6 TCP and UDP controls and PostgreSQL TCP
+PASS unauthorized Unix peers and raw egress denial
+PASS success with reservation retention and independent exit settlement
+PASS success-large with reservation retention and independent exit settlement
+PASS redirect-denied with reservation retention and independent exit settlement
+PASS mixed with reservation retention and independent exit settlement
+PASS alias with reservation retention and independent exit settlement
+PASS missing with reservation retention and independent exit settlement
+PASS wide with reservation retention and independent exit settlement
+PASS expired with reservation retention and independent exit settlement
+PASS wrong with reservation retention and independent exit settlement
+PASS oversized with reservation retention and independent exit settlement
+PASS revoke with reservation retention and independent exit settlement
+PASS attempt-expiry with reservation retention and independent exit settlement
+PASS fetch-kill with reservation retention and independent exit settlement
+PASS coordinator-kill with reservation retention and independent exit settlement
+PASS crash-before-seal with reservation retention and independent exit settlement
+PASS crash-after-seal with reservation retention and independent exit settlement
+PASS bad-frame with reservation retention and independent exit settlement
+PASS bad-size with reservation retention and independent exit settlement
+PASS partial with reservation retention and independent exit settlement
+PASS trailing with reservation retention and independent exit settlement
+PASS forged with reservation retention and independent exit settlement
+PASS cancel-ipc with reservation retention and independent exit settlement
+PASS lost-eof with reservation retention and independent exit settlement
+PASS cancel-dns with reservation retention and independent exit settlement
+PASS cancel-tls with reservation retention and independent exit settlement
+PASS cancel-connect with reservation retention and independent exit settlement
+PASS dns-unavailable with reservation retention and independent exit settlement

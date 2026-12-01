@@ -1,0 +1,29 @@
+$ORIGIN fetch.test.
+$TTL 30
+@       IN SOA ns.fetch.test. admin.fetch.test. 1 60 60 60 30
+@       IN NS  ns.fetch.test.
+ns      IN A   172.30.248.2
+one     IN A   172.30.248.3
+two     IN AAAA fd42:7576:6962:65::4
+wrong   IN A   172.30.248.3
+mixed   IN A   172.30.248.3
+mixed   IN AAAA ::1
+alias   IN CNAME one.fetch.test.
+expired 0 IN A 172.30.248.3
+wide    IN A   172.30.248.3
+wide    IN A   192.0.2.1
+wide    IN A   192.0.2.2
+wide    IN A   192.0.2.3
+wide    IN A   192.0.2.4
+wide    IN A   192.0.2.5
+wide    IN A   192.0.2.6
+wide    IN A   192.0.2.7
+wide    IN A   192.0.2.8
+wide    IN A   192.0.2.9
+wide    IN A   192.0.2.10
+wide    IN A   192.0.2.11
+wide    IN A   192.0.2.12
+wide    IN A   192.0.2.13
+wide    IN A   192.0.2.14
+wide    IN A   192.0.2.15
+wide    IN A   192.0.2.16

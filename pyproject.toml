@@ -19,7 +19,9 @@ dependencies = [
 ]
 
 [dependency-groups]
+fetch = ["dnspython==2.9.2", "h11==0.16.0"]
 dev = [
+    {include-group = "fetch"},
     "httpx2>=2.16.2,<3",
     "import-linter>=2.17,<3",
     "mypy>=2.4.1,<3",
@@ -165,9 +167,15 @@ forbidden_modules = [
 [[tool.importlinter.contracts]]
 name = "Acquisition has no conversion, artifact, database, queue or runtime authority"
 type = "forbidden"
-source_modules = ["uvibe.infrastructure.acquisition"]
+source_modules = ["uvibe.infrastructure.acquisition", "uvibe.infrastructure.fetch"]
 forbidden_modules = [
     "uvibe.bootstrap", "uvibe.config", "uvibe.features.artifacts", "uvibe.features.conversions",
     "uvibe.infrastructure.database", "uvibe.infrastructure.multimedia", "uvibe.infrastructure.queue",
     "uvibe.infrastructure.quarantine", "uvibe.features.media_sources.coordinator",
 ]
+
+[[tool.importlinter.contracts]]
+name = "Regular application runtimes cannot compose the isolated fetch boundary"
+type = "forbidden"
+source_modules = ["uvibe.bootstrap", "uvibe.features.conversions", "uvibe.infrastructure.multimedia"]
+forbidden_modules = ["uvibe.infrastructure.fetch"]

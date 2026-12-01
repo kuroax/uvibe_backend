@@ -1,0 +1,6 @@
+fetch.test:53 {
+    file /fixtures/fetch.zone fetch.test {
+        reload 0
+    }
+    errors
+}

@@ -106,13 +106,17 @@ docker buildx build --load --tag uvibe-durable-check:local .
 docker buildx build --load --target worker --tag uvibe-multimedia-check:local .
 docker buildx build --load --target executor --tag uvibe-executor-check:local .
 docker buildx build --load --target verification --tag uvibe-durable-tests:local .
+docker buildx build --load --target fetch --tag uvibe-fetch-check:local .
 UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s tests/integration/test_durable_containers.py
 sh docker/verify-acquisition.sh
 sh docker/verify-quarantine.sh
+sh docker/verify-fetch.sh
 ```
 
 Review the [runtime security procedure and disposition register](docs/security/README.md) when changing image pins, platform, native packages, or the Python lockfile. The [multimedia execution policy](docs/security/multimedia-threat-model.md) defines the admitted fixture source and the conditions for any future input class.
 
 The acquisition checks use the locally built verification image, Docker Linux isolated bridge networking, and a private loopback namespace for TLS. Certificates and partial responses live on disposable tmpfs. The checks use synthetic DNS and make no Internet requests. The quarantine suite adds a disposable PostgreSQL database on a private Unix socket. It exercises the permanent coordinator with scoped test grants, real TLS and crash recovery. Standard runtimes have no acquisition entry point or quarantine permissions. [Acquisition transport ADR](docs/adr/0005-secure-acquisition-transport.md), [Quarantine lifecycle](docs/architecture.md#scoped-acquisition-and-private-quarantine).
+
+The Fetch integration requires Docker Linux with private cgroup v2 and isolated IPv4 and IPv6 bridge gateway modes. The verification image supplies the pinned authoritative DNS binary and tests. The Fetch image serves one transfer per fresh container and also supplies the trusted numeric TCP dialer entry point. The harness starts disposable PostgreSQL, DNS and TLS services, tests the live egress boundary, and records termination using the host Docker client. It removes its own containers, network and volumes on exit. The standard Compose services keep acquisition disabled. [Fetch Runtime ADR](docs/adr/0006-isolated-fetch-runtime.md).
 
 The container suite creates and tears down a uniquely named project, credentials, and volumes. Run it against a local Docker daemon. The verification image contains tests and development dependencies. The default runtime serves API and Maintenance. The worker target includes generated local fixtures and opens them from a read-only filesystem. The executor target contains the signed native packages and a standard-library Python entry point. Executor startup requires the Compose network, PID, filesystem and privilege settings, a private cgroup v2 with the declared resource bounds, and bounded scratch and IPC tmpfs mounts. The executor recreates the listener at startup. [Architecture](docs/architecture.md), [Durable processing ADR](docs/adr/0001-durable-processing.md), [Artifact storage ADR](docs/adr/0002-local-artifact-lifecycle.md), [Native multimedia ADR](docs/adr/0003-native-multimedia.md), [Isolated execution ADR](docs/adr/0004-isolated-media-execution.md), [Repository instructions](AGENTS.md).

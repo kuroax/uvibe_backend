@@ -1,12 +1,12 @@
 # Runtime security review
 
-External acquisition has no runtime composition. Local transport verification uses disposable trust roots and synthetic DNS, and checks kernel egress isolation separately from URL policy. Production egress, a controlled resolver, scoped authorization and quarantine require their own review. [Acquisition threat model](multimedia-threat-model.md#media-source-and-acquisition-policy).
+External acquisition has no enabled runtime composition. The isolated Fetch Runtime uses disposable trust roots, authoritative synthetic DNS and a fixed-endpoint dialer. The local suite checks socket reachability independently of URL policy and observes container exit from the Docker operator side. Provider-specific egress, resolver and filesystem controls require separate target-deployment verification. [Acquisition threat model](multimedia-threat-model.md#media-source-and-acquisition-policy), [Fetch Runtime ADR](../adr/0006-isolated-fetch-runtime.md).
 
 The approved scope is local trusted synthetic media. See the [multimedia threat model and execution policy](multimedia-threat-model.md), the [multimedia engineering report](2026-11-multimedia-trust-review.md), the [finding register](dispositions.md) and the [runtime security engineering report](2026-11-runtime-review.md).
 
 ## Images and boundaries
 
-The Dockerfile pins the CPython 3.14 slim Trixie and uv image indexes by digest. The API, maintenance, provisioning and migration services share the runtime image. Worker uses the same Python dependencies and includes generated fixtures. Media Executor uses the Python base and a signed Debian snapshot for FFmpeg, FFprobe and their native dependencies. Compose pins one official PostgreSQL 18 Trixie index. The [architecture](../architecture.md) describes the process, network, database and storage boundaries.
+The Dockerfile pins the CPython 3.14 slim Trixie and uv image indexes by digest. The API, maintenance, provisioning and migration services share the runtime image. Worker uses the same Python dependencies and includes generated fixtures. Media Executor uses the Python base and a signed Debian snapshot for FFmpeg, FFprobe and their native dependencies. The synthetic Fetch image contains h11, dnspython and libseccomp. The separate verification image supplies the pinned authoritative DNS binary. Compose pins one official PostgreSQL 18 Trixie index. The [architecture](../architecture.md) describes the process, network, database and storage boundaries.
 
 ## Updating and reviewing
 

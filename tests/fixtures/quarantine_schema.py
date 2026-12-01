@@ -8,9 +8,8 @@ from psycopg import sql
 
 with psycopg.connect(os.environ["UVIBE_SCOPED_ADMIN_DSN"]) as conn:
     conn.execute("CREATE SCHEMA uvibe")
-    conn.execute(
-        files("uvibe.infrastructure.database").joinpath("004_scoped_acquisition.sql").read_text()
-    )
+    for migration in ("004_scoped_acquisition.sql", "005_isolated_fetch.sql"):
+        conn.execute(files("uvibe.infrastructure.database").joinpath(migration).read_text())
     conn.execute(
         sql.SQL("CREATE ROLE uvibe_scoped_test LOGIN PASSWORD {}").format(
             sql.Literal(os.environ["UVIBE_SCOPED_PASSWORD"])

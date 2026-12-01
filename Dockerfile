@@ -1,5 +1,6 @@
 FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
 FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS python-base
+FROM coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26 AS fixture-dns
 
 FROM python-base AS build
 COPY --from=uv /uv /usr/local/bin/uv
@@ -13,6 +14,13 @@ RUN uv sync --locked --no-dev --no-build --no-editable
 
 FROM build AS test-build
 RUN uv sync --locked --no-build --no-editable
+
+FROM python-base AS fetch-build
+COPY --from=uv /uv /usr/local/bin/uv
+WORKDIR /app
+ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
+COPY .python-version pyproject.toml uv.lock ./
+RUN uv sync --locked --only-group fetch --no-build
 
 FROM python-base AS runtime-base
 WORKDIR /app
@@ -57,10 +65,25 @@ USER 10003:10001
 CMD ["/usr/local/bin/python", "-m", "uvibe.infrastructure.multimedia.executor"]
 
 FROM trusted-fixtures AS verification
+# Install into a fresh inode so upstream's file capability is not inherited.
+RUN --mount=type=bind,from=fixture-dns,source=/coredns,target=/coredns \
+    install -m 0555 /coredns /usr/local/bin/uvibe-coredns
 COPY --from=test-build /app/.venv /app/.venv
 COPY tests/ ./tests/
 USER 10001:10001
 CMD ["/app/.venv/bin/python", "-m", "uvibe.bootstrap.worker"]
+
+FROM runtime-base AS fetch
+RUN apt-get update -o Acquire::Retries=2 -o Acquire::https::Timeout=30 \
+    && apt-get install -y --no-install-recommends libseccomp2 \
+    && rm -rf /var/lib/apt/lists/*
+ENV PYTHONPATH=/app/src:/app/fetch-libs
+COPY --from=fetch-build /app/.venv/lib/python3.14/site-packages/ /app/fetch-libs/
+COPY src/uvibe/infrastructure/acquisition.py /app/src/uvibe/infrastructure/
+COPY src/uvibe/infrastructure/fetch/ /app/src/uvibe/infrastructure/fetch/
+COPY src/uvibe/features/media_sources/__init__.py src/uvibe/features/media_sources/acquisition.py src/uvibe/features/media_sources/destinations.py src/uvibe/features/media_sources/providers.py src/uvibe/features/media_sources/scoped.py src/uvibe/features/media_sources/urls.py /app/src/uvibe/features/media_sources/
+USER 10004:10001
+CMD ["/usr/local/bin/python", "-m", "uvibe.infrastructure.fetch.runtime"]
 
 FROM runtime-base AS runtime
 COPY --from=build /app/.venv /app/.venv
