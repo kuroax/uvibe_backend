@@ -520,8 +520,8 @@ def test_sealed_copy_survives_scratch_mutation_and_other_root_recovery(tmp_path,
         boundary_id = None
 
         @asynccontextmanager
-        async def download(self, url, scope):
-            async with transport.download(url, scope) as received:
+        async def download(self, url, grant):
+            async with transport.download(url, grant) as received:
                 yield received
                 received.stream.seek(0)
                 received.stream.write(b"x" * received.size)

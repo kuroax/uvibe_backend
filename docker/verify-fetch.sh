@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 image=${UVIBE_VERIFICATION_IMAGE:-uvibe-durable-tests:local}
 dialer=${UVIBE_FETCH_IMAGE:-uvibe-fetch-check:local}
 fetch=$dialer
+official_vimeo=0
 scenarios='success success-large redirect-denied mixed alias missing wide expired wrong oversized
     revoke attempt-expiry fetch-kill coordinator-kill crash-before-seal crash-after-seal bad-frame
     bad-size partial trailing forged cancel-ipc lost-eof cancel-dns cancel-tls cancel-connect dns-unavailable'
@@ -15,7 +16,21 @@ case "${1:-}" in
         scenarios='eval-success eval-secondary-denied eval-unknown-destination eval-redirect-denied
             eval-cross-role-redirect eval-ambiguous eval-fragmented eval-header eval-query
             eval-oversized-metadata eval-invalid-metadata eval-relative eval-chunked eval-encoded eval-fallback
-            eval-revoke-metadata eval-revoke-media eval-parser-stall eval-fetch-kill eval-coordinator-kill'
+            eval-revoke-metadata eval-revoke-media eval-parser-stall eval-parser-revoked
+            eval-parser-silent eval-parser-cpu eval-fetch-kill eval-coordinator-kill'
+        ;;
+    --vimeo)
+        scenarios='vimeo-success vimeo-secondary-denied vimeo-wrong-id vimeo-wrong-resource
+            vimeo-query-denied vimeo-expired vimeo-metadata-limit vimeo-redirect-denied vimeo-media-limit'
+        ;;
+    --vimeo-api)
+        official_vimeo=1
+        scenarios='vimeo-api-success vimeo-api-missing-token vimeo-api-grant-denied
+            vimeo-api-metadata-redirect vimeo-api-rate-limited vimeo-api-wrong-owner vimeo-api-wrong-video
+            vimeo-api-drm vimeo-api-ambiguous vimeo-api-stream vimeo-api-expired vimeo-api-changed-query
+            vimeo-api-changed-path vimeo-api-metadata-limit vimeo-api-metadata-chunked
+            vimeo-api-other-cdn vimeo-api-redirect-path vimeo-api-redirect-query vimeo-api-redirect-again
+            vimeo-api-media-limit vimeo-api-revoke vimeo-api-cancel vimeo-api-watchdog'
         ;;
     "") ;;
     *) exit 2 ;;
@@ -24,11 +39,15 @@ postgres=${UVIBE_VERIFICATION_POSTGRES_IMAGE:-postgres:18.7-trixie@sha256:64c8b0
 marker=$(mktemp -d "${TMPDIR:-/tmp}/uvibe-fetch.XXXXXXXX")
 prefix=$(basename "$marker" | tr '[:upper:].' '[:lower:]-')
 network="$prefix-synthetic"
-volumes="egress tls ca events trusted dbsocket request"
-containers="anchor dialer tls dns unrelated db fetch coordinator"
+volumes="egress tls ca events trusted dbsocket request vimeo-secret"
+containers="anchor dialer tls dns unrelated db fetch coordinator vimeo-api"
+watchdog=
 cleanup() {
     result=$?
     trap - EXIT
+    if [ -n "$watchdog" ]; then
+        wait "$watchdog" || result=1
+    fi
     for role in dns tls; do
         if [ "$(docker inspect --format '{{.State.Paused}}' "$prefix-$role" 2>/dev/null)" = true ]; then
             docker unpause "$prefix-$role" >/dev/null || result=1
@@ -47,6 +66,7 @@ cleanup() {
     if docker network inspect "$network" >/dev/null 2>&1; then
         docker network rm "$network" >/dev/null || result=1
     fi
+    rm -f "$marker/finish" "$marker/exit"
     rmdir "$marker" || result=1
     exit "$result"
 }
@@ -58,10 +78,16 @@ volume() {
         --opt "o=rw,noexec,nosuid,nodev,$2" "$prefix-$1" >/dev/null
 }
 
-run() {
-    docker run --pull=never --read-only --cap-drop ALL --security-opt no-new-privileges \
+isolated() {
+    operation=$1
+    shift
+    docker "$operation" --pull=never --read-only --cap-drop ALL --security-opt no-new-privileges \
         --cgroupns private --cpus 1 --memory 96m --memory-swap 96m --pids-limit 16 \
         --ipc none --ulimit core=0:0 --ulimit nofile=64:64 --restart no "$@"
+}
+
+run() {
+    isolated run "$@"
 }
 
 ready() {
@@ -85,8 +111,8 @@ wait_exit() {
     docker wait "$1"
 }
 
-parser_stalled() {
-    docker logs "$prefix-fetch" | grep -qx 'Synchronous extractor stalled'
+parser_started() {
+    docker logs "$fetch_id" | grep -qx "Synchronous extractor entered $mode"
 }
 
 docker image inspect "$image" "$fetch" "$dialer" >/dev/null
@@ -119,7 +145,7 @@ docker exec "$prefix-anchor" sh -ec '
         -keyout ca.key -out /ca/ca.pem
     chmod 0444 /ca/ca.pem
     openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -subj /CN=one.fetch.test \
-        -addext subjectAltName=DNS:one.fetch.test,DNS:two.fetch.test,DNS:body.fetch.test,DNS:cdn.fetch.test \
+        -addext subjectAltName=DNS:one.fetch.test,DNS:two.fetch.test,DNS:body.fetch.test,DNS:cdn.fetch.test,DNS:api.fetch.test \
         -addext extendedKeyUsage=serverAuth -keyout server.key -out server.csr
     openssl x509 -req -days 1 -copy_extensions copy -in server.csr -CA /ca/ca.pem -CAkey ca.key \
         -set_serial 1 -out server.pem
@@ -150,6 +176,16 @@ for service in tls unrelated; do
         --entrypoint "$py" "$image" -m tests.fixtures.fetch_services "$service" >/dev/null
     ready docker exec "$prefix-anchor" test -f "/events/$service-ready"
 done
+if [ "$official_vimeo" = 1 ]; then
+    volume vimeo-secret "uid=10001,gid=10001,mode=0700,size=64k,nr_inodes=16"
+    run -d --name "$prefix-vimeo-api" --network "$network" --ip 172.30.248.7 \
+        --sysctl net.ipv4.ip_unprivileged_port_start=0 \
+        --mount "source=$prefix-events,target=/events" \
+        --mount "source=$prefix-tls,target=/tls,readonly" \
+        --mount "source=$prefix-vimeo-secret,target=/run/uvibe-vimeo" \
+        --entrypoint "$py" "$image" -m tests.fixtures.fetch_services vimeo-api >/dev/null
+    ready docker exec "$prefix-anchor" test -f /events/vimeo-api-ready
+fi
 run --rm --network "$network" --entrypoint "$py" "$image" -m tests.fixtures.fetch_services positive
 echo "PASS live IPv4/IPv6 TCP and UDP controls and PostgreSQL TCP"
 
@@ -166,29 +202,78 @@ for mode in $scenarios; do
     coordinator --rm --entrypoint "$py" "$image" -m tests.fixtures.verify_fetch admit "$mode"
     volume request "uid=10004,gid=10001,mode=0711,size=64k,nr_inodes=32"
     volume egress "uid=10005,gid=10001,mode=0711,size=64k,nr_inodes=32"
-    run -d --name "$prefix-dialer" --label "uvibe.fetch-boundary=$UVIBE_FETCH_BOUNDARY_ID" \
+    dialer_id=$(isolated create --name "$prefix-dialer" \
+        --label "uvibe.fetch-boundary=$UVIBE_FETCH_BOUNDARY_ID" --label uvibe.fetch-role=dialer \
+        -e "UVIBE_SYNTHETIC_VIMEO=$official_vimeo" \
         --network "$network" --user 10005:10001 \
         --mount "source=$prefix-egress,target=/run/uvibe-egress" \
-        --entrypoint /usr/local/bin/python "$dialer" -m uvibe.infrastructure.fetch.egress >/dev/null
-    ready docker exec "$prefix-dialer" test -S /run/uvibe-egress/dial.sock
-    docker exec "$prefix-anchor" sh -c 'rm -f /events/http-* /events/ipc-* /events/network-connected /events/parser-stalled'
+        --entrypoint /usr/local/bin/python "$dialer" -m uvibe.infrastructure.fetch.egress)
+    docker exec "$prefix-anchor" sh -c 'rm -f /events/http-* /events/ipc-* /events/network-connected /events/parser-stalled /events/watchdog-stopped'
     case "$mode" in
         bad-frame|bad-size|partial|trailing|forged|cancel-ipc|lost-eof)
-            run -d --name "$prefix-fetch" --label "uvibe.fetch-boundary=$UVIBE_FETCH_BOUNDARY_ID" \
+            fetch_id=$(isolated create --name "$prefix-fetch" \
+                --label "uvibe.fetch-boundary=$UVIBE_FETCH_BOUNDARY_ID" --label uvibe.fetch-role=fetch \
                 --network none --user 10004:10001 \
                 --mount "source=$prefix-request,target=/run/uvibe-fetch" \
                 --mount "source=$prefix-events,target=/events" -e UVIBE_FETCH_BOUNDARY_ID \
-                --entrypoint "$py" "$image" -m tests.fixtures.verify_fetch counterfeit "$mode" >/dev/null
+                --entrypoint "$py" "$image" -m tests.fixtures.verify_fetch counterfeit "$mode")
             ;;
         *)
-            run -d --name "$prefix-fetch" --label "uvibe.fetch-boundary=$UVIBE_FETCH_BOUNDARY_ID" \
+            set -- "$fetch"
+            case "$mode" in
+                vimeo-api-*)
+                    set -- --mount "type=bind,source=$(pwd -P)/tests/fixtures/vimeo_api.py,target=/app/vimeo_api.py,readonly" \
+                        -e "UVIBE_SYNTHETIC_VIMEO_CASE=$mode" \
+                        --entrypoint /usr/local/bin/python "$fetch" /app/vimeo_api.py
+                    ;;
+                vimeo-*)
+                    set -- --mount "type=bind,source=$(pwd -P)/tests/fixtures/vimeo_download.py,target=/app/vimeo_download.py,readonly" \
+                        --entrypoint /usr/local/bin/python "$fetch" /app/vimeo_download.py
+                    ;;
+            esac
+            fetch_id=$(isolated create --name "$prefix-fetch" \
+                --label "uvibe.fetch-boundary=$UVIBE_FETCH_BOUNDARY_ID" --label uvibe.fetch-role=fetch \
                 --network none --mount "source=$prefix-request,target=/run/uvibe-fetch" \
                 --mount "source=$prefix-egress,target=/run/uvibe-egress,readonly" \
                 --mount "source=$prefix-ca,target=/run/uvibe-trust,readonly" \
-                -e UVIBE_FETCH_BOUNDARY_ID "$fetch" >/dev/null
+                -e UVIBE_FETCH_BOUNDARY_ID "$@")
             ;;
     esac
+    if [ "$mode" = vimeo-success ]; then
+        if python3 docker/fetch-deadline.py 00000000000000000000000000000000 \
+            "$fetch_id" "$dialer_id" "$marker/finish" > "$marker/exit" 2>&1; then
+            echo "Accepted stale generation" >&2
+            exit 1
+        fi
+        grep -q 'Runtime identity or restart policy changed' "$marker/exit"
+    fi
+    python3 docker/fetch-deadline.py "$UVIBE_FETCH_BOUNDARY_ID" "$fetch_id" "$dialer_id" \
+        "$marker/finish" > "$marker/exit" &
+    watchdog=$!
+    ready docker exec "$dialer_id" test -S /run/uvibe-egress/dial.sock
     ready docker exec "$prefix-fetch" test -S /run/uvibe-fetch/fetch.sock
+    if [ "$mode" = vimeo-api-success ]; then
+        docker exec -i "$fetch_id" /usr/local/bin/python - < tests/fixtures/fetch_isolation_probe.py
+        docker exec "$dialer_id" test ! -e /run/uvibe-vimeo/token
+        docker exec "$fetch_id" /usr/local/bin/python -c '
+import asyncio
+from importlib.util import find_spec
+from pathlib import Path
+from uvibe.features.media_sources.acquisition import AcquisitionRejected
+from uvibe.infrastructure.fetch.egress import VIMEO_API_ADDRESS, dial
+
+assert not Path("/run/uvibe-vimeo").exists()
+assert find_spec("uvibe.infrastructure.vimeo") is None
+try:
+    sock = asyncio.run(dial(VIMEO_API_ADDRESS, 443))
+except AcquisitionRejected:
+    pass
+else:
+    sock.close()
+    raise AssertionError("Fetch reached the credential-bearing API endpoint")
+'
+        echo "PASS Vimeo secret mount and credential-bearing API egress isolated from Fetch"
+    fi
     if [ "$mode" = success ] || [ "$mode" = eval-success ]; then
         if ! docker exec -i "$prefix-fetch" /usr/local/bin/python - \
             < tests/fixtures/fetch_isolation_probe.py; then
@@ -238,13 +323,26 @@ with socket.socket(socket.AF_UNIX) as conn:
             ;;
     esac
     if [ -n "$frozen" ]; then docker pause "$prefix-$frozen" >/dev/null; fi
-    coordinator -d --init --name "$prefix-coordinator" \
+    set --
+    if [ "$official_vimeo" = 1 ]; then
+        set -- --mount "source=$prefix-egress,target=/run/uvibe-egress,readonly" \
+            --mount "source=$prefix-ca,target=/run/uvibe-trust,readonly"
+        if [ "$mode" != vimeo-api-missing-token ]; then
+            set -- "$@" --mount "source=$prefix-vimeo-secret,target=/run/uvibe-vimeo,readonly"
+        fi
+    fi
+    coordinator -d --init --name "$prefix-coordinator" "$@" \
         --mount "source=$prefix-request,target=/run/uvibe-fetch,readonly" \
         --entrypoint "$py" "$image" \
         -m tests.fixtures.verify_fetch attempt "$mode" >/dev/null
     case "$mode" in
-        eval-parser-stall)
-            ready parser_stalled
+        vimeo-api-watchdog)
+            ready docker exec "$prefix-anchor" test -f /events/http-started
+            docker kill --signal SIGSTOP "$fetch_id" >/dev/null
+            docker exec "$prefix-anchor" touch /events/watchdog-stopped
+            ;;
+        eval-parser-stall|eval-parser-revoked|eval-parser-silent|eval-parser-cpu)
+            ready parser_started
             docker exec "$prefix-anchor" touch /events/parser-stalled
             ;;
         fetch-kill|coordinator-kill|eval-fetch-kill|eval-coordinator-kill)
@@ -266,35 +364,66 @@ assert any(row.split()[2:4] == sys.argv[1:]
     expected=0
     case "$mode" in coordinator-kill|eval-coordinator-kill|crash-before-seal|crash-after-seal) expected=137 ;; esac
     if [ "$(wait_exit "$prefix-coordinator")" != "$expected" ]; then
+        if [ "$official_vimeo" = 1 ]; then
+            docker logs "$prefix-vimeo-api" >&2
+            docker logs "$prefix-tls" >&2
+            docker exec "$prefix-anchor" ls /events >&2
+        fi
         docker logs "$prefix-coordinator" >&2
         exit 1
     fi
+    if [ "$official_vimeo" = 1 ]; then
+        for role in coordinator fetch dialer vimeo-api tls; do
+            if docker logs "$prefix-$role" 2>&1 | grep -Eq 'uvibe-test-token-|private-canary-'; then
+                echo "Sensitive synthetic capability appeared in a container log" >&2
+                exit 1
+            fi
+        done
+        if [ "$mode" = vimeo-api-success ]; then docker logs "$prefix-coordinator"; fi
+    fi
     docker rm "$prefix-coordinator" >/dev/null
     if [ -n "$frozen" ]; then docker unpause "$prefix-$frozen" >/dev/null; fi
-    coordinator --rm --entrypoint "$py" "$image" -m tests.fixtures.verify_fetch uncertain "$mode"
+    # Hold the dialer until the coordinator proves reservations are still charged.
+    reason=finished
+    fetch_exit=0
+    case "$mode" in
+        eval-parser-stall|eval-parser-revoked|eval-parser-silent|vimeo-api-watchdog)
+            [ "$(docker inspect --format '{{.State.Running}}' "$fetch_id")" = true ]
+            reason=deadline
+            fetch_exit=137
+            ;;
+        fetch-kill|eval-fetch-kill|eval-parser-cpu) fetch_exit=137 ;;
+    esac
+    case "$mode" in
+        vimeo-api-success|vimeo-api-other-cdn|vimeo-api-redirect-*|vimeo-api-media-limit|vimeo-api-cancel|vimeo-api-watchdog) ;;
+        vimeo-api-*) docker kill --signal SIGTERM "$fetch_id" >/dev/null ;;
+    esac
     if [ "$mode" = eval-parser-stall ]; then
-        [ "$(docker inspect --format '{{.State.Running}}' "$prefix-fetch")" = true ]
-        docker kill "$prefix-fetch" >/dev/null
+        docker kill --signal SIGTERM "$fetch_id" >/dev/null
     fi
-    expected=0
-    case "$mode" in fetch-kill|eval-fetch-kill|eval-parser-stall) expected=137 ;; esac
-    if [ "$(wait_exit "$prefix-fetch")" != "$expected" ]; then
-        docker logs "$prefix-fetch" >&2
+    if [ "$reason" = finished ]; then
+        ready container_exited "$fetch_id"
+    fi
+    [ "$(docker inspect --format '{{.State.Running}}' "$dialer_id")" = true ]
+    coordinator --rm --entrypoint "$py" "$image" -m tests.fixtures.verify_fetch uncertain "$mode"
+    if [ "$reason" = finished ]; then
+        touch "$marker/finish"
+    fi
+    if ! wait "$watchdog"; then
+        watchdog=
+        docker logs "$fetch_id" >&2
         exit 1
     fi
-    # The trusted launcher created this labelled, non-restarting container and inspected
-    # the engine's state after wait. A runtime receipt, EOF or PID supplied over IPC is insufficient.
-    docker stop --time 2 "$prefix-dialer" >/dev/null
-    for role in fetch dialer; do
-        proof=$(docker inspect --format \
-            '{{ index .Config.Labels "uvibe.fetch-boundary" }} {{.State.Status}} {{.State.Pid}} {{.HostConfig.RestartPolicy.Name}}' \
-            "$prefix-$role")
-        [ "$proof" = "$UVIBE_FETCH_BOUNDARY_ID exited 0 no" ]
-    done
+    watchdog=
+    cat "$marker/exit"
+    grep -q "^generation=$UVIBE_FETCH_BOUNDARY_ID role=fetch id=$fetch_id status=exited pid=0 code=$fetch_exit oom=False " "$marker/exit"
+    grep -q "^generation=$UVIBE_FETCH_BOUNDARY_ID role=dialer id=$dialer_id status=exited pid=0 code=137 oom=False " "$marker/exit"
+    grep -q "^reason=$reason " "$marker/exit"
     # Keep engine evidence available until the database commit succeeds.
     coordinator --rm --entrypoint "$py" "$image" -m tests.fixtures.verify_fetch exited "$mode"
     if [ "$mode" = eval-success ]; then docker logs "$prefix-fetch"; fi
     docker rm "$prefix-fetch" "$prefix-dialer" >/dev/null
     docker volume rm "$prefix-request" "$prefix-egress" >/dev/null
+    rm -f "$marker/finish" "$marker/exit"
     echo "PASS $mode with reservation retention and independent exit settlement"
 done

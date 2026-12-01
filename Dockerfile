@@ -81,7 +81,7 @@ ENV PYTHONPATH=/app/src:/app/fetch-libs
 COPY --from=fetch-build /app/.venv/lib/python3.14/site-packages/ /app/fetch-libs/
 COPY src/uvibe/infrastructure/acquisition.py /app/src/uvibe/infrastructure/
 COPY src/uvibe/infrastructure/fetch/ /app/src/uvibe/infrastructure/fetch/
-COPY src/uvibe/features/media_sources/__init__.py src/uvibe/features/media_sources/acquisition.py src/uvibe/features/media_sources/destinations.py src/uvibe/features/media_sources/providers.py src/uvibe/features/media_sources/scoped.py src/uvibe/features/media_sources/urls.py /app/src/uvibe/features/media_sources/
+COPY src/uvibe/features/media_sources/__init__.py src/uvibe/features/media_sources/acquisition.py src/uvibe/features/media_sources/destinations.py src/uvibe/features/media_sources/providers.py src/uvibe/features/media_sources/scoped.py src/uvibe/features/media_sources/urls.py src/uvibe/features/media_sources/vimeo.py /app/src/uvibe/features/media_sources/
 USER 10004:10001
 CMD ["/usr/local/bin/python", "-m", "uvibe.infrastructure.fetch.runtime"]
 

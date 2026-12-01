@@ -41,6 +41,10 @@ class Resolver(Protocol):
         ...
 
 
+class SourceAssessor(Protocol):
+    def assess(self, url: str) -> SourceAssessment: ...
+
+
 @dataclass(frozen=True, slots=True)
 class AuthorizedDestination:
     source: SourceAssessment
@@ -61,7 +65,7 @@ class AuthorizedDestination:
 
 @dataclass(frozen=True, slots=True)
 class AcquisitionPolicy:
-    sources: SourcePolicy = SourcePolicy()
+    sources: SourceAssessor = SourcePolicy()
     # A trusted composition must provide independent authority for each request target.
     permits_source: Callable[[SourceAssessment], bool] | None = None
     permits_addresses: Callable[[Sequence[str]], bool] = all_addresses_public_unicast

@@ -10,7 +10,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,3 +64,7 @@ jobs:
         run: sh docker/verify-fetch.sh
       - name: Verify synthetic yt-dlp extraction and quarantine handoff
         run: sh docker/verify-fetch.sh --yt-dlp
+      - name: Verify the synthetic Vimeo download contract
+        run: sh docker/verify-fetch.sh --vimeo
+      - name: Verify credential-isolated Vimeo API acquisition
+        run: sh docker/verify-fetch.sh --vimeo-api

@@ -33,7 +33,9 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-async def _read(reader: asyncio.StreamReader, keys: set[str]) -> dict[str, object]:
+async def _read(
+    reader: asyncio.StreamReader, keys: set[str], versions: tuple[int, ...] = (1,)
+) -> dict[str, object]:
     (size,) = _LENGTH.unpack(await reader.readexactly(_LENGTH.size))
     if not 0 < size <= _HEADER_LIMIT:
         raise ProtocolError
@@ -47,7 +49,7 @@ async def _read(reader: asyncio.StreamReader, keys: set[str]) -> dict[str, objec
         not isinstance(data, dict)
         or set(data) != keys | {"v"}
         or type(data["v"]) is not int
-        or data["v"] != 1
+        or data["v"] not in versions
     ):
         raise ProtocolError
     return data
@@ -85,11 +87,12 @@ class Request:
     hosts: tuple[str, ...]
     max_bytes: int
     deadline_ms: int
+    signed_vimeo: bool = False
 
     def encode(self) -> bytes:
         return _encode(
             {
-                "v": 1,
+                "v": 2 if self.signed_vimeo else 1,
                 "id": self.execution_id.hex,
                 "boundary": self.boundary_id.hex,
                 "url": self.url,
@@ -101,7 +104,7 @@ class Request:
 
     @classmethod
     async def read(cls, reader: asyncio.StreamReader) -> Request:
-        data = await _read(reader, {"id", "boundary", "url", "hosts", "limit", "deadline"})
+        data = await _read(reader, {"id", "boundary", "url", "hosts", "limit", "deadline"}, (1, 2))
         hosts = data["hosts"]
         if not isinstance(hosts, list) or not 1 <= len(hosts) <= 4:
             raise ProtocolError
@@ -118,6 +121,7 @@ class Request:
             tuple(clean),
             _integer(data["limit"], 1, MAX_INPUT_BYTES),
             _integer(data["deadline"], now_ms + 1, now_ms + MAX_SECONDS * 1000),
+            data["v"] == 2,
         )
 
 

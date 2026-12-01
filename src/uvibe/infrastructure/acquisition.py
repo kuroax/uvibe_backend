@@ -6,8 +6,8 @@ import math
 import socket
 import ssl
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryFile
@@ -25,8 +25,9 @@ from uvibe.features.media_sources.acquisition import (
     Resolution,
     Resolver,
 )
-from uvibe.features.media_sources.providers import SourcePolicy
-from uvibe.features.media_sources.scoped import MAX_INPUT_BYTES, TransferScope
+from uvibe.features.media_sources.providers import SourceAssessment, SourcePolicy
+from uvibe.features.media_sources.scoped import MAX_INPUT_BYTES, AcquisitionGrant
+from uvibe.features.media_sources.urls import ExternalSourceCandidate, validate_source_url
 
 _CHUNK_BYTES = 8192
 _HEADER_BYTES = 8192
@@ -57,10 +58,13 @@ class TransferLimits:
     connect_seconds: float = 1.0
     handshake_seconds: float = 2.0
     read_seconds: float = 2.0
+    max_redirects: int = _MAX_REDIRECTS
 
     def __post_init__(self) -> None:
         if type(self.max_bytes) is not int or not 0 < self.max_bytes <= 16 * 1024 * 1024:
             raise ValueError("invalid acquisition byte limit")
+        if type(self.max_redirects) is not int or not 0 <= self.max_redirects <= _MAX_REDIRECTS:
+            raise ValueError("invalid redirect limit")
         intervals = (
             self.total_seconds,
             self.resolve_seconds,
@@ -82,6 +86,25 @@ def verify_numeric_peer(sock: socket.socket, address: NumericAddress, port: int)
         raise AcquisitionRejected("connected_peer_mismatch")
 
 
+@dataclass(frozen=True, slots=True)
+class AuthenticatedJsonGet:
+    """Trusted adapter construction only. The bearer is bound to one exact request."""
+
+    url: str = field(repr=False)
+    token: bytes = field(repr=False)
+    accept: bytes
+    destination: ExternalSourceCandidate = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "destination", validate_source_url(self.url))
+
+
+@dataclass(frozen=True, slots=True)
+class _Redirect:
+    location: str = field(repr=False)
+    status: int
+
+
 class HttpsTransport:
     def __init__(
         self,
@@ -92,11 +115,13 @@ class HttpsTransport:
         limits: TransferLimits = TransferLimits(),
         ca_file: Path | None = None,
         dial: Callable[[NumericAddress, int], Awaitable[socket.socket]] = connect_numeric,
+        permits_redirect: Callable[[SourceAssessment, str, int], bool] | None = None,
     ) -> None:
         self._resolver = resolver
         self._scratch = scratch
         self._policy = policy if policy is not None else AcquisitionPolicy()
         self._limits = limits
+        self._permits_redirect = permits_redirect
         # A dialer must verify the actual numeric peer before returning a stream.
         self._dial = dial
         self._active = 0
@@ -198,16 +223,27 @@ class HttpsTransport:
         writer: asyncio.StreamWriter,
         destination: AuthorizedDestination,
         sink: BinaryIO,
-    ) -> ReceivedBytes | str:
+        authenticated: AuthenticatedJsonGet | None,
+    ) -> ReceivedBytes | _Redirect:
         connection = h11.Connection(h11.CLIENT, max_incomplete_event_size=_HEADER_BYTES)
+        request_headers = [
+            (b"Host", destination.hostname.encode("ascii")),
+            (b"Connection", b"close"),
+            (b"Accept-Encoding", b"identity"),
+        ]
+        if authenticated is not None:
+            if destination.source.candidate != authenticated.destination:
+                raise AcquisitionRejected("credential_target_denied")
+            request_headers.extend(
+                [
+                    (b"Accept", authenticated.accept),
+                    (b"Authorization", b"Bearer " + authenticated.token),
+                ]
+            )
         request = h11.Request(
             method=b"GET",
             target=destination.request_target.encode("ascii"),
-            headers=[
-                (b"Host", destination.hostname.encode("ascii")),
-                (b"Connection", b"close"),
-                (b"Accept-Encoding", b"identity"),
-            ],
+            headers=request_headers,
         )
         wire = (connection.send(request) or b"") + (connection.send(h11.EndOfMessage()) or b"")
         if len(wire) > _HEADER_BYTES:
@@ -227,7 +263,24 @@ class HttpsTransport:
             raise AcquisitionRejected("response_headers_too_large")
         if not isinstance(event, h11.Response) or event.http_version != b"1.1":
             raise AcquisitionRejected("unsupported_response")
+        status = event.status_code
 
+        if authenticated is not None:
+            if status != 200:
+                reason = {
+                    401: "metadata_unauthorized",
+                    403: "metadata_forbidden",
+                    404: "metadata_missing",
+                    429: "metadata_rate_limited",
+                }.get(status, "metadata_status_denied")
+                raise AcquisitionRejected(reason)
+            media_types = [value for name, value in event.headers if name == b"content-type"]
+            if len(media_types) != 1 or media_types[0].split(b";", 1)[0].strip().lower() not in {
+                b"application/json",
+                b"application/vnd.vimeo.video+json",
+                b"application/vnd.vimeo.*+json",
+            }:
+                raise AcquisitionRejected("metadata_content_type_denied")
         headers = dict(event.headers)
         if b"transfer-encoding" in headers or b"content-encoding" in headers:
             raise AcquisitionRejected("unsupported_response_encoding")
@@ -238,12 +291,12 @@ class HttpsTransport:
             raise AcquisitionRejected("response_too_large")
 
         location = None
-        if event.status_code in _REDIRECTS:
+        if status in _REDIRECTS:
             locations = [value for name, value in event.headers if name == b"location"]
             if declared != 0 or len(locations) != 1 or not locations[0].isascii():
                 raise AcquisitionRejected("invalid_redirect")
             location = locations[0].decode("ascii")
-        elif event.status_code != 200:
+        elif status != 200:
             raise AcquisitionRejected("unsupported_response_status")
 
         size = 0
@@ -265,16 +318,21 @@ class HttpsTransport:
         if size != declared or connection.trailing_data[0] or await self._read(reader, 1):
             raise AcquisitionRejected("inconsistent_response_length")
         if location is not None:
-            return location
+            return _Redirect(location, status)
         sink.seek(0)
         return ReceivedBytes(sink, size, digest.hexdigest(), destination.source)
 
-    async def _download(self, url: str, sink: BinaryIO, deadline: float) -> ReceivedBytes:
+    async def _download(
+        self, url: str, sink: BinaryIO, deadline: float, authenticated: AuthenticatedJsonGet | None
+    ) -> ReceivedBytes:
         loop = asyncio.get_running_loop()
         visited: set[tuple[str, str, str | None]] = set()
-        for hop in range(_MAX_REDIRECTS + 1):
+        max_redirects = 0 if authenticated is not None else self._limits.max_redirects
+        for hop in range(max_redirects + 1):
             source = self._policy.assess(url)
             candidate = source.candidate
+            if authenticated is not None and candidate != authenticated.destination:
+                raise AcquisitionRejected("credential_target_denied")
             identity = (candidate.hostname, candidate.path or "/", candidate.query)
             if identity in visited:
                 raise AcquisitionRejected("redirect_loop")
@@ -290,16 +348,22 @@ class HttpsTransport:
             try:
                 async with asyncio.timeout_at(destination.expires_at):
                     async with self._connect(destination) as (reader, writer):
-                        result = await self._response(reader, writer, destination, sink)
+                        result = await self._response(
+                            reader, writer, destination, sink, authenticated
+                        )
             except TimeoutError:
                 raise AcquisitionRejected("destination_deadline") from None
             if loop.time() >= destination.expires_at:
                 raise AcquisitionRejected("destination_deadline")
             if isinstance(result, ReceivedBytes):
                 return result
-            if hop == _MAX_REDIRECTS:
+            if hop == max_redirects:
                 raise AcquisitionRejected("redirect_limit")
-            url = result
+            if self._permits_redirect is not None and not self._permits_redirect(
+                source, result.location, result.status
+            ):
+                raise AcquisitionRejected("redirect_scope_denied")
+            url = result.location
         raise AssertionError("unreachable redirect state")
 
     async def wait_for_resolution_exit(self) -> None:
@@ -313,8 +377,18 @@ class HttpsTransport:
         if cancelled:
             raise asyncio.CancelledError
 
+    def download(self, url: str) -> AbstractAsyncContextManager[ReceivedBytes]:
+        return self._receive(url, None)
+
+    def get_authenticated_json(
+        self, request: AuthenticatedJsonGet
+    ) -> AbstractAsyncContextManager[ReceivedBytes]:
+        return self._receive(request.url, request)
+
     @asynccontextmanager
-    async def download(self, url: str) -> AsyncIterator[ReceivedBytes]:
+    async def _receive(
+        self, url: str, authenticated: AuthenticatedJsonGet | None
+    ) -> AsyncIterator[ReceivedBytes]:
         """Expose completed bytes from a private, disposable scratch descriptor."""
         if self._active >= _MAX_IN_FLIGHT:
             raise AcquisitionRejected("transport_capacity")
@@ -332,7 +406,7 @@ class HttpsTransport:
             with sink:
                 try:
                     async with asyncio.timeout_at(deadline):
-                        result = await self._download(url, sink, deadline)
+                        result = await self._download(url, sink, deadline, authenticated)
                 except TimeoutError:
                     raise AcquisitionRejected("overall_deadline") from None
                 except ssl.SSLError:
@@ -354,7 +428,8 @@ class SyntheticHttpsTransfer:
     boundary_id = None
 
     @asynccontextmanager
-    async def download(self, url: str, scope: TransferScope) -> AsyncIterator[ReceivedBytes]:
+    async def download(self, url: str, grant: AcquisitionGrant) -> AsyncIterator[ReceivedBytes]:
+        scope = grant.scope
         if not 0 < scope.max_bytes <= MAX_INPUT_BYTES or any(
             not host.endswith(".test") for host in scope.destination_hosts
         ):

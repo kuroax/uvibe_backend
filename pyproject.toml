@@ -184,3 +184,12 @@ name = "Regular application runtimes cannot compose the isolated fetch boundary"
 type = "forbidden"
 source_modules = ["uvibe.bootstrap", "uvibe.features.conversions", "uvibe.infrastructure.multimedia"]
 forbidden_modules = ["uvibe.infrastructure.fetch"]
+
+[[tool.importlinter.contracts]]
+name = "The Vimeo credential adapter is exclusive to trusted acquisition composition"
+type = "forbidden"
+source_modules = [
+    "uvibe.bootstrap", "uvibe.features.conversions", "uvibe.infrastructure.multimedia",
+    "uvibe.infrastructure.fetch", "uvibe.infrastructure.acquisition",
+]
+forbidden_modules = ["uvibe.infrastructure.vimeo"]

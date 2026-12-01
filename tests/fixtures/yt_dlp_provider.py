@@ -28,10 +28,14 @@ async def select(url: str, scope: TransferScope) -> tuple[str, frozenset[str]]:
 
         def _real_extract(self, url: str) -> object:
             source_id = self._match_id(url)
-            if source_id == "eval-parser-stall":
-                print("Synchronous extractor stalled", flush=True)
-                signal.pause()
-                raise AssertionError("stalled extractor unexpectedly resumed")
+            if source_id == "eval-parser-cpu":
+                print(f"Synchronous extractor entered {source_id}", flush=True)
+                while True:
+                    pass  # Bounded by the four-second hard CPU limit.
+            if source_id in {"eval-parser-stall", "eval-parser-revoked", "eval-parser-silent"}:
+                print(f"Synchronous extractor entered {source_id}", flush=True)
+                while True:
+                    signal.pause()  # No event-loop checkpoint even if a handler wakes this call.
             if source_id == "eval-fallback":
                 self._downloader.urlopen("https://one.fetch.test/media/eval-fallback")
                 raise AssertionError("yt-dlp network request unexpectedly returned")

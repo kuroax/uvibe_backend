@@ -12,7 +12,6 @@ from uvibe.features.media_sources.scoped import (
     AcquisitionGrant,
     Principal,
     SealedInput,
-    TransferScope,
 )
 from uvibe.features.media_sources.urls import InvalidSourceURL
 
@@ -37,7 +36,7 @@ class Transfer(Protocol):
     def boundary_id(self) -> UUID | None: ...
 
     def download(
-        self, url: str, scope: TransferScope
+        self, url: str, grant: AcquisitionGrant
     ) -> AbstractAsyncContextManager[ReceivedBytes]: ...
 
 
@@ -144,7 +143,7 @@ class AcquisitionCoordinator:
         if self.transfer is None:
             return "acquisition_disabled"
         try:
-            async with self.transfer.download(url, grant.scope) as received:
+            async with self.transfer.download(url, grant) as received:
                 if not grant.scope.permits(received.source):
                     return "final_destination_denied"
                 if not await self.store.active(grant.acquisition_id, token):

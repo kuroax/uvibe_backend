@@ -13,6 +13,7 @@ from uvibe.features.media_sources.acquisition import AcquisitionRejected, Numeri
 from uvibe.infrastructure.acquisition import connect_numeric
 from uvibe.infrastructure.fetch.local import (
     CHUNK_BYTES,
+    COORDINATOR_PEER,
     DIAL_SOCKET,
     DIALER_PEER,
     FETCH_PEER,
@@ -24,10 +25,14 @@ from uvibe.infrastructure.fetch.local import (
 DNS_ADDRESS = ip_address("172.30.248.2")
 DNS_PORT = 53
 TLS_ADDRESSES = frozenset({ip_address("172.30.248.3"), ip_address("fd42:7576:6962:65::4")})
-_ALLOWED = {
-    (DNS_ADDRESS, DNS_PORT),
-    *((address, 443) for address in TLS_ADDRESSES),
-}
+VIMEO_API_ADDRESS = ip_address("172.30.248.7")
+_ALLOWED = frozenset(
+    {
+        (DNS_ADDRESS, DNS_PORT),
+        *((address, 443) for address in TLS_ADDRESSES),
+    }
+)
+_VIMEO_METADATA = frozenset({(DNS_ADDRESS, DNS_PORT), (VIMEO_API_ADDRESS, 443)})
 _ENDPOINT = struct.Struct("!B16sH")
 _READY = b"\x01"
 _MAX_RELAYS = 8
@@ -67,7 +72,7 @@ async def _copy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
     writer.write_eof()
 
 
-async def _relay(sock: socket.socket) -> None:
+async def _relay(sock: socket.socket, endpoints: frozenset[tuple[NumericAddress, int]]) -> None:
     with sock:
         try:
             reader, writer = await asyncio.open_connection(sock=sock, limit=CHUNK_BYTES)
@@ -78,7 +83,7 @@ async def _relay(sock: socket.socket) -> None:
                 requested = await reader.readexactly(_ENDPOINT.size)
                 version, packed, port = _ENDPOINT.unpack(requested)
                 address = ip_address(packed[:4] if version == 4 else packed)
-                if requested != _encode(address, port) or (address, port) not in _ALLOWED:
+                if requested != _encode(address, port) or (address, port) not in endpoints:
                     return
                 upstream = await connect_numeric(address, port)
             with upstream:
@@ -98,22 +103,25 @@ async def _relay(sock: socket.socket) -> None:
             await close_stream(writer)
 
 
-async def serve() -> None:
+async def serve(*, vimeo_metadata: bool = False) -> None:
     loop = asyncio.get_running_loop()
     main = asyncio.current_task()
     if main is not None:
         loop.add_signal_handler(signal.SIGTERM, main.cancel)
     active: set[asyncio.Task[None]] = set()
+    peers = {FETCH_PEER: _ALLOWED}
+    if vimeo_metadata:
+        peers[COORDINATOR_PEER] = _VIMEO_METADATA
     with listener(DIAL_SOCKET) as server:
         async with asyncio.TaskGroup() as tasks:
             while True:
                 sock, _ = await loop.sock_accept(server)
                 try:
-                    allowed = len(active) < _MAX_RELAYS and peer_identity(sock) == FETCH_PEER
+                    endpoints = peers.get(peer_identity(sock))
                 except OSError:
-                    allowed = False
-                if allowed:
-                    task = tasks.create_task(_relay(sock))
+                    endpoints = None
+                if endpoints is not None and len(active) < _MAX_RELAYS:
+                    task = tasks.create_task(_relay(sock, endpoints))
                     active.add(task)
                     task.add_done_callback(active.discard)
                 else:
@@ -124,4 +132,4 @@ if __name__ == "__main__":
     if (os.geteuid(), os.getegid()) != DIALER_PEER:
         raise SystemExit("invalid synthetic dialer identity")
     with suppress(asyncio.CancelledError):
-        asyncio.run(serve())
+        asyncio.run(serve(vimeo_metadata=os.environ.get("UVIBE_SYNTHETIC_VIMEO") == "1"))
