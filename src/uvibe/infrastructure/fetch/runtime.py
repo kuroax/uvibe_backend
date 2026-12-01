@@ -4,6 +4,7 @@ import asyncio
 import os
 import signal
 import socket
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
 from uuid import UUID
@@ -38,30 +39,59 @@ HOSTS = frozenset(
     }
 )
 SOURCES = SourcePolicy((ProviderPolicy("synthetic", HOSTS, "/media/", True),))
+EVALUATION_HOSTS = frozenset(
+    {"one.fetch.test", "two.fetch.test", "body.fetch.test", "cdn.fetch.test"}
+)
+EVALUATION_SOURCES = SourcePolicy((ProviderPolicy("synthetic", EVALUATION_HOSTS, "/media/", True),))
 _CA = Path("/run/uvibe-trust/ca.pem")
+SelectResource = Callable[[str, TransferScope], Awaitable[tuple[str, frozenset[str]]]]
 
 
-async def _fetch(request: Request, writer: asyncio.StreamWriter) -> None:
+def synthetic_transport(sources: SourcePolicy, scope: TransferScope) -> HttpsTransport:
+    allowed = frozenset(map(str, TLS_ADDRESSES))
+    return HttpsTransport(
+        ControlledResolver(),
+        scratch=None,
+        policy=AcquisitionPolicy(
+            sources, scope.permits, lambda records: all(item in allowed for item in records)
+        ),
+        limits=TransferLimits(max_bytes=scope.max_bytes),
+        ca_file=_CA,
+        dial=dial,
+    )
+
+
+async def _fetch(
+    request: Request,
+    writer: asyncio.StreamWriter,
+    sources: SourcePolicy,
+    select_resource: SelectResource | None,
+) -> None:
     try:
-        source = SOURCES.assess(request.url)
-        if source.provider is None or not set(request.hosts) <= HOSTS:
+        source = sources.assess(request.url)
+        if source.provider is None or any(
+            not host.endswith(".fetch.test") for host in request.hosts
+        ):
             raise AcquisitionRejected("invalid_synthetic_scope")
         scope = TransferScope(
             source.provider.provider_id, source.provider.source_id, request.hosts, request.max_bytes
         )
-        allowed = frozenset(map(str, TLS_ADDRESSES))
-        transport = HttpsTransport(
-            ControlledResolver(),
-            scratch=None,
-            policy=AcquisitionPolicy(
-                SOURCES, scope.permits, lambda records: all(item in allowed for item in records)
-            ),
-            limits=TransferLimits(max_bytes=scope.max_bytes),
-            ca_file=_CA,
-            dial=dial,
-        )
+        if not scope.permits(source) or not set(request.hosts) <= frozenset().union(
+            *(provider.hostnames for provider in sources.providers)
+        ):
+            raise AcquisitionRejected("invalid_synthetic_scope")
+        url = request.url
+        if select_resource is not None:
+            url, media_hosts = await select_resource(url, scope)
+            scope = TransferScope(
+                scope.provider_id,
+                scope.source_id,
+                tuple(host for host in scope.destination_hosts if host in media_hosts),
+                scope.max_bytes,
+            )
+        transport = synthetic_transport(sources, scope)
         try:
-            async with transport.download(request.url) as received:
+            async with transport.download(url) as received:
                 if received.size == 0:
                     raise AcquisitionRejected("empty_response")
                 final = received.source.candidate
@@ -83,7 +113,12 @@ async def _fetch(request: Request, writer: asyncio.StreamWriter) -> None:
     await writer.wait_closed()
 
 
-async def _serve_client(sock: socket.socket, boundary: UUID) -> None:
+async def _serve_client(
+    sock: socket.socket,
+    boundary: UUID,
+    sources: SourcePolicy,
+    select_resource: SelectResource | None,
+) -> None:
     reader, writer = await asyncio.open_connection(sock=sock, limit=CHUNK_BYTES)
     try:
         async with asyncio.timeout(1):
@@ -91,7 +126,7 @@ async def _serve_client(sock: socket.socket, boundary: UUID) -> None:
             if request.boundary_id != boundary:
                 raise ProtocolError
         async with asyncio.timeout_at(request.deadline_ms / 1000), asyncio.TaskGroup() as tasks:
-            work = tasks.create_task(_fetch(request, writer))
+            work = tasks.create_task(_fetch(request, writer, sources, select_resource))
             unexpected_input = tasks.create_task(reader.read(1))
             await asyncio.wait({work, unexpected_input}, return_when=asyncio.FIRST_COMPLETED)
             if unexpected_input.done():
@@ -104,7 +139,9 @@ async def _serve_client(sock: socket.socket, boundary: UUID) -> None:
         await close_stream(writer)
 
 
-async def serve(boundary: UUID) -> None:
+async def serve(
+    boundary: UUID, sources: SourcePolicy, select_resource: SelectResource | None
+) -> None:
     loop = asyncio.get_running_loop()
     main = asyncio.current_task()
     if main is not None:
@@ -127,16 +164,16 @@ async def serve(boundary: UUID) -> None:
             return
         if sock is not None:
             with sock:
-                await _serve_client(sock, boundary)
+                await _serve_client(sock, boundary, sources, select_resource)
 
 
-def main() -> None:
+def main(*, sources: SourcePolicy = SOURCES, select_resource: SelectResource | None = None) -> None:
     try:
         require_container()
-        restrict_socket_families()
+        restrict_socket_families(extraction=select_resource is not None)
         boundary = UUID(os.environ["UVIBE_FETCH_BOUNDARY_ID"])
         with suppress(asyncio.CancelledError):
-            asyncio.run(serve(boundary))
+            asyncio.run(serve(boundary, sources, select_resource))
     except RuntimeError, OSError, ValueError, KeyError:
         raise SystemExit("fetch boundary failed") from None
 

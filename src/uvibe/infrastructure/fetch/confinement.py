@@ -76,7 +76,7 @@ class _Argument(ctypes.Structure):
     ]
 
 
-def restrict_socket_families() -> None:
+def restrict_socket_families(*, extraction: bool = False) -> None:
     seccomp = ctypes.CDLL("libseccomp.so.2")
     seccomp.seccomp_init.argtypes = [ctypes.c_uint32]
     seccomp.seccomp_init.restype = ctypes.c_void_p
@@ -97,9 +97,15 @@ def restrict_socket_families() -> None:
     try:
         deny = 0x00050000 | errno.EPERM  # SCMP_ACT_ERRNO
         non_unix = _Argument(0, 1, socket.AF_UNIX, 0)  # SCMP_CMP_NE
-        for name in (b"socket", b"socketpair", b"io_uring_setup"):
+        denied: tuple[bytes, ...] = (b"io_uring_setup",)
+        if extraction:
+            # The evaluation runs one synchronous parser inside the existing attempt.
+            denied += (b"execve", b"execveat", b"clone", b"clone3")
+            if os.uname().machine == "x86_64":
+                denied += (b"fork", b"vfork")
+        for name in (b"socket", b"socketpair", *denied):
             syscall = seccomp.seccomp_syscall_resolve_name(name)
-            count = int(name != b"io_uring_setup")
+            count = int(name in (b"socket", b"socketpair"))
             if (
                 syscall < 0
                 or seccomp.seccomp_rule_add_array(

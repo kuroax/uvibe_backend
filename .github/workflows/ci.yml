@@ -46,10 +46,12 @@ jobs:
           docker buildx build --load --target executor --tag uvibe-executor-check:local .
           docker buildx build --load --target verification --tag uvibe-durable-tests:local .
           docker buildx build --load --target fetch --tag uvibe-fetch-check:local .
+          docker buildx build --load --target yt-dlp-evaluation --tag uvibe-yt-dlp-evaluation:local .
       - name: Record built image identities
         run: |
           docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{json .RepoDigests}}' \
-            uvibe-durable-check:local uvibe-multimedia-check:local uvibe-executor-check:local uvibe-fetch-check:local
+            uvibe-durable-check:local uvibe-multimedia-check:local uvibe-executor-check:local \
+            uvibe-fetch-check:local uvibe-yt-dlp-evaluation:local
       - name: Verify durable processing and artifact storage on PostgreSQL and Docker
         env:
           UVIBE_CONTAINER_TESTS: "1"
@@ -60,3 +62,5 @@ jobs:
         run: sh docker/verify-quarantine.sh
       - name: Verify isolated Fetch Runtime and destination-specific egress
         run: sh docker/verify-fetch.sh
+      - name: Verify synthetic yt-dlp extraction and quarantine handoff
+        run: sh docker/verify-fetch.sh --yt-dlp

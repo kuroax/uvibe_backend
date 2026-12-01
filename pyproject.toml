@@ -20,6 +20,7 @@ dependencies = [
 
 [dependency-groups]
 fetch = ["dnspython==2.9.2", "h11==0.16.0"]
+yt-dlp-evaluation = ["yt-dlp==2026.11.23"]
 dev = [
     {include-group = "fetch"},
     "httpx2>=2.16.2,<3",
@@ -58,6 +59,10 @@ select = ["E", "F", "I", "UP", "B", "S"]
 [tool.mypy]
 python_version = "3.14"
 strict = true
+
+[[tool.mypy.overrides]]
+module = ["yt_dlp", "yt_dlp.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

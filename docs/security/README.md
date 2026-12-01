@@ -2,7 +2,7 @@
 
 External acquisition has no enabled runtime composition. The isolated Fetch Runtime uses disposable trust roots, authoritative synthetic DNS and a fixed-endpoint dialer. The local suite checks socket reachability independently of URL policy and observes container exit from the Docker operator side. Provider-specific egress, resolver and filesystem controls require separate target-deployment verification. [Acquisition threat model](multimedia-threat-model.md#media-source-and-acquisition-policy), [Fetch Runtime ADR](../adr/0006-isolated-fetch-runtime.md).
 
-The approved scope is local trusted synthetic media. See the [multimedia threat model and execution policy](multimedia-threat-model.md), the [multimedia engineering report](2026-11-multimedia-trust-review.md), the [finding register](dispositions.md) and the [runtime security engineering report](2026-11-runtime-review.md).
+The approved scope is local trusted synthetic media and the isolated yt-dlp evaluation. See the [multimedia threat model and execution policy](multimedia-threat-model.md), the [multimedia engineering report](2026-11-multimedia-trust-review.md), the [finding register](dispositions.md), the [runtime security engineering report](2026-11-runtime-review.md) and the [yt-dlp compatibility evaluation](2026-11-yt-dlp-evaluation.md).
 
 ## Images and boundaries
 

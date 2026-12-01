@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from psycopg_pool import AsyncConnectionPool
 
-from tests.fixtures.fetch_services import BODY, EVENTS
+from tests.fixtures.fetch_services import BODY, EVENTS, WAV
 from uvibe.features.conversions.application import ProcessingFailed
 from uvibe.features.conversions.domain import MediaRequest, Operation
 from uvibe.features.conversions.media import require_supported_source
@@ -22,12 +22,37 @@ from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
 from uvibe.infrastructure.fetch.client import IsolatedFetchTransfer
 from uvibe.infrastructure.fetch.local import FETCH_SOCKET
 from uvibe.infrastructure.fetch.protocol import Request, Result, Status
-from uvibe.infrastructure.fetch.runtime import SOURCES
+from uvibe.infrastructure.fetch.runtime import EVALUATION_SOURCES, SOURCES
 from uvibe.infrastructure.quarantine import LocalQuarantine
 
 BOUNDARY = UUID(os.environ["UVIBE_FETCH_BOUNDARY_ID"])
 ORIGIN = "one.fetch.test"
 OTHER = "two.fetch.test"
+MEDIA = "body.fetch.test"
+CDN = "cdn.fetch.test"
+
+
+def check_evaluation_requests(mode: str) -> None:
+    expected = {"one"}
+    if mode not in {"eval-secondary-denied", "eval-unknown-destination"}:
+        expected.add("two")
+    if mode in {
+        "eval-success",
+        "eval-redirect-denied",
+        "eval-cross-role-redirect",
+        "eval-revoke-media",
+        "eval-fetch-kill",
+        "eval-coordinator-kill",
+    }:
+        expected.add("body")
+    if mode == "eval-success":
+        expected.add("cdn")
+    for role in ("one", "two", "body", "cdn"):
+        marker = EVENTS / f"http-{role}"
+        if role in expected:
+            assert marker.read_bytes() == b"x", role
+        else:
+            assert not marker.exists(), role
 
 
 async def wait_for_file(name: str) -> None:
@@ -60,6 +85,13 @@ async def admit(coordinator, store, mode: str) -> None:
     hosts = (ORIGIN, OTHER) if host == ORIGIN and mode != "redirect-denied" else (host,)
     if mode == "success-large":
         source = "large"
+    if mode.startswith("eval-"):
+        source = mode
+        hosts = (ORIGIN, OTHER, MEDIA, CDN)
+        if mode == "eval-secondary-denied":
+            hosts = (ORIGIN, MEDIA, CDN)
+        elif mode == "eval-redirect-denied":
+            hosts = (ORIGIN, OTHER, MEDIA)
     limit = 32 if mode == "oversized" else 65536
     url = f"https://{host}/media/{source}"
     grant = AcquisitionGrant(
@@ -93,8 +125,9 @@ async def acquisition(mode: str, phase: str) -> None:
             crashes.get(mode, PostgresAcquisitions) if phase == "attempt" else PostgresAcquisitions
         )
         store = store_type(pool, partial_retention_seconds=0)
+        sources = EVALUATION_SOURCES if mode.startswith("eval-") else SOURCES
         coordinator = AcquisitionCoordinator(
-            store, quarantine, SOURCES, IsolatedFetchTransfer(SOURCES, BOUNDARY)
+            store, quarantine, sources, IsolatedFetchTransfer(sources, BOUNDARY)
         )
         if phase == "admit":
             await admit(coordinator, store, mode)
@@ -115,7 +148,7 @@ async def acquisition(mode: str, phase: str) -> None:
             )
             assert not await wrong_generation.run(principal, grant.acquisition_id, url)
         task = asyncio.create_task(coordinator.run(principal, grant.acquisition_id, url))
-        if mode == "revoke":
+        if mode in {"revoke", "eval-revoke-metadata", "eval-revoke-media"}:
             await wait_for_file("http-started")
             await store.revoke(grant.acquisition_id)
             await wait_for_file("http-closed")
@@ -126,6 +159,9 @@ async def acquisition(mode: str, phase: str) -> None:
         elif mode in {"cancel-dns", "cancel-tls", "cancel-connect"}:
             await wait_for_file("network-connected")
             assert await coordinator.cancel(principal, grant.acquisition_id)
+        elif mode == "eval-parser-stall":
+            await wait_for_file("parser-stalled")
+            assert await coordinator.cancel(principal, grant.acquisition_id)
         elif mode == "attempt-expiry":
             await wait_for_file("http-started")
             async with pool.connection() as conn:
@@ -135,14 +171,16 @@ async def acquisition(mode: str, phase: str) -> None:
                 )
             await wait_for_file("http-closed")
         accepted = await task
-        assert accepted == (mode in {"success", "success-large"})
+        assert accepted == (mode in {"success", "success-large", "eval-success"})
         if accepted:
             sealed = await coordinator.reference(principal, grant.acquisition_id)
             assert sealed is not None
-            assert sealed.final_origin == f"https://{OTHER if mode == 'success' else ORIGIN}"
-            assert (sealed.size, sealed.sha256) == (len(BODY), hashlib.sha256(BODY).hexdigest())
+            final = {"success": OTHER, "eval-success": CDN}.get(mode, ORIGIN)
+            body = WAV if mode == "eval-success" else BODY
+            assert sealed.final_origin == f"https://{final}"
+            assert (sealed.size, sealed.sha256) == (len(body), hashlib.sha256(body).hexdigest())
             path = quarantine.root / sealed.object_id.hex / "input"
-            assert path.read_bytes() == BODY
+            assert path.read_bytes() == body
             assert path.stat().st_mode & 0o777 == 0o400
             assert not await coordinator.run(principal, grant.acquisition_id, url)
             assert await coordinator.reference(Principal(uuid4()), grant.acquisition_id) is None
@@ -176,12 +214,16 @@ async def row(store: PostgresAcquisitions):
 async def reconcile(coordinator, store, phase: str, mode: str) -> None:
     identifier, state, reserved, remote, token = await row(store)
     if phase == "uncertain":
+        if mode.startswith("eval-"):
+            check_evaluation_requests(mode)
         assert state == {
             "success": "sealed",
             "success-large": "sealed",
+            "eval-success": "sealed",
             "crash-after-seal": "sealed",
             "crash-before-seal": "transferring",
             "coordinator-kill": "transferring",
+            "eval-coordinator-kill": "transferring",
         }.get(mode, "stopped")
         if state == "sealed":
             await store.revoke(identifier)

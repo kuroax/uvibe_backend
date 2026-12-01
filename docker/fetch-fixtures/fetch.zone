@@ -5,6 +5,8 @@ $TTL 30
 ns      IN A   172.30.248.2
 one     IN A   172.30.248.3
 two     IN AAAA fd42:7576:6962:65::4
+body    IN A   172.30.248.3
+cdn     IN AAAA fd42:7576:6962:65::4
 wrong   IN A   172.30.248.3
 mixed   IN A   172.30.248.3
 mixed   IN AAAA ::1

@@ -4,7 +4,22 @@ set -eu
 cd "$(dirname "$0")/.."
 
 image=${UVIBE_VERIFICATION_IMAGE:-uvibe-durable-tests:local}
-fetch=${UVIBE_FETCH_IMAGE:-uvibe-fetch-check:local}
+dialer=${UVIBE_FETCH_IMAGE:-uvibe-fetch-check:local}
+fetch=$dialer
+scenarios='success success-large redirect-denied mixed alias missing wide expired wrong oversized
+    revoke attempt-expiry fetch-kill coordinator-kill crash-before-seal crash-after-seal bad-frame
+    bad-size partial trailing forged cancel-ipc lost-eof cancel-dns cancel-tls cancel-connect dns-unavailable'
+case "${1:-}" in
+    --yt-dlp)
+        fetch=${UVIBE_YT_DLP_IMAGE:-uvibe-yt-dlp-evaluation:local}
+        scenarios='eval-success eval-secondary-denied eval-unknown-destination eval-redirect-denied
+            eval-cross-role-redirect eval-ambiguous eval-fragmented eval-header eval-query
+            eval-oversized-metadata eval-invalid-metadata eval-relative eval-chunked eval-encoded eval-fallback
+            eval-revoke-metadata eval-revoke-media eval-parser-stall eval-fetch-kill eval-coordinator-kill'
+        ;;
+    "") ;;
+    *) exit 2 ;;
+esac
 postgres=${UVIBE_VERIFICATION_POSTGRES_IMAGE:-postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328}
 marker=$(mktemp -d "${TMPDIR:-/tmp}/uvibe-fetch.XXXXXXXX")
 prefix=$(basename "$marker" | tr '[:upper:].' '[:lower:]-')
@@ -70,7 +85,11 @@ wait_exit() {
     docker wait "$1"
 }
 
-docker image inspect "$image" "$fetch" >/dev/null
+parser_stalled() {
+    docker logs "$prefix-fetch" | grep -qx 'Synchronous extractor stalled'
+}
+
+docker image inspect "$image" "$fetch" "$dialer" >/dev/null
 docker pull "$postgres" >/dev/null
 volume tls "uid=10001,gid=10001,mode=0700,size=64k,nr_inodes=32"
 volume ca "uid=10001,gid=10001,mode=0755,size=64k,nr_inodes=32"
@@ -100,7 +119,7 @@ docker exec "$prefix-anchor" sh -ec '
         -keyout ca.key -out /ca/ca.pem
     chmod 0444 /ca/ca.pem
     openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -subj /CN=one.fetch.test \
-        -addext subjectAltName=DNS:one.fetch.test,DNS:two.fetch.test \
+        -addext subjectAltName=DNS:one.fetch.test,DNS:two.fetch.test,DNS:body.fetch.test,DNS:cdn.fetch.test \
         -addext extendedKeyUsage=serverAuth -keyout server.key -out server.csr
     openssl x509 -req -days 1 -copy_extensions copy -in server.csr -CA /ca/ca.pem -CAkey ca.key \
         -set_serial 1 -out server.pem
@@ -141,10 +160,7 @@ coordinator() {
         -e UVIBE_SCOPED_DSN -e UVIBE_FETCH_BOUNDARY_ID "$@"
 }
 
-for mode in success success-large redirect-denied mixed alias missing wide expired wrong oversized \
-    revoke attempt-expiry fetch-kill coordinator-kill crash-before-seal crash-after-seal bad-frame \
-    bad-size partial trailing forged cancel-ipc lost-eof cancel-dns cancel-tls cancel-connect \
-    dns-unavailable; do
+for mode in $scenarios; do
     export UVIBE_FETCH_BOUNDARY_ID=$(openssl rand -hex 16)
     # Commit all three byte reservations before either execution container can dial.
     coordinator --rm --entrypoint "$py" "$image" -m tests.fixtures.verify_fetch admit "$mode"
@@ -153,9 +169,9 @@ for mode in success success-large redirect-denied mixed alias missing wide expir
     run -d --name "$prefix-dialer" --label "uvibe.fetch-boundary=$UVIBE_FETCH_BOUNDARY_ID" \
         --network "$network" --user 10005:10001 \
         --mount "source=$prefix-egress,target=/run/uvibe-egress" \
-        --entrypoint /usr/local/bin/python "$fetch" -m uvibe.infrastructure.fetch.egress >/dev/null
+        --entrypoint /usr/local/bin/python "$dialer" -m uvibe.infrastructure.fetch.egress >/dev/null
     ready docker exec "$prefix-dialer" test -S /run/uvibe-egress/dial.sock
-    docker exec "$prefix-anchor" sh -c 'rm -f /events/http-* /events/ipc-* /events/network-connected'
+    docker exec "$prefix-anchor" sh -c 'rm -f /events/http-* /events/ipc-* /events/network-connected /events/parser-stalled'
     case "$mode" in
         bad-frame|bad-size|partial|trailing|forged|cancel-ipc|lost-eof)
             run -d --name "$prefix-fetch" --label "uvibe.fetch-boundary=$UVIBE_FETCH_BOUNDARY_ID" \
@@ -173,7 +189,7 @@ for mode in success success-large redirect-denied mixed alias missing wide expir
             ;;
     esac
     ready docker exec "$prefix-fetch" test -S /run/uvibe-fetch/fetch.sock
-    if [ "$mode" = success ]; then
+    if [ "$mode" = success ] || [ "$mode" = eval-success ]; then
         if ! docker exec -i "$prefix-fetch" /usr/local/bin/python - \
             < tests/fixtures/fetch_isolation_probe.py; then
             docker logs "$prefix-dns" >&2
@@ -227,9 +243,14 @@ with socket.socket(socket.AF_UNIX) as conn:
         --entrypoint "$py" "$image" \
         -m tests.fixtures.verify_fetch attempt "$mode" >/dev/null
     case "$mode" in
-        fetch-kill|coordinator-kill)
+        eval-parser-stall)
+            ready parser_stalled
+            docker exec "$prefix-anchor" touch /events/parser-stalled
+            ;;
+        fetch-kill|coordinator-kill|eval-fetch-kill|eval-coordinator-kill)
             ready docker exec "$prefix-anchor" test -f /events/http-started
-            docker kill "$prefix-${mode%-kill}" >/dev/null
+            role=${mode#eval-}
+            docker kill "$prefix-${role%-kill}" >/dev/null
             ready docker exec "$prefix-anchor" test -f /events/http-closed
             ;;
     esac
@@ -243,7 +264,7 @@ assert any(row.split()[2:4] == sys.argv[1:]
         docker exec "$prefix-anchor" touch /events/network-connected
     fi
     expected=0
-    case "$mode" in coordinator-kill|crash-before-seal|crash-after-seal) expected=137 ;; esac
+    case "$mode" in coordinator-kill|eval-coordinator-kill|crash-before-seal|crash-after-seal) expected=137 ;; esac
     if [ "$(wait_exit "$prefix-coordinator")" != "$expected" ]; then
         docker logs "$prefix-coordinator" >&2
         exit 1
@@ -251,8 +272,12 @@ assert any(row.split()[2:4] == sys.argv[1:]
     docker rm "$prefix-coordinator" >/dev/null
     if [ -n "$frozen" ]; then docker unpause "$prefix-$frozen" >/dev/null; fi
     coordinator --rm --entrypoint "$py" "$image" -m tests.fixtures.verify_fetch uncertain "$mode"
+    if [ "$mode" = eval-parser-stall ]; then
+        [ "$(docker inspect --format '{{.State.Running}}' "$prefix-fetch")" = true ]
+        docker kill "$prefix-fetch" >/dev/null
+    fi
     expected=0
-    if [ "$mode" = fetch-kill ]; then expected=137; fi
+    case "$mode" in fetch-kill|eval-fetch-kill|eval-parser-stall) expected=137 ;; esac
     if [ "$(wait_exit "$prefix-fetch")" != "$expected" ]; then
         docker logs "$prefix-fetch" >&2
         exit 1
@@ -268,6 +293,7 @@ assert any(row.split()[2:4] == sys.argv[1:]
     done
     # Keep engine evidence available until the database commit succeeds.
     coordinator --rm --entrypoint "$py" "$image" -m tests.fixtures.verify_fetch exited "$mode"
+    if [ "$mode" = eval-success ]; then docker logs "$prefix-fetch"; fi
     docker rm "$prefix-fetch" "$prefix-dialer" >/dev/null
     docker volume rm "$prefix-request" "$prefix-egress" >/dev/null
     echo "PASS $mode with reservation retention and independent exit settlement"

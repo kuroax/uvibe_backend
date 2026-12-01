@@ -1,0 +1,93 @@
+Uvibe synthetic yt-dlp compatibility verification
+Docker Desktop Engine 29.9.3 on Linux ARM64, CPython 3.14.10
+The evaluation Fetch image contained yt-dlp 2026.11.23. The dialer used the standard Fetch image.
+Image identifiers and the upstream release assessment are in yt-dlp-evaluation-scans-arm64.tar.gz.
+
+Final sh docker/verify-fetch.sh --yt-dlp (exit 0)
+PASS live IPv4/IPv6 TCP and UDP controls and PostgreSQL TCP
+PASS unauthorized Unix peers and raw egress denial
+Fetch cgroup memory peak after extraction 45568000 bytes
+PASS eval-success with reservation retention and independent exit settlement
+PASS eval-secondary-denied with reservation retention and independent exit settlement
+PASS eval-unknown-destination with reservation retention and independent exit settlement
+PASS eval-redirect-denied with reservation retention and independent exit settlement
+PASS eval-cross-role-redirect with reservation retention and independent exit settlement
+PASS eval-ambiguous with reservation retention and independent exit settlement
+PASS eval-fragmented with reservation retention and independent exit settlement
+PASS eval-header with reservation retention and independent exit settlement
+PASS eval-query with reservation retention and independent exit settlement
+PASS eval-oversized-metadata with reservation retention and independent exit settlement
+PASS eval-invalid-metadata with reservation retention and independent exit settlement
+PASS eval-relative with reservation retention and independent exit settlement
+PASS eval-chunked with reservation retention and independent exit settlement
+PASS eval-encoded with reservation retention and independent exit settlement
+PASS eval-fallback with reservation retention and independent exit settlement
+PASS eval-revoke-metadata with reservation retention and independent exit settlement
+PASS eval-revoke-media with reservation retention and independent exit settlement
+PASS eval-parser-stall with reservation retention and independent exit settlement
+PASS eval-fetch-kill with reservation retention and independent exit settlement
+PASS eval-coordinator-kill with reservation retention and independent exit settlement
+
+Standard sh docker/verify-fetch.sh (exit 0)
+PASS live IPv4/IPv6 TCP and UDP controls and PostgreSQL TCP
+PASS unauthorized Unix peers and raw egress denial
+PASS success with reservation retention and independent exit settlement
+PASS success-large with reservation retention and independent exit settlement
+PASS redirect-denied with reservation retention and independent exit settlement
+PASS mixed with reservation retention and independent exit settlement
+PASS alias with reservation retention and independent exit settlement
+PASS missing with reservation retention and independent exit settlement
+PASS wide with reservation retention and independent exit settlement
+PASS expired with reservation retention and independent exit settlement
+PASS wrong with reservation retention and independent exit settlement
+PASS oversized with reservation retention and independent exit settlement
+PASS revoke with reservation retention and independent exit settlement
+PASS attempt-expiry with reservation retention and independent exit settlement
+PASS fetch-kill with reservation retention and independent exit settlement
+PASS coordinator-kill with reservation retention and independent exit settlement
+PASS crash-before-seal with reservation retention and independent exit settlement
+PASS crash-after-seal with reservation retention and independent exit settlement
+PASS bad-frame with reservation retention and independent exit settlement
+PASS bad-size with reservation retention and independent exit settlement
+PASS partial with reservation retention and independent exit settlement
+PASS trailing with reservation retention and independent exit settlement
+PASS forged with reservation retention and independent exit settlement
+PASS cancel-ipc with reservation retention and independent exit settlement
+PASS lost-eof with reservation retention and independent exit settlement
+PASS cancel-dns with reservation retention and independent exit settlement
+PASS cancel-tls with reservation retention and independent exit settlement
+PASS cancel-connect with reservation retention and independent exit settlement
+PASS dns-unavailable with reservation retention and independent exit settlement
+
+Installed-image PostgreSQL, Linux, closed production routes and trusted profiles
+........................                                                 [100%]
+24 passed in 18.39s
+..extract-mp3 input_bytes=42601 output_bytes=8576 processing_ms=427 worker_cpu_usec=35329 worker_cumulative_peak_bytes=85483520
+wav-to-mp3 input_bytes=32044 output_bytes=4544 processing_ms=790 worker_cpu_usec=120250 worker_cumulative_peak_bytes=85483520
+remux-mp4 input_bytes=41663 output_bytes=42921 processing_ms=543 worker_cpu_usec=49195 worker_cumulative_peak_bytes=85483520
+transcode-mp4 input_bytes=41663 output_bytes=35286 processing_ms=534 worker_cpu_usec=819548 worker_cumulative_peak_bytes=93544448
+.
+3 passed, 21 deselected in 59.18s
+
+Host and integration check results
+PASS uv lock --check and uv sync --locked
+PASS Ruff lint and format
+PASS strict mypy, 56 source files
+PASS Import Linter, 13 contracts kept
+PASS default pytest, 192 passed and 107 environment-gated skips
+PASS uv build, wheel and sdist inspected
+PASS uv audit --locked, 48 packages and no known findings
+PASS git diff --check and sh -n docker/verify-fetch.sh
+PASS TCP/TLS regression, 34 passed with additional positive and isolated-bridge controls
+PASS PostgreSQL quarantine regression, 25 passed
+PASS Docker durable-processing regression, 24 passed in 585.45s
+PASS Docker runtime inventory, yt-dlp absent from runtime, worker, executor, fetch and verification targets
+PASS evaluation inventory, dnspython 2.9.2, h11 0.16.0 and yt-dlp 2026.11.23 only; optional backends and executables absent
+PASS Docker Scout scans for six rebuilt images and evaluation SPDX SBOM
+
+Cleanup confirmation
+PASS no disposable Docker containers remain
+PASS no disposable Docker networks remain
+PASS no disposable Docker volumes remain
+PASS no verification markers or Compose credential files remain
+PASS removed isolated wheel installation and downloaded source scratch

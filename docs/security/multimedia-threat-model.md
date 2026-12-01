@@ -130,6 +130,10 @@ Peer credentials authenticate the runtime identity. A compromised peer can subst
 
 Before external acquisition, validate deployment-specific egress and resolver behavior, review provider capabilities and trust roots, preserve fresh execution boundaries, and verify physical quotas and recovery on the target filesystem. Future native execution needs distinct processing authorization and an independently reviewed boundary. Existing vulnerability dispositions govern any expansion of input trust. [Fetch Runtime ADR](../adr/0006-isolated-fetch-runtime.md), [Quarantine lifecycle and limits](../architecture.md#scoped-acquisition-and-private-quarantine), [Runtime security dispositions](dispositions.md).
 
+### Synthetic extractor exposure
+
+The dedicated yt-dlp evaluation image accepts two small JSON documents from reserved fixture origins and runs one explicitly registered test extractor. Uvibe authorizes and performs all fixture HTTP requests. The evaluation applies the existing Linux socket restriction and additionally denies process creation and executable launch before importing yt-dlp. Metadata and resource hints remain untrusted. Successful sealing records the coordinator's measured bytes and digest and keeps external-candidate classification. A synchronous extraction stall can outlive coordinator cancellation. The trusted operator must terminate both execution boundaries, establish exit, and only then settle capacity. A compromised Fetch can still misuse the dialer's permitted streams. A real provider needs its own review of parser exposure, request semantics, target egress, and independently enforced teardown. [yt-dlp evaluation ADR](../adr/0007-yt-dlp-extraction-evaluation.md).
+
 ### Owner decisions
 
 - **Project owner and application security** own the input-scope decision, supported vulnerability dispositions, acceptable residual semantic risk and approval of each proposed output profile. Review Expat, Speex, FFmpeg and transitive parser reachability before a scope change. Review bundled CPython Expat before adding any XML parsing. [Disposition register](dispositions.md).
