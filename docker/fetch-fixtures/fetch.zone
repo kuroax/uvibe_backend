@@ -3,7 +3,6 @@ $TTL 30
 @       IN SOA ns.fetch.test. admin.fetch.test. 1 60 60 60 30
 @       IN NS  ns.fetch.test.
 ns      IN A   172.30.248.2
-api     IN A   172.30.248.7
 one     IN A   172.30.248.3
 two     IN AAAA fd42:7576:6962:65::4
 body    IN A   172.30.248.3

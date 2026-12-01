@@ -9,7 +9,7 @@ from uvibe.features.conversions.application import Conversions, ProcessingFailed
 from uvibe.features.conversions.domain import Attempt, Dispatch, Failure, MediaRequest, Operation
 from uvibe.features.conversions.processing import TrustedProcessor
 from uvibe.features.media_sources import Fixture, SourceProvenance
-from uvibe.features.media_sources.providers import ProviderPolicy, SourcePolicy
+from uvibe.features.media_sources.youtube import validate_youtube_source
 
 
 def test_generated_fixture_provenance_is_tied_to_the_fixture_catalog() -> None:
@@ -18,8 +18,7 @@ def test_generated_fixture_provenance_is_tied_to_the_fixture_catalog() -> None:
 
 
 def test_external_candidates_cannot_enter_submission_or_processing() -> None:
-    policy = SourcePolicy((ProviderPolicy("catalog", frozenset({"catalog.example"}), "/clip/"),))
-    candidate = policy.assess("https://catalog.example/clip/one").candidate
+    candidate = validate_youtube_source("https://youtube.com/watch?v=AbC_12-DeFA")
     store = AsyncMock()
     conversions = Conversions(store)
     open_fixture = Mock()

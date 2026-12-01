@@ -1,5 +1,7 @@
 # Uvibe Vimeo official API integration
 
+> **Superseded.** Historical evidence only. The Vimeo runtime and verification paths were retired under [ADR 0008](../adr/0008-youtube-source-and-owned-import.md).
+
 ## 1. Executive summary
 
 Implemented a permanent Vimeo candidate adapter for one owner-authorized MP4. Local Docker Linux ARM64 verified the authenticated lookup, scoped signed handoff, protected seal and independent teardown with disposable services. The implementation uses the official download descriptor and existing h11 transport. **REJECT yt-dlp FOR THIS PROVIDER** remains the decision. The pinned evaluation image retains its separate purpose.

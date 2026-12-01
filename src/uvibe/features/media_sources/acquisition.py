@@ -6,10 +6,9 @@ from ipaddress import IPv4Address, IPv6Address, ip_address
 from typing import BinaryIO, ClassVar, Protocol
 
 from uvibe.features.media_sources.destinations import all_addresses_public_unicast
-from uvibe.features.media_sources.providers import (
-    AcquisitionEligibility,
+from uvibe.features.media_sources.synthetic import (
     SourceAssessment,
-    SourcePolicy,
+    SyntheticSourcePolicy,
 )
 from uvibe.features.media_sources.urls import InvalidSourceURL
 
@@ -41,10 +40,6 @@ class Resolver(Protocol):
         ...
 
 
-class SourceAssessor(Protocol):
-    def assess(self, url: str) -> SourceAssessment: ...
-
-
 @dataclass(frozen=True, slots=True)
 class AuthorizedDestination:
     source: SourceAssessment
@@ -65,7 +60,7 @@ class AuthorizedDestination:
 
 @dataclass(frozen=True, slots=True)
 class AcquisitionPolicy:
-    sources: SourceAssessor = SourcePolicy()
+    sources: SyntheticSourcePolicy = SyntheticSourcePolicy()
     # A trusted composition must provide independent authority for each request target.
     permits_source: Callable[[SourceAssessment], bool] | None = None
     permits_addresses: Callable[[Sequence[str]], bool] = all_addresses_public_unicast
@@ -76,8 +71,7 @@ class AcquisitionPolicy:
         except InvalidSourceURL as exc:
             raise AcquisitionRejected(exc.reason) from None
         if (
-            source.acquisition_eligibility
-            is not AcquisitionEligibility.EXTERNAL_ACQUISITION_DISABLED
+            source.source_id is None
             or self.permits_source is None
             or not self.permits_source(source)
         ):

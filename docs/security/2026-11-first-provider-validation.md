@@ -1,5 +1,7 @@
 # Uvibe first provider compatibility and execution validation
 
+> **Superseded.** Historical evidence only. The Vimeo runtime and verification paths were retired under [ADR 0008](../adr/0008-youtube-source-and-owned-import.md).
+
 ## 1. Executive summary
 
 Selected Vimeo as the first provider candidate for a single owner-authorized video. Use Vimeo's official video API to obtain an expiring download descriptor and Uvibe's existing HTTPS transport to acquire one progressive MP4. **REJECT FOR THIS PROVIDER** for yt-dlp. The pinned built-in extractor's request flow cannot be wired to the existing transport through a supported exclusive integration. The local Vimeo contract and independently enforced Docker deadline passed on Linux ARM64. All provider traffic in the tests stayed on disposable `.test` services.

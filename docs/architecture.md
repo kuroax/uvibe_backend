@@ -1,6 +1,6 @@
 # Uvibe backend architecture
 
-Uvibe is a feature-first modular monolith with independent API, Worker, and Maintenance processes, an isolated Media Executor, and a separate synthetic-only Fetch Runtime. The backend package owns business rules and adapters. The frontend has its own repository and deployment lifecycle.
+YouTube is Uvibe’s only media provider. The backend is a feature-first modular monolith with independent API, Worker, and Maintenance processes, an isolated Media Executor, and a separate synthetic-only Fetch Runtime. The backend package owns business rules and adapters. The frontend has its own repository and deployment lifecycle.
 
 ## Boundaries
 
@@ -8,11 +8,10 @@ Uvibe is a feature-first modular monolith with independent API, Worker, and Main
 | --- | --- |
 | `features.conversions` | Logical jobs, execution attempts, ownership, cancellation, retry, recovery, media planning and verification policy, and the local HTTP contract |
 | `features.artifacts` | Public artifact metadata, private staging and storage, integrity verification, delivery, and storage cleanup |
-| `features.media_sources` | Source identity and provenance, offline HTTPS validation, provider identification, resolver result contract, scoped grants, acquisition coordination, and sealed-reference policy |
+| `features.media_sources` | Source identity and provenance, offline YouTube identification and synthetic HTTPS source policy, resolver result contract, scoped grants, acquisition coordination, and sealed-reference policy |
 | `infrastructure` | Psycopg connections, Procrastinate dispatch and administration, Linux process supervision, and structured logging |
 | `infrastructure.acquisition` | One-shot numeric TCP and hostname-verified HTTPS, bounded response handling, and disposable private scratch |
 | `infrastructure.fetch` | Linux Fetch Runtime, versioned coordinator IPC, authoritative DNS adapter, and fixed-endpoint TCP dialer |
-| `infrastructure.vimeo` | Candidate Vimeo metadata adapter and one-attempt transfer wiring for trusted acquisition composition |
 | `infrastructure.database.acquisitions` | Transactional acquisition ledger, fencing, retention and settlement |
 | `infrastructure.quarantine` | Private input objects, integrity verification, local writer exclusion and durable deletion |
 | `infrastructure.multimedia` | Trusted fixtures, a bounded Unix socket protocol and Worker adapter, native argument construction and an isolated executor entry point |
@@ -22,9 +21,9 @@ Domain and application modules depend on business contracts. Conversions uses th
 
 ## Media sources
 
-The local API accepts a fixed fixture ID and conversion operation. The application assigns generated-fixture provenance through the closed fixture catalog and binds the ID to packaged bytes. Conversion submission and processing both check the workload type. An external URL always produces external-candidate provenance. The candidate type cannot select fixture bytes. The database and executor wire format keep their existing contracts.
+The local API accepts a fixed fixture ID and conversion operation. The application assigns generated-fixture provenance through the closed fixture catalog and binds the ID to packaged bytes. Conversion submission and processing both check the workload type. YouTube identity and sealed input references carry external-candidate provenance and cannot select fixture bytes. The database and executor wire format keep their existing contracts.
 
-URL parsing is an internal step. Successful validation produces a typed external candidate with a canonical hostname and the original path and query. The offline policy can also return a provider and provider-specific source ID. Provider matching and destination classification are independent decisions. External candidates are ineligible for execution. The default provider policy is empty. Only the synthetic verification composition grants quarantine authority. Media Sources has no HTTP routes.
+The YouTube policy maps an eligible individual video URL to a typed, case-sensitive ID and a canonical watch URL without I/O. Identity conveys no acquisition authority. The synthetic transport uses its own reserved-host policy and independent grants. Media Sources has no HTTP routes. [YouTube source contract](adr/0008-youtube-source-and-owned-import.md#source-contract).
 
 The transport uses Media Sources to assess every request and redirect and bind a complete resolution to a single connection. Trusted composition must supply an independent request scope and an asynchronous bounded resolver. No API, Worker, Maintenance or executor composition imports the adapter. Its verification composition uses only synthetic addresses, disposable trust roots and scratch. The adapter has no conversion, queue, database or publication authority. [Source and acquisition security policy](security/multimedia-threat-model.md#media-source-and-acquisition-policy), [Acquisition transport ADR](adr/0005-secure-acquisition-transport.md).
 
@@ -54,11 +53,9 @@ The trusted local operator commits admission before creating either execution co
 
 The dedicated evaluation image adds a pinned yt-dlp wheel and a test-only extractor to the single-use Fetch boundary. An explicitly wired resource selector receives the original URL and transfer scope and runs before the final transfer. It fetches two bounded metadata documents using the same HTTPS transport, supplies the second document to the extractor, and validates one in-scope direct media descriptor. Media redirects are limited to the granted media hosts. The Fetch IPC protocol, PostgreSQL ledger and coordinator sealing path are shared with the standard synthetic transfer. Standard runtimes omit the library. [Extraction decision and upgrade checks](adr/0007-yt-dlp-extraction-evaluation.md).
 
-### Vimeo download candidate
+### Owned YouTube import direction
 
-The candidate uses the official video API to obtain one authorized, expiring progressive MP4 descriptor. The trusted one-shot coordinator composes the metadata adapter and the existing isolated transfer. It binds the approved Vimeo owner and route policy to the complete durable acquisition grant before emitting a credential-bearing request. The adapter reads the token from a dedicated private mount on the coordinator. Fetch and the Trusted Dialer have no token mount. The relay sees numeric endpoint requests and encrypted TLS streams.
-
-The coordinator passes the signed URL to an explicitly configured Fetch process over the private Unix socket. The same deadline covers metadata and media and is narrowed by both descriptor and grant expiry. Fetch independently checks the exact download and CDN roles and raw paths. It returns only the final role and canonical numeric video identity with the acquired bytes. The coordinator keeps the existing capacity, sealing, and origin-verification fence. The test dialer restricts the coordinator UID to synthetic API and DNS endpoints and the Fetch UID to synthetic media and DNS endpoints. Standard runtime composition has an empty provider registry. Live DNS, egress and signed routes require separately approved evidence. [Candidate request contract](security/vimeo-acquisition.md).
+The first controlled verification uses a manually exported owner-controlled YouTube video. It requires a bounded local handoff and a truthful export receipt. Import would reuse principal-bound admission, private writing, integrity checks, retention, and fenced sealing. A distinct input-specific execution grant, fresh untrusted boundary, and protected publication policy govern any later conversion. Current conversion admission is limited to generated fixtures. [Acquisition decision](adr/0008-youtube-source-and-owned-import.md), [Compatibility, handoff and resource requirements](security/youtube-acquisition.md).
 
 ## Lifecycle and database transactions
 

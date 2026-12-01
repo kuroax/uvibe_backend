@@ -21,7 +21,7 @@ from uvibe.features.media_sources.acquisition import (
     AcquisitionRejected,
     Resolution,
 )
-from uvibe.features.media_sources.providers import ProviderPolicy, SourcePolicy
+from uvibe.features.media_sources.synthetic import SyntheticSourcePolicy
 from uvibe.infrastructure import acquisition
 from uvibe.infrastructure.acquisition import HttpsTransport, TransferLimits
 
@@ -170,10 +170,9 @@ def local_policy(
     addresses: Sequence[str] = (V4, V6),
 ) -> AcquisitionPolicy:
     return AcquisitionPolicy(
-        SourcePolicy((ProviderPolicy("synthetic", frozenset({ORIGIN, SECOND}), "/media/", True),)),
+        SyntheticSourcePolicy(frozenset({ORIGIN, SECOND})),
         permits_source=lambda source: (
-            source.provider is not None
-            and source.provider.source_id in {"one", "two", "hop1", "hop2", "hop3", "hop4"}
+            source.source_id in {"one", "two", "hop1", "hop2", "hop3", "hop4"}
         ),
         permits_addresses=lambda records: all(address in addresses for address in records),
     )

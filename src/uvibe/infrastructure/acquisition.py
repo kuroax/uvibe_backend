@@ -6,7 +6,7 @@ import math
 import socket
 import ssl
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -25,9 +25,8 @@ from uvibe.features.media_sources.acquisition import (
     Resolution,
     Resolver,
 )
-from uvibe.features.media_sources.providers import SourceAssessment, SourcePolicy
 from uvibe.features.media_sources.scoped import MAX_INPUT_BYTES, AcquisitionGrant
-from uvibe.features.media_sources.urls import ExternalSourceCandidate, validate_source_url
+from uvibe.features.media_sources.synthetic import SyntheticSourcePolicy
 
 _CHUNK_BYTES = 8192
 _HEADER_BYTES = 8192
@@ -87,22 +86,8 @@ def verify_numeric_peer(sock: socket.socket, address: NumericAddress, port: int)
 
 
 @dataclass(frozen=True, slots=True)
-class AuthenticatedJsonGet:
-    """Trusted adapter construction only. The bearer is bound to one exact request."""
-
-    url: str = field(repr=False)
-    token: bytes = field(repr=False)
-    accept: bytes
-    destination: ExternalSourceCandidate = field(init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "destination", validate_source_url(self.url))
-
-
-@dataclass(frozen=True, slots=True)
 class _Redirect:
     location: str = field(repr=False)
-    status: int
 
 
 class HttpsTransport:
@@ -115,13 +100,11 @@ class HttpsTransport:
         limits: TransferLimits = TransferLimits(),
         ca_file: Path | None = None,
         dial: Callable[[NumericAddress, int], Awaitable[socket.socket]] = connect_numeric,
-        permits_redirect: Callable[[SourceAssessment, str, int], bool] | None = None,
     ) -> None:
         self._resolver = resolver
         self._scratch = scratch
         self._policy = policy if policy is not None else AcquisitionPolicy()
         self._limits = limits
-        self._permits_redirect = permits_redirect
         # A dialer must verify the actual numeric peer before returning a stream.
         self._dial = dial
         self._active = 0
@@ -223,7 +206,6 @@ class HttpsTransport:
         writer: asyncio.StreamWriter,
         destination: AuthorizedDestination,
         sink: BinaryIO,
-        authenticated: AuthenticatedJsonGet | None,
     ) -> ReceivedBytes | _Redirect:
         connection = h11.Connection(h11.CLIENT, max_incomplete_event_size=_HEADER_BYTES)
         request_headers = [
@@ -231,15 +213,6 @@ class HttpsTransport:
             (b"Connection", b"close"),
             (b"Accept-Encoding", b"identity"),
         ]
-        if authenticated is not None:
-            if destination.source.candidate != authenticated.destination:
-                raise AcquisitionRejected("credential_target_denied")
-            request_headers.extend(
-                [
-                    (b"Accept", authenticated.accept),
-                    (b"Authorization", b"Bearer " + authenticated.token),
-                ]
-            )
         request = h11.Request(
             method=b"GET",
             target=destination.request_target.encode("ascii"),
@@ -265,22 +238,6 @@ class HttpsTransport:
             raise AcquisitionRejected("unsupported_response")
         status = event.status_code
 
-        if authenticated is not None:
-            if status != 200:
-                reason = {
-                    401: "metadata_unauthorized",
-                    403: "metadata_forbidden",
-                    404: "metadata_missing",
-                    429: "metadata_rate_limited",
-                }.get(status, "metadata_status_denied")
-                raise AcquisitionRejected(reason)
-            media_types = [value for name, value in event.headers if name == b"content-type"]
-            if len(media_types) != 1 or media_types[0].split(b";", 1)[0].strip().lower() not in {
-                b"application/json",
-                b"application/vnd.vimeo.video+json",
-                b"application/vnd.vimeo.*+json",
-            }:
-                raise AcquisitionRejected("metadata_content_type_denied")
         headers = dict(event.headers)
         if b"transfer-encoding" in headers or b"content-encoding" in headers:
             raise AcquisitionRejected("unsupported_response_encoding")
@@ -318,21 +275,17 @@ class HttpsTransport:
         if size != declared or connection.trailing_data[0] or await self._read(reader, 1):
             raise AcquisitionRejected("inconsistent_response_length")
         if location is not None:
-            return _Redirect(location, status)
+            return _Redirect(location)
         sink.seek(0)
         return ReceivedBytes(sink, size, digest.hexdigest(), destination.source)
 
-    async def _download(
-        self, url: str, sink: BinaryIO, deadline: float, authenticated: AuthenticatedJsonGet | None
-    ) -> ReceivedBytes:
+    async def _download(self, url: str, sink: BinaryIO, deadline: float) -> ReceivedBytes:
         loop = asyncio.get_running_loop()
         visited: set[tuple[str, str, str | None]] = set()
-        max_redirects = 0 if authenticated is not None else self._limits.max_redirects
+        max_redirects = self._limits.max_redirects
         for hop in range(max_redirects + 1):
             source = self._policy.assess(url)
             candidate = source.candidate
-            if authenticated is not None and candidate != authenticated.destination:
-                raise AcquisitionRejected("credential_target_denied")
             identity = (candidate.hostname, candidate.path or "/", candidate.query)
             if identity in visited:
                 raise AcquisitionRejected("redirect_loop")
@@ -348,9 +301,7 @@ class HttpsTransport:
             try:
                 async with asyncio.timeout_at(destination.expires_at):
                     async with self._connect(destination) as (reader, writer):
-                        result = await self._response(
-                            reader, writer, destination, sink, authenticated
-                        )
+                        result = await self._response(reader, writer, destination, sink)
             except TimeoutError:
                 raise AcquisitionRejected("destination_deadline") from None
             if loop.time() >= destination.expires_at:
@@ -359,10 +310,6 @@ class HttpsTransport:
                 return result
             if hop == max_redirects:
                 raise AcquisitionRejected("redirect_limit")
-            if self._permits_redirect is not None and not self._permits_redirect(
-                source, result.location, result.status
-            ):
-                raise AcquisitionRejected("redirect_scope_denied")
             url = result.location
         raise AssertionError("unreachable redirect state")
 
@@ -377,18 +324,8 @@ class HttpsTransport:
         if cancelled:
             raise asyncio.CancelledError
 
-    def download(self, url: str) -> AbstractAsyncContextManager[ReceivedBytes]:
-        return self._receive(url, None)
-
-    def get_authenticated_json(
-        self, request: AuthenticatedJsonGet
-    ) -> AbstractAsyncContextManager[ReceivedBytes]:
-        return self._receive(request.url, request)
-
     @asynccontextmanager
-    async def _receive(
-        self, url: str, authenticated: AuthenticatedJsonGet | None
-    ) -> AsyncIterator[ReceivedBytes]:
+    async def download(self, url: str) -> AsyncIterator[ReceivedBytes]:
         """Expose completed bytes from a private, disposable scratch descriptor."""
         if self._active >= _MAX_IN_FLIGHT:
             raise AcquisitionRejected("transport_capacity")
@@ -406,7 +343,7 @@ class HttpsTransport:
             with sink:
                 try:
                     async with asyncio.timeout_at(deadline):
-                        result = await self._download(url, sink, deadline, authenticated)
+                        result = await self._download(url, sink, deadline)
                 except TimeoutError:
                     raise AcquisitionRejected("overall_deadline") from None
                 except ssl.SSLError:
@@ -423,7 +360,7 @@ class SyntheticHttpsTransfer:
     """Explicit integration composition for loopback TLS and a disposable trust root."""
 
     resolver: Resolver
-    sources: SourcePolicy
+    sources: SyntheticSourcePolicy
     ca_file: Path
     boundary_id = None
 

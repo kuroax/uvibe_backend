@@ -12,8 +12,8 @@ from psycopg_pool import AsyncConnectionPool
 
 from tests.integration.test_acquisition_tls import ORIGIN, SECOND, SyntheticResolver
 from uvibe.features.media_sources.coordinator import AcquisitionCoordinator, Receipt
-from uvibe.features.media_sources.providers import ProviderPolicy, SourcePolicy
 from uvibe.features.media_sources.scoped import AcquisitionGrant, Principal
+from uvibe.features.media_sources.synthetic import SyntheticSourcePolicy
 from uvibe.infrastructure.acquisition import SyntheticHttpsTransfer
 from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
 from uvibe.infrastructure.quarantine import LocalQuarantine
@@ -38,9 +38,7 @@ async def main() -> None:
             ):
                 await coordinator.reconcile()
         else:
-            sources = SourcePolicy(
-                (ProviderPolicy("synthetic", frozenset({ORIGIN, SECOND}), "/media/", True),)
-            )
+            sources = SyntheticSourcePolicy(frozenset({ORIGIN, SECOND}))
             store_type = PostgresAcquisitions if mode == "transfer" else CrashStore
             coordinator = AcquisitionCoordinator(
                 store_type(pool),

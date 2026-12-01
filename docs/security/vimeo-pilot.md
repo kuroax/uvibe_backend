@@ -1,5 +1,7 @@
 # One-video Vimeo pilot procedure
 
+> **Superseded.** Historical evidence only. The Vimeo runtime and verification paths were retired under [ADR 0008](../adr/0008-youtube-source-and-owned-import.md). This procedure is archived.
+
 **Activation gate** Ask the project owner to authorize one video and one target environment in a separate decision. The candidate currently has a synthetic-only ledger registration and Fetch composition. Documentation research is complete. It authorizes no authenticated request.
 
 1. **Approve the asset and account.** Record an application-established Uvibe principal, exact numeric Vimeo video ID and owner user ID, rights to download and retain this asset in quarantine, approved rendition, expiry and cleanup owner. Use an existing Vimeo Standard or higher account with the video file entitlement and a Vimeo API app controlled by the owner. Provision an authenticated token for that owner with only `public`, `private` and `video_files`. Verify the scopes in the provider's app controls. [Vimeo authentication](https://developer.vimeo.com/api/authentication), [Vimeo file downloads](https://help.vimeo.com/hc/en-us/articles/12427806914577-About-video-file-download-links-from-the-API).

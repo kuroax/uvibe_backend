@@ -9,21 +9,21 @@ from uvibe.features.media_sources.acquisition import (
     AcquisitionRejected,
     Resolution,
 )
-from uvibe.features.media_sources.providers import ProviderPolicy, SourcePolicy
+from uvibe.features.media_sources.synthetic import SyntheticSourcePolicy
 
 HOST = "origin.uvibe.test"
 URL = f"https://{HOST}/media/one"
-PROVIDER = ProviderPolicy("synthetic", frozenset({HOST}), "/media/", supports_acquisition=True)
+SOURCES = SyntheticSourcePolicy(frozenset({HOST}))
 ANSWER = Resolution(HOST, ("8.8.8.8",), ("2606:4700::1111",), expires_at=8)
 
 
-def test_source_scope_is_independent_of_provider_eligibility() -> None:
+def test_request_authority_is_independent_of_synthetic_source_identity() -> None:
     for policy in (
         AcquisitionPolicy(),
-        AcquisitionPolicy(sources=SourcePolicy((PROVIDER,))),
-        AcquisitionPolicy(sources=SourcePolicy((PROVIDER,)), permits_source=lambda _: False),
+        AcquisitionPolicy(sources=SOURCES),
+        AcquisitionPolicy(sources=SOURCES, permits_source=lambda _: False),
         AcquisitionPolicy(
-            sources=SourcePolicy((replace(PROVIDER, supports_acquisition=False),)),
+            sources=SyntheticSourcePolicy(),
             permits_source=lambda _: True,
         ),
     ):
@@ -31,8 +31,14 @@ def test_source_scope_is_independent_of_provider_eligibility() -> None:
             policy.assess(URL)
 
 
+def test_synthetic_transport_rejects_a_valid_youtube_identity() -> None:
+    policy = AcquisitionPolicy(SOURCES, permits_source=lambda _: True)
+    with pytest.raises(AcquisitionRejected, match="acquisition_scope_denied"):
+        policy.assess("https://youtube.com/watch?v=AbC_12-DeFA")
+
+
 def test_bind_preserves_source_identity_authority_and_expiry() -> None:
-    policy = AcquisitionPolicy(SourcePolicy((PROVIDER,)), permits_source=lambda _: True)
+    policy = AcquisitionPolicy(SOURCES, permits_source=lambda _: True)
     source = policy.assess(f"https://{HOST.upper()}:443/media/one")
     destination = policy.bind(source, ANSWER, now=1, deadline=5)
     assert destination.address == ip_address("8.8.8.8")
@@ -40,7 +46,7 @@ def test_bind_preserves_source_identity_authority_and_expiry() -> None:
     assert destination.port == 443
     assert destination.request_target == "/media/one"
     assert destination.expires_at == 5
-    assert not destination.source.authorized_to_acquire
+    assert destination.source.source_id == "one"
     assert not destination.source.candidate.execution_eligible
     v6_only = policy.bind(replace(source), replace(ANSWER, ipv4=()), now=1, deadline=10)
     assert v6_only.address == ip_address("2606:4700::1111")
@@ -64,7 +70,7 @@ def test_bind_preserves_source_identity_authority_and_expiry() -> None:
     ],
 )
 def test_incomplete_malformed_oversized_or_stale_resolution(answer: Resolution) -> None:
-    policy = AcquisitionPolicy(SourcePolicy((PROVIDER,)), permits_source=lambda _: True)
+    policy = AcquisitionPolicy(SOURCES, permits_source=lambda _: True)
     with pytest.raises(AcquisitionRejected, match="invalid_resolution"):
         policy.bind(policy.assess(URL), answer, now=1, deadline=5)
 
@@ -78,6 +84,6 @@ def test_incomplete_malformed_oversized_or_stale_resolution(answer: Resolution) 
     ],
 )
 def test_entire_mixed_address_set_is_denied(answer: Resolution) -> None:
-    policy = AcquisitionPolicy(SourcePolicy((PROVIDER,)), permits_source=lambda _: True)
+    policy = AcquisitionPolicy(SOURCES, permits_source=lambda _: True)
     with pytest.raises(AcquisitionRejected, match="destination_denied"):
         policy.bind(policy.assess(URL), answer, now=1, deadline=5)

@@ -2,7 +2,7 @@
 
 External acquisition has no enabled runtime composition. The isolated Fetch Runtime uses disposable trust roots, authoritative synthetic DNS and a fixed-endpoint dialer. The local suite checks socket reachability independently of URL policy and observes container exit from the Docker operator side. Provider-specific egress, resolver and filesystem controls require separate target-deployment verification. [Acquisition threat model](multimedia-threat-model.md#media-source-and-acquisition-policy), [Fetch Runtime ADR](../adr/0006-isolated-fetch-runtime.md).
 
-The approved scope covers trusted synthetic media, the isolated yt-dlp evaluation and local Vimeo verification with a dummy token. See the [multimedia threat model and execution policy](multimedia-threat-model.md), the [finding register](dispositions.md), the [yt-dlp compatibility evaluation](2026-11-yt-dlp-evaluation.md), the [first provider validation report](2026-11-first-provider-validation.md), and the [Vimeo API integration report](2026-12-vimeo-api-integration.md).
+The local scope covers generated media, private synthetic acquisition and the isolated synthetic yt-dlp evaluation. YouTube is the only product provider. See the [multimedia threat model](multimedia-threat-model.md), [finding register](dispositions.md), [YouTube acquisition requirements](youtube-acquisition.md), and [synthetic yt-dlp report](2026-11-yt-dlp-evaluation.md). Superseded Vimeo evidence is retained in the [historical provider validation](2026-11-first-provider-validation.md) and [API integration report](2026-12-vimeo-api-integration.md).
 
 ## Images and boundaries
 

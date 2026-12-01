@@ -6,11 +6,7 @@ from typing import ClassVar, Literal
 from uuid import UUID
 
 from uvibe.features.media_sources import SourceProvenance
-from uvibe.features.media_sources.providers import (
-    AcquisitionEligibility,
-    ProviderMatch,
-    SourceAssessment,
-)
+from uvibe.features.media_sources.synthetic import SYNTHETIC_PROVIDER, SourceAssessment
 
 MAX_INPUT_BYTES = 65536
 
@@ -31,8 +27,9 @@ class TransferScope:
 
     def permits(self, source: SourceAssessment) -> bool:
         return (
-            source.acquisition_eligibility is AcquisitionEligibility.EXTERNAL_ACQUISITION_DISABLED
-            and source.provider == ProviderMatch(self.provider_id, self.source_id)
+            self.provider_id == SYNTHETIC_PROVIDER
+            and source.source_id is not None
+            and source.source_id == self.source_id
             and source.candidate.hostname in self.destination_hosts
             and source.candidate.query is None
         )

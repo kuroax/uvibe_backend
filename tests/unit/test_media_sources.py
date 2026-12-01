@@ -9,17 +9,14 @@ from uvibe.features.media_sources.destinations import (
     all_addresses_public_unicast,
     classify_destination,
 )
-from uvibe.features.media_sources.providers import (
-    AcquisitionEligibility,
-    ProviderPolicy,
-    SourcePolicy,
-)
+from uvibe.features.media_sources.synthetic import SyntheticSourcePolicy
 from uvibe.features.media_sources.urls import (
     MAX_URL_LENGTH,
     InvalidSourceURL,
     URLRejection,
     validate_source_url,
 )
+from uvibe.features.media_sources.youtube import InvalidYouTubeSource, validate_youtube_source
 
 
 @pytest.fixture(autouse=True)
@@ -37,11 +34,6 @@ def prohibit_network(monkeypatch: pytest.MonkeyPatch) -> None:
         "gethostbyaddr",
     ):
         monkeypatch.setattr(socket, name, forbidden)
-
-
-CATALOG = ProviderPolicy(
-    "catalog", frozenset({"catalog.example", "video.catalog.example"}), "/clip/", True
-)
 
 
 @pytest.mark.parametrize(
@@ -147,68 +139,18 @@ def test_non_text_values_never_enter_the_url_parser() -> None:
         validate_source_url(b"https://catalog.example/")
 
 
-@pytest.mark.parametrize("hostname", ["catalog.example", "VIDEO.CATALOG.EXAMPLE"])
-def test_recognized_provider_is_still_ineligible(hostname: str) -> None:
-    result = SourcePolicy((CATALOG,)).assess(f"https://{hostname}/clip/demo-1")
-
-    assert result.provider is not None
-    assert (result.provider.provider_id, result.provider.source_id) == ("catalog", "demo-1")
-    assert result.acquisition_eligibility is AcquisitionEligibility.EXTERNAL_ACQUISITION_DISABLED
-    assert result.authorized_to_acquire is False
-    assert result.candidate.execution_eligible is False
-
-
 @pytest.mark.parametrize(
-    "resource",
-    [
-        "catalog.example.invalid/clip/demo",
-        "other-catalog.example/clip/demo",
-        "unlisted.catalog.example/clip/demo",
-        "deeper.video.catalog.example/clip/demo",
-        "catalog.example/Clip/demo",
-        "catalog.example/clipper/demo",
-        "catalog.example/clip/demo/extra",
-        "catalog.example/clip/d%65mo",
-        "catalog.example/clip/demo?",
-        "catalog.example/clip/demo?owner=verified",
-    ],
+    "host", ["*.test", "UPPER.test", "catalog.test.", "catalog.example", "youtube.com"]
 )
-def test_provider_requires_an_exact_host_and_matching_resource(resource: str) -> None:
-    result = SourcePolicy((CATALOG,)).assess(f"https://{resource}")
-    assert result.provider is None
-    assert result.acquisition_eligibility is AcquisitionEligibility.UNRECOGNIZED_SOURCE
-    assert result.authorized_to_acquire is False
-
-
-def test_default_registry_is_empty_and_provider_eligibility_defaults_closed() -> None:
-    url = "https://catalog.example/clip/demo"
-    assert SourcePolicy().assess(url).provider is None
-    policy = ProviderPolicy("catalog", frozenset({"catalog.example"}), "/clip/")
-    result = SourcePolicy((policy,)).assess(url)
-    assert result.provider is not None
-    assert result.acquisition_eligibility is AcquisitionEligibility.PROVIDER_DISABLED
-    assert result.authorized_to_acquire is False
-
-
-@pytest.mark.parametrize("host", ["*.example", "UPPER.example", "catalog.example."])
-def test_invalid_provider_hostname_policy_is_rejected(host: str) -> None:
+def test_synthetic_source_policy_requires_exact_reserved_hosts(host: str) -> None:
     with pytest.raises(ValueError):
-        ProviderPolicy("catalog", frozenset({host}), "/clip/")
+        SyntheticSourcePolicy(frozenset({host}))
 
 
-@pytest.mark.parametrize(
-    ("name", "host"), [("catalog", "another.example"), ("another", "catalog.example")]
-)
-def test_ambiguous_provider_configuration_is_rejected(name: str, host: str) -> None:
-    with pytest.raises(ValueError, match="ambiguous media source provider policy"):
-        SourcePolicy((CATALOG, ProviderPolicy(name, frozenset({host}), "/clip/")))
-
-
-def test_provider_policy_cannot_be_mutated_through_configuration_inputs() -> None:
+def test_synthetic_source_policy_defaults_closed_and_requires_an_immutable_allowlist() -> None:
+    assert SyntheticSourcePolicy().assess("https://catalog.test/media/one").source_id is None
     with pytest.raises(ValueError):
-        ProviderPolicy("catalog", {"catalog.example"}, "/clip/")
-    with pytest.raises(ValueError):
-        SourcePolicy([CATALOG])
+        SyntheticSourcePolicy({"catalog.test"})
 
 
 @pytest.mark.parametrize(
@@ -285,15 +227,20 @@ def test_all_synthetic_answers_must_be_public_unicast() -> None:
 
 
 def test_redirect_location_gets_a_fresh_policy_decision() -> None:
-    policy = SourcePolicy((CATALOG,))
-    first = policy.assess("https://catalog.example/clip/one")
-    same_origin = policy.assess("https://catalog.example/clip/two")
-    new_origin = policy.assess("https://other.example/clip/two")
-    assert first.provider is not None and same_origin.provider is not None
-    assert same_origin.provider.source_id != first.provider.source_id
-    assert not same_origin.authorized_to_acquire
-    assert new_origin.acquisition_eligibility is AcquisitionEligibility.UNRECOGNIZED_SOURCE
-    for location in ("http://catalog.example/clip/two", "//catalog.example/clip/two", "/clip/two"):
+    policy = SyntheticSourcePolicy(frozenset({"catalog.test"}))
+    first = policy.assess("https://catalog.test/media/one")
+    same_origin = policy.assess("https://catalog.test/media/two")
+    assert (first.source_id, same_origin.source_id) == ("one", "two")
+    for location in (
+        "https://other.test/media/two",
+        "https://catalog.test/media/two?",
+        "https://catalog.test/media/two?token=value",
+        "https://catalog.test/media/t%77o",
+        "https://catalog.test/media/two/extra",
+        "https://catalog.test/Media/two",
+    ):
+        assert policy.assess(location).source_id is None
+    for location in ("http://catalog.test/media/two", "//catalog.test/media/two", "/media/two"):
         with pytest.raises(InvalidSourceURL, match=URLRejection.SCHEME):
             policy.assess(location)
 
@@ -302,8 +249,10 @@ def test_sensitive_url_components_are_omitted_from_logs_and_errors(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    result = SourcePolicy().assess("https://catalog.example/private-path?token=query-secret")
-    recognized = SourcePolicy((CATALOG,)).assess("https://catalog.example/clip/private-id")
+    result = validate_source_url("https://catalog.test/private-path?token=query-secret")
+    recognized = SyntheticSourcePolicy(frozenset({"catalog.test"})).assess(
+        "https://catalog.test/media/private-id"
+    )
     with pytest.raises(InvalidSourceURL) as failure:
         validate_source_url("https://catalog.example/private-path?token=query-secret%FF")
 
@@ -311,3 +260,67 @@ def test_sensitive_url_components_are_omitted_from_logs_and_errors(
     for sensitive in ("private-path", "private-id", "query-secret"):
         assert sensitive not in rendered
     assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://youtube.com/watch?v=AbC_12-DeFA",
+        "https://www.youtube.com/watch?v=AbC_12-DeFA",
+        "HTTPS://WWW.YouTube.Com:443/watch?v=AbC_12-DeFA",
+        "https://youtu.be/AbC_12-DeFA",
+        "https://youtube.com/shorts/AbC_12-DeFA",
+        "https://www.youtube.com/shorts/AbC_12-DeFA",
+    ],
+)
+def test_youtube_forms_share_one_offline_identity(url: str) -> None:
+    identity = validate_youtube_source(url)
+    assert identity.video_id == "AbC_12-DeFA"
+    assert identity.canonical_url == "https://www.youtube.com/watch?v=AbC_12-DeFA"
+    assert validate_youtube_source(identity.canonical_url) == identity
+    assert validate_youtube_source(identity.canonical_url.lower()) != identity
+    assert identity.provenance is SourceProvenance.EXTERNAL_CANDIDATE
+    assert identity.execution_eligible is False
+    assert identity.video_id not in repr(identity)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://vimeo.com/12345678901",
+        "https://example.com/watch?v=AbC_12-DeFA",
+        "https://youtube.com.evil.test/watch?v=AbC_12-DeFA",
+        "https://m.youtube.com/watch?v=AbC_12-DeFA",
+        "https://youtube.com./watch?v=AbC_12-DeFA",
+        "https://youtube.com@evil.test/watch?v=AbC_12-DeFA",
+        "https://evil.test@youtube.com/watch?v=AbC_12-DeFA",
+        "https://youtube.com:444/watch?v=AbC_12-DeFA",
+        "http://youtube.com/watch?v=AbC_12-DeFA",
+        "AbC_12-DeFA",
+        "https://youtube.com/watch",
+        "https://youtube.com/watch?",
+        "https://youtube.com/watch?V=AbC_12-DeFA",
+        "https://youtube.com/watch?v=AbC_12-DeFA&v=AbC_12-DeFA",
+        "https://youtube.com/watch?v=AbC_12-DeFA&list=PLx",
+        "https://youtube.com/watch?v=AbC_12-DeFA;list=PLx",
+        "https://youtube.com/watch?v=AbC_12-DeFA&",
+        "https://youtube.com/watch?v=AbC_12-DeF",
+        "https://youtube.com/watch?v=AbC_12-DeFAA",
+        "https://youtube.com/watch?v=%41bC_12-DeFA",
+        "https://youtube.com/watch?v=AbC+12-DeFA",
+        "https://youtube.com/watch?v=AbC_12-DeFA#t=1",
+        "https://youtube.com/playlist?list=PLx",
+        "https://youtube.com/channel/AbC_12-DeFA",
+        "https://youtube.com/live/AbC_12-DeFA",
+        "https://youtube.com/embed/AbC_12-DeFA",
+        "https://youtube.com/shorts/AbC_12-DeFA/",
+        "https://youtube.com/%73horts/AbC_12-DeFA",
+        "https://youtu.be/AbC_12-DeFA?",
+        "https://youtu.be/AbC_12-DeFA?si=share",
+        "https://youtu.be/extra/AbC_12-DeFA",
+    ],
+)
+def test_youtube_rejects_unsupported_and_ambiguous_sources(url: str) -> None:
+    with pytest.raises((InvalidSourceURL, InvalidYouTubeSource)) as failure:
+        validate_youtube_source(url)
+    assert url not in str(failure.value)

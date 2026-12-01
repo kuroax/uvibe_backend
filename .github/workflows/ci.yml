@@ -64,7 +64,3 @@ jobs:
         run: sh docker/verify-fetch.sh
       - name: Verify synthetic yt-dlp extraction and quarantine handoff
         run: sh docker/verify-fetch.sh --yt-dlp
-      - name: Verify the synthetic Vimeo download contract
-        run: sh docker/verify-fetch.sh --vimeo
-      - name: Verify credential-isolated Vimeo API acquisition
-        run: sh docker/verify-fetch.sh --vimeo-api

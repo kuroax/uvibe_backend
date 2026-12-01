@@ -40,8 +40,8 @@ from uvibe.features.conversions.domain import MediaRequest, Operation
 from uvibe.features.conversions.media import require_supported_source
 from uvibe.features.media_sources.acquisition import AcquisitionRejected
 from uvibe.features.media_sources.coordinator import AcquisitionCoordinator, Receipt
-from uvibe.features.media_sources.providers import ProviderPolicy, SourcePolicy
 from uvibe.features.media_sources.scoped import AcquisitionGrant, Principal, TransferScope
+from uvibe.features.media_sources.synthetic import SyntheticSourcePolicy
 from uvibe.infrastructure.acquisition import SyntheticHttpsTransfer
 from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
 from uvibe.infrastructure.quarantine import LocalQuarantine
@@ -52,7 +52,7 @@ pytestmark = pytest.mark.skipif(
 )
 _tls_certificates = certificates  # Make the shared disposable CA fixture available.
 
-SOURCES = SourcePolicy((ProviderPolicy("synthetic", frozenset({ORIGIN, SECOND}), "/media/", True),))
+SOURCES = SyntheticSourcePolicy(frozenset({ORIGIN, SECOND}))
 
 
 @dataclass

@@ -7,12 +7,12 @@ from typing import Protocol
 from uuid import UUID
 
 from uvibe.features.media_sources.acquisition import AcquisitionRejected, ReceivedBytes
-from uvibe.features.media_sources.providers import SourcePolicy
 from uvibe.features.media_sources.scoped import (
     AcquisitionGrant,
     Principal,
     SealedInput,
 )
+from uvibe.features.media_sources.synthetic import SyntheticSourcePolicy
 from uvibe.features.media_sources.urls import InvalidSourceURL
 
 
@@ -77,7 +77,7 @@ class AcquisitionStore(Protocol):
 class AcquisitionCoordinator:
     store: AcquisitionStore
     quarantine: Quarantine
-    sources: SourcePolicy = SourcePolicy()
+    sources: SyntheticSourcePolicy = SyntheticSourcePolicy()
     transfer: Transfer | None = None
 
     async def _authorize(

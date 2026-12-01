@@ -1,5 +1,7 @@
 # Vimeo acquisition candidate
 
+> **Superseded.** Historical evidence only. The Vimeo runtime and verification paths were retired under [ADR 0008](../adr/0008-youtube-source-and-owned-import.md).
+
 **Status** Permanent candidate adapter with local synthetic composition. Real activation requires separate project-owner approval and the [pilot gates](vimeo-pilot.md).
 
 ## Candidate selection

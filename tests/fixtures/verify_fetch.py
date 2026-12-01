@@ -5,41 +5,32 @@ import hashlib
 import os
 import signal
 import sys
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from psycopg_pool import AsyncConnectionPool
 
-from tests.fixtures import vimeo_api
-from tests.fixtures.fetch_services import BODY, EVENTS, MP4_FIXTURE, WAV
-from tests.fixtures.vimeo_download import HOSTS as VIMEO_HOSTS
-from tests.fixtures.vimeo_download import IDS as VIMEO_IDS
-from tests.fixtures.vimeo_download import SOURCES as VIMEO_SOURCES
+from tests.fixtures.fetch_services import BODY, EVENTS, WAV
 from uvibe.features.conversions.application import ProcessingFailed
 from uvibe.features.conversions.domain import MediaRequest, Operation
 from uvibe.features.conversions.media import require_supported_source
 from uvibe.features.media_sources.acquisition import AcquisitionRejected
 from uvibe.features.media_sources.coordinator import AcquisitionCoordinator, Receipt
 from uvibe.features.media_sources.scoped import AcquisitionGrant, Principal, TransferScope
-from uvibe.features.media_sources.vimeo import VIMEO, VimeoGrant
 from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
 from uvibe.infrastructure.fetch.client import IsolatedFetchTransfer
-from uvibe.infrastructure.fetch.egress import TLS_ADDRESSES, VIMEO_API_ADDRESS, dial
 from uvibe.infrastructure.fetch.local import FETCH_SOCKET
 from uvibe.infrastructure.fetch.protocol import Request, Result, Status
-from uvibe.infrastructure.fetch.resolver import ControlledResolver
 from uvibe.infrastructure.fetch.runtime import EVALUATION_SOURCES, SOURCES
 from uvibe.infrastructure.quarantine import LocalQuarantine
-from uvibe.infrastructure.vimeo import VimeoMetadata, VimeoTransfer
 
 BOUNDARY = UUID(os.environ["UVIBE_FETCH_BOUNDARY_ID"])
 ORIGIN = "one.fetch.test"
 OTHER = "two.fetch.test"
 MEDIA = "body.fetch.test"
 CDN = "cdn.fetch.test"
-SUCCESS_MODES = {"success", "success-large", "eval-success", "vimeo-success", "vimeo-api-success"}
+SUCCESS_MODES = {"success", "success-large", "eval-success"}
 
 
 def check_evaluation_requests(mode: str) -> None:
@@ -61,7 +52,7 @@ def check_evaluation_requests(mode: str) -> None:
 
 
 def check_requests(expected: set[str]) -> None:
-    for role in ("one", "two", "body", "cdn", "api"):
+    for role in ("one", "two", "body", "cdn"):
         marker = EVENTS / f"http-{role}"
         if role in expected:
             assert marker.read_bytes() == b"x", role
@@ -86,17 +77,6 @@ class CrashBeforeSeal(PostgresAcquisitions):
         os.kill(os.getpid(), signal.SIGKILL)
 
 
-class FixtureVimeoMetadata(VimeoMetadata):
-    async def lookup(self, url, grant, authority):
-        try:
-            return await super().lookup(url, grant, authority)
-        except AcquisitionRejected as error:
-            code = str(error)
-            if code.isascii() and all(char.islower() or char == "_" for char in code):
-                print(f"Vimeo metadata rejected {code}", flush=True)
-            raise
-
-
 async def admit(coordinator, store, mode: str) -> None:
     now = datetime.now(UTC)
     principal = Principal(uuid4())
@@ -105,7 +85,7 @@ async def admit(coordinator, store, mode: str) -> None:
         if mode in {"alias", "mixed", "missing", "expired", "wide", "wrong"}
         else ORIGIN
     )
-    slow_http = {"revoke", "fetch-kill", "coordinator-kill", "attempt-expiry"}
+    slow_http = {"revoke", "watchdog", "fetch-kill", "coordinator-kill", "attempt-expiry"}
     source = "slow" if mode in slow_http else "one"
     hosts = (ORIGIN, OTHER) if host == ORIGIN and mode != "redirect-denied" else (host,)
     if mode == "success-large":
@@ -118,30 +98,19 @@ async def admit(coordinator, store, mode: str) -> None:
         elif mode == "eval-redirect-denied":
             hosts = (ORIGIN, OTHER, MEDIA)
     limit = 32 if mode == "oversized" else 65536
-    provider = "synthetic"
     path = f"/media/{source}"
-    if mode in VIMEO_IDS:
-        source = VIMEO_IDS[mode]
-        host = VIMEO_HOSTS[0]
-        hosts = VIMEO_HOSTS
-        path = f"/videos/{source}"
-        provider = "vimeo-fixture"
-    elif mode in vimeo_api.IDS:
-        source, host, hosts = vimeo_api.IDS[mode], vimeo_api.SOURCE_HOST, vimeo_api.HOSTS
-        path = f"/{source}"
-        provider = VIMEO
     url = f"https://{host}{path}"
     grant = AcquisitionGrant(
         uuid4(),
         principal.id,
         host,
         path,
-        TransferScope(provider, source, hosts, limit),
+        TransferScope("synthetic", source, hosts, limit),
         now,
         now + timedelta(minutes=5),
     )
     await store.register(grant)
-    if mode in {"success", "vimeo-success", "vimeo-api-success"}:
+    if mode == "success":
         try:
             await coordinator.admit(Principal(uuid4()), grant.acquisition_id, url)
             raise AssertionError("unauthorized principal admitted")
@@ -149,34 +118,6 @@ async def admit(coordinator, store, mode: str) -> None:
             pass
     await coordinator.admit(principal, grant.acquisition_id, url)
     assert (await row(store))[2:4] == (2 * limit, limit)
-
-
-async def vimeo_transfer(
-    fetch: IsolatedFetchTransfer, grant: AcquisitionGrant, mode: str
-) -> VimeoTransfer:
-    metadata = FixtureVimeoMetadata(
-        ControlledResolver(),
-        dial,
-        lambda records: tuple(records) == (str(VIMEO_API_ADDRESS),),
-        ca_file=Path("/run/uvibe-trust/ca.pem"),
-        api_hostname=vimeo_api.API_HOST,
-    )
-    permitted = replace(grant, principal_id=uuid4()) if mode == "vimeo-api-grant-denied" else grant
-    authority = VimeoGrant(permitted, vimeo_api.OWNER, vimeo_api.policy(grant.scope.source_id))
-    if mode == "vimeo-api-success":
-        try:
-            await metadata.lookup(f"https://{vimeo_api.API_HOST}/me/videos", grant, authority)
-        except AcquisitionRejected as exc:
-            assert str(exc) == "vimeo_grant_denied"
-        else:
-            raise AssertionError("arbitrary metadata endpoint accepted")
-        for address in TLS_ADDRESSES:
-            try:
-                await dial(address, 443)
-            except AcquisitionRejected:
-                continue
-            raise AssertionError("metadata UID acquired media egress")
-    return VimeoTransfer(authority, metadata, fetch)
 
 
 async def acquisition(mode: str, phase: str) -> None:
@@ -191,10 +132,6 @@ async def acquisition(mode: str, phase: str) -> None:
         )
         store = store_type(pool, partial_retention_seconds=0)
         sources = EVALUATION_SOURCES if mode.startswith("eval-") else SOURCES
-        if mode in VIMEO_IDS:
-            sources = VIMEO_SOURCES
-        elif mode in vimeo_api.IDS:
-            sources = vimeo_api.SOURCES
         fetch = IsolatedFetchTransfer(sources, BOUNDARY)
         coordinator = AcquisitionCoordinator(store, quarantine, sources, fetch)
         if phase == "admit":
@@ -210,15 +147,13 @@ async def acquisition(mode: str, phase: str) -> None:
         assert grant is not None
         principal = Principal(grant.principal_id)
         url = f"https://{grant.original_host}{grant.original_path}"
-        if mode in vimeo_api.IDS:
-            coordinator = replace(coordinator, transfer=await vimeo_transfer(fetch, grant, mode))
         if mode == "success":
             wrong_generation = AcquisitionCoordinator(
                 store, quarantine, SOURCES, IsolatedFetchTransfer(SOURCES, uuid4())
             )
             assert not await wrong_generation.run(principal, grant.acquisition_id, url)
         task = asyncio.create_task(coordinator.run(principal, grant.acquisition_id, url))
-        if mode in {"revoke", "eval-revoke-metadata", "eval-revoke-media", "vimeo-api-revoke"}:
+        if mode in {"revoke", "eval-revoke-metadata", "eval-revoke-media"}:
             await wait_for_file("http-started")
             await store.revoke(grant.acquisition_id)
             await wait_for_file("http-closed")
@@ -226,11 +161,7 @@ async def acquisition(mode: str, phase: str) -> None:
             await wait_for_file("ipc-started")
             assert await coordinator.cancel(principal, grant.acquisition_id)
             await wait_for_file("ipc-closed")
-        elif mode == "vimeo-api-cancel":
-            await wait_for_file("http-started")
-            assert await coordinator.cancel(principal, grant.acquisition_id)
-            await wait_for_file("http-closed")
-        elif mode == "vimeo-api-watchdog":
+        elif mode == "watchdog":
             await wait_for_file("watchdog-stopped")
             assert await coordinator.cancel(principal, grant.acquisition_id)
         elif mode in {"cancel-dns", "cancel-tls", "cancel-connect"}:
@@ -251,15 +182,6 @@ async def acquisition(mode: str, phase: str) -> None:
                 )
             await wait_for_file("http-closed")
         accepted = await task
-        if accepted != (mode in SUCCESS_MODES) and mode in vimeo_api.IDS:
-            async with pool.connection() as conn:
-                record = await conn.execute(
-                    "SELECT state, failure FROM uvibe.acquisitions WHERE id = %s",
-                    (identifier,),
-                )
-                state = await record.fetchone()
-            roles = [role for role in ("api", "body", "cdn") if (EVENTS / f"http-{role}").exists()]
-            print(f"Vimeo fixture outcome={state} roles={roles}", flush=True)
         assert accepted == (mode in SUCCESS_MODES)
         if accepted:
             sealed = await coordinator.reference(principal, grant.acquisition_id)
@@ -267,19 +189,9 @@ async def acquisition(mode: str, phase: str) -> None:
             final = {
                 "success": OTHER,
                 "eval-success": CDN,
-                "vimeo-success": CDN,
-                "vimeo-api-success": CDN,
             }.get(mode, ORIGIN)
             body = WAV if mode == "eval-success" else BODY
-            if mode == "vimeo-success":
-                body = MP4_FIXTURE.read_bytes()
-                assert sealed.provider_id == "vimeo-fixture" and sealed.source_id == VIMEO_IDS[mode]
-                print(f"Vimeo synthetic size={len(body)} sha256={hashlib.sha256(body).hexdigest()}")
-            elif mode == "vimeo-api-success":
-                body = MP4_FIXTURE.read_bytes()
-                assert sealed.provider_id == VIMEO and sealed.source_id == vimeo_api.IDS[mode]
-                digest = hashlib.sha256(body).hexdigest()
-                print(f"Vimeo official fixture size={len(body)} sha256={digest}")
+            assert sealed.provider_id == "synthetic" and sealed.source_id == grant.scope.source_id
             assert sealed.final_origin == f"https://{final}"
             assert (sealed.size, sealed.sha256) == (len(body), hashlib.sha256(body).hexdigest())
             path = quarantine.root / sealed.object_id.hex / "input"
@@ -319,28 +231,12 @@ async def reconcile(coordinator, store, phase: str, mode: str) -> None:
     if phase == "uncertain":
         if mode.startswith("eval-"):
             check_evaluation_requests(mode)
-        if mode in VIMEO_IDS:
-            expected = {"one"}
-            if mode == "vimeo-redirect-denied":
-                expected.add("body")
-            elif mode in {"vimeo-success", "vimeo-media-limit"}:
-                expected.update({"body", "cdn"})
-            check_requests(expected)
-        elif mode in vimeo_api.IDS:
-            expected = set() if mode in vimeo_api.NO_REQUEST else {"api"}
-            if mode in vimeo_api.MEDIA_MODES:
-                expected.add("body")
-            if mode in vimeo_api.CDN_MODES:
-                expected.add("cdn")
-            check_requests(expected)
-        if mode in {"vimeo-success", "vimeo-api-success"}:
+        if mode == "success":
             assert not await store.confirm_fetch_exit(uuid4())
         assert state == {
             "success": "sealed",
             "success-large": "sealed",
             "eval-success": "sealed",
-            "vimeo-success": "sealed",
-            "vimeo-api-success": "sealed",
             "crash-after-seal": "sealed",
             "crash-before-seal": "transferring",
             "coordinator-kill": "transferring",

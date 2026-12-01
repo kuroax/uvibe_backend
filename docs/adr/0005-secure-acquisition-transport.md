@@ -18,4 +18,4 @@ h11 owns HTTP/1.1 serialization, parsing and fixed-length framing on that socket
 
 The initial HTTP subset intentionally limits compatible origins. Future capabilities require a concrete provider need and equivalent connection, framing and resource checks. [Acquisition threat model](../security/multimedia-threat-model.md#media-source-and-acquisition-policy).
 
-The Vimeo candidate uses a separate authenticated JSON GET entry point. It binds the bearer and fixed API media type header to a constructed origin and resource before resolution and verifies the binding when serializing the request. Only HTTP 200 can proceed on that path. The regular download entry point has fixed credential-free headers. The candidate media path checks a distinct caller-independent policy on one absolute 302 redirect. Both paths retain the existing fixed-length identity response policy. [Vimeo candidate contract](../security/vimeo-acquisition.md).
+The Vimeo-specific extension was superseded by [ADR 0008](0008-youtube-source-and-owned-import.md). The [historical integration report](../security/2026-12-vimeo-api-integration.md) records the former composition.
