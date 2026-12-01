@@ -58,7 +58,7 @@ jobs:
         run: uv run --locked pytest -s tests/integration/test_durable_containers.py
       - name: Verify acquisition transport and isolated egress
         run: sh docker/verify-acquisition.sh
-      - name: Verify scoped acquisition and quarantine lifecycle
+      - name: Verify scoped acquisition, private import and quarantine lifecycle
         run: sh docker/verify-quarantine.sh
       - name: Verify isolated Fetch Runtime and destination-specific egress
         run: sh docker/verify-fetch.sh

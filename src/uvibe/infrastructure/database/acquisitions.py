@@ -7,12 +7,19 @@ from psycopg.rows import class_row
 from psycopg_pool import AsyncConnectionPool
 
 from uvibe.features.media_sources.coordinator import Receipt
+from uvibe.features.media_sources.owned import (
+    ExportMechanism,
+    ImportedBytes,
+    ImportGrant,
+    LocalExportReceipt,
+)
 from uvibe.features.media_sources.scoped import (
     AcquisitionGrant,
     Principal,
     SealedInput,
     TransferScope,
 )
+from uvibe.features.media_sources.youtube import YouTubeVideo
 
 # Serialized admission, independent of the output artifact budget.
 _ADMISSION_LOCK = 8391045576241005
@@ -23,7 +30,7 @@ _BATCH = 16
 _SEAL_COLUMNS = """
     id AS acquisition_id, principal_id, provider_id, source_id, final_origin,
     received_bytes AS size, sha256, object_id, finished_at AS sealed_at,
-    expires_at, valid_until AS authorization_until
+    expires_at, valid_until AS authorization_until, export_mechanism, review_id
 """
 _AUTHORIZED = """
     revoked_at IS NULL AND valid_from <= clock_timestamp() AND valid_until > clock_timestamp()
@@ -81,7 +88,7 @@ class PostgresAcquisitions:
             result = await conn.execute(
                 """SELECT id, principal_id, original_host, original_path, provider_id, source_id,
                           destination_hosts, max_bytes, valid_from, valid_until
-                   FROM uvibe.acquisitions WHERE id = %s""",
+                   FROM uvibe.acquisitions WHERE id = %s AND export_mechanism IS NULL""",
                 (acquisition_id,),
             )
             row = await result.fetchone()
@@ -97,10 +104,63 @@ class PostgresAcquisitions:
             row[9],
         )
 
+    async def register_import(self, grant: ImportGrant) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """INSERT INTO uvibe.acquisitions (
+                       id, principal_id, provider_id, source_id, destination_hosts, operation,
+                       max_bytes, valid_from, valid_until, export_mechanism, review_id,
+                       expected_bytes, expected_sha256
+                   ) VALUES (%s, %s, 'youtube', %s, '{}', 'quarantine', %s, %s, %s,
+                             %s, %s, %s, %s)""",
+                (
+                    grant.acquisition_id,
+                    grant.principal_id,
+                    grant.video.video_id,
+                    grant.max_bytes,
+                    grant.valid_from,
+                    grant.valid_until,
+                    grant.evidence.mechanism.value,
+                    grant.evidence.review_id,
+                    grant.evidence.expected_size,
+                    grant.evidence.expected_sha256,
+                ),
+            )
+
+    async def import_grant(self, acquisition_id: UUID) -> ImportGrant | None:
+        async with self.pool.connection() as conn:
+            result = await conn.execute(
+                """SELECT principal_id, source_id, export_mechanism, review_id, expected_bytes,
+                          expected_sha256, max_bytes, valid_from, valid_until
+                   FROM uvibe.acquisitions WHERE id = %s AND export_mechanism IS NOT NULL""",
+                (acquisition_id,),
+            )
+            row = await result.fetchone()
+        if row is None:
+            return None
+        return ImportGrant(
+            acquisition_id,
+            row[0],
+            YouTubeVideo(row[1]),
+            LocalExportReceipt(ExportMechanism(row[2]), row[3], row[4], row[5]),
+            row[6],
+            row[7],
+            row[8],
+        )
+
     async def admit(
-        self, grant: AcquisitionGrant, boundary_id: UUID, *, fetch_boundary_id: UUID | None = None
+        self,
+        grant: AcquisitionGrant | ImportGrant,
+        boundary_id: UUID,
+        *,
+        fetch_boundary_id: UUID | None = None,
     ) -> bool:
-        fetch_bytes = grant.scope.max_bytes if fetch_boundary_id is not None else 0
+        local = isinstance(grant, ImportGrant)
+        if local and fetch_boundary_id is not None:
+            return False
+        max_bytes = grant.max_bytes if isinstance(grant, ImportGrant) else grant.scope.max_bytes
+        reserved_bytes = max_bytes * (1 if local else 2)
+        fetch_bytes = max_bytes if fetch_boundary_id is not None else 0
         async with self.pool.connection() as conn:
             await conn.execute("SELECT pg_advisory_xact_lock(%s)", (_ADMISSION_LOCK,))
             result = await conn.execute(
@@ -110,7 +170,7 @@ class PostgresAcquisitions:
             )
             usage = await result.fetchone()
             if usage is None or (
-                usage[0] + 2 * grant.scope.max_bytes + fetch_bytes > _MAX_RESERVED_BYTES
+                usage[0] + reserved_bytes + fetch_bytes > _MAX_RESERVED_BYTES
                 or usage[1] >= _MAX_RESERVED
                 or usage[2] >= _MAX_OUTSTANDING
             ):
@@ -118,24 +178,32 @@ class PostgresAcquisitions:
             update = await conn.execute(
                 f"""UPDATE uvibe.acquisitions
                     SET state = 'pending', boundary_id = %s, admitted_at = clock_timestamp(),
-                        reserved_bytes = 2 * max_bytes, fetch_boundary_id = %s,
+                        reserved_bytes = %s, fetch_boundary_id = %s,
                         fetch_reserved_bytes = CASE WHEN %s::uuid IS NULL THEN 0 ELSE max_bytes END
                     WHERE id = %s AND principal_id = %s AND state = 'granted' AND {_AUTHORIZED}
+                      AND (export_mechanism IS NOT NULL) = %s AND max_bytes = %s
                       AND NOT EXISTS (SELECT 1 FROM uvibe.acquisitions WHERE fetch_boundary_id = %s)
                 """,  # noqa: S608
                 (
                     boundary_id,
+                    reserved_bytes,
                     fetch_boundary_id,
                     fetch_boundary_id,
                     grant.acquisition_id,
                     grant.principal_id,
+                    local,
+                    max_bytes,
                     fetch_boundary_id,
                 ),
             )
             return update.rowcount == 1
 
     async def claim(
-        self, grant: AcquisitionGrant, boundary_id: UUID, *, fetch_boundary_id: UUID | None = None
+        self,
+        grant: AcquisitionGrant | ImportGrant,
+        boundary_id: UUID,
+        *,
+        fetch_boundary_id: UUID | None = None,
     ) -> UUID | None:
         token = uuid4()
         async with self.pool.connection() as conn:
@@ -145,11 +213,19 @@ class PostgresAcquisitions:
                         attempt_until = clock_timestamp() + interval '20 seconds'
                     WHERE id = %s AND principal_id = %s AND boundary_id = %s
                       AND state = 'pending' AND {_AUTHORIZED}
+                      AND (export_mechanism IS NOT NULL) = %s
                       AND fetch_boundary_id IS NOT DISTINCT FROM %s::uuid
                       AND fetch_exited_at IS NULL
                       AND admitted_at + interval '60 seconds' > clock_timestamp()
                 """,  # noqa: S608
-                (token, grant.acquisition_id, grant.principal_id, boundary_id, fetch_boundary_id),
+                (
+                    token,
+                    grant.acquisition_id,
+                    grant.principal_id,
+                    boundary_id,
+                    isinstance(grant, ImportGrant),
+                    fetch_boundary_id,
+                ),
             )
             return token if update.rowcount == 1 else None
 
@@ -177,7 +253,27 @@ class PostgresAcquisitions:
             return await cursor.fetchone() is not None
 
     async def accept(self, grant: AcquisitionGrant, token: UUID, receipt: Receipt) -> bool:
+        return await self._accept(grant, token, receipt.size, receipt.sha256, receipt.final_origin)
+
+    async def accept_import(self, grant: ImportGrant, token: UUID, received: ImportedBytes) -> bool:
+        return await self._accept(grant, token, received.size, received.sha256, None)
+
+    async def _accept(
+        self,
+        grant: AcquisitionGrant | ImportGrant,
+        token: UUID,
+        size: int,
+        sha256: str,
+        final_origin: str | None,
+    ) -> bool:
+        local = isinstance(grant, ImportGrant)
         async with self.pool.connection() as conn:
+            if local:
+                # Evaluate the deadline after any wait for a concurrent row owner.
+                await conn.execute(
+                    "SELECT id FROM uvibe.acquisitions WHERE id = %s FOR UPDATE",
+                    (grant.acquisition_id,),
+                )
             result = await conn.execute(
                 f"""UPDATE uvibe.acquisitions
                     SET state = 'sealed', object_id = token, final_origin = %s,
@@ -187,20 +283,28 @@ class PostgresAcquisitions:
                     WHERE id = %s AND principal_id = %s AND token = %s AND state = 'transferring'
                       AND attempt_until > clock_timestamp() AND {_AUTHORIZED}
                       AND %s BETWEEN 1 AND max_bytes
-                      AND EXISTS (SELECT 1 FROM unnest(destination_hosts) AS host
-                                  WHERE %s = 'https://' || host)
+                      AND (export_mechanism IS NOT NULL) = %s
+                      AND ((export_mechanism IS NOT NULL AND source_id = %s AND review_id = %s
+                            AND expected_bytes = %s AND expected_sha256 = %s)
+                           OR EXISTS (SELECT 1 FROM unnest(destination_hosts) AS host
+                                      WHERE %s = 'https://' || host))
                 """,  # noqa: S608
                 (
-                    receipt.final_origin,
-                    receipt.size,
-                    receipt.sha256,
+                    final_origin,
+                    size,
+                    sha256,
                     self.sealed_retention_seconds,
-                    receipt.size,
+                    size,
                     grant.acquisition_id,
                     grant.principal_id,
                     token,
-                    receipt.size,
-                    receipt.final_origin,
+                    size,
+                    local,
+                    grant.video.video_id if isinstance(grant, ImportGrant) else None,
+                    grant.evidence.review_id if isinstance(grant, ImportGrant) else None,
+                    size,
+                    sha256,
+                    final_origin,
                 ),
             )
             return result.rowcount == 1
@@ -286,12 +390,14 @@ class PostgresAcquisitions:
                        finished_at = clock_timestamp(),
                        failure = CASE WHEN revoked_at IS NOT NULL THEN 'authorization_revoked'
                            WHEN valid_until <= clock_timestamp() THEN 'authorization_expired'
-                           WHEN state = 'pending' THEN 'pending_expired'
+                           WHEN state = 'pending' AND export_mechanism IS NULL
+                               THEN 'pending_expired'
                            ELSE 'interrupted' END,
                        cleanup_at = clock_timestamp() + make_interval(secs => %s)
                    WHERE boundary_id = %s AND reserved_bytes > 0
                      AND state IN ('pending', 'transferring')
-                     AND (revoked_at IS NOT NULL OR valid_until <= clock_timestamp()
+                     AND (export_mechanism IS NOT NULL
+                          OR revoked_at IS NOT NULL OR valid_until <= clock_timestamp()
                           OR attempt_until <= clock_timestamp() OR fetch_exited_at IS NOT NULL
                           OR (state = 'pending'
                               AND admitted_at + interval '60 seconds' <= clock_timestamp()))""",

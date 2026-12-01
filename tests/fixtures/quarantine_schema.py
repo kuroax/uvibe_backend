@@ -8,7 +8,11 @@ from psycopg import sql
 
 with psycopg.connect(os.environ["UVIBE_SCOPED_ADMIN_DSN"]) as conn:
     conn.execute("CREATE SCHEMA uvibe")
-    for migration in ("004_scoped_acquisition.sql", "005_isolated_fetch.sql"):
+    for migration in (
+        "004_scoped_acquisition.sql",
+        "005_isolated_fetch.sql",
+        "006_owned_import.sql",
+    ):
         conn.execute(files("uvibe.infrastructure.database").joinpath(migration).read_text())
     conn.execute(
         sql.SQL("CREATE ROLE uvibe_scoped_test LOGIN PASSWORD {}").format(
@@ -17,3 +21,12 @@ with psycopg.connect(os.environ["UVIBE_SCOPED_ADMIN_DSN"]) as conn:
     )
     conn.execute("GRANT USAGE ON SCHEMA uvibe TO uvibe_scoped_test")
     conn.execute("GRANT SELECT, INSERT, UPDATE ON uvibe.acquisitions TO uvibe_scoped_test")
+    import_password = os.environ.get("UVIBE_IMPORT_TEST_PASSWORD")
+    if import_password:
+        conn.execute(
+            sql.SQL("CREATE ROLE uvibe_import LOGIN PASSWORD {}").format(
+                sql.Literal(import_password)
+            )
+        )
+        conn.execute("GRANT USAGE ON SCHEMA uvibe TO uvibe_import")
+        conn.execute("GRANT SELECT, INSERT, UPDATE ON uvibe.acquisitions TO uvibe_import")

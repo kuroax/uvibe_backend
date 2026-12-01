@@ -3,7 +3,7 @@
 import hashlib
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, flock
@@ -98,10 +98,33 @@ class LocalInputs:
     def protect(self, object_id: UUID, received: ReceivedBytes, max_bytes: int) -> None:
         if not 0 < received.size <= min(max_bytes, MAX_INPUT_BYTES):
             raise InvalidQuarantineInput
+        with self._create(object_id) as target:
+            _copy_verified(received.stream, received.size, received.sha256, target)
+
+    async def protect_import(
+        self, object_id: UUID, chunks: AsyncIterator[bytes], size: int, sha256: str
+    ) -> tuple[int, str]:
+        if not 0 < size <= MAX_INPUT_BYTES:
+            raise InvalidQuarantineInput
+        digest = hashlib.sha256()
+        total = 0
+        with self._create(object_id) as target:
+            async for chunk in chunks:
+                total += len(chunk)
+                if total > size or target.write(chunk) != len(chunk):
+                    raise InvalidQuarantineInput
+                digest.update(chunk)
+            measured = digest.hexdigest()
+            if total != size or measured != sha256:
+                raise InvalidQuarantineInput
+        return total, measured
+
+    @contextmanager
+    def _create(self, object_id: UUID) -> Iterator[BinaryIO]:
         os.mkdir(object_id.hex, mode=0o700, dir_fd=self.root)
         with self._directory(object_id) as directory:
             with os.fdopen(os.open(_INPUT, OPEN_NEW, 0o600, dir_fd=directory), "wb") as target:
-                _copy_verified(received.stream, received.size, received.sha256, target)
+                yield target
                 target.flush()
                 os.fchmod(target.fileno(), 0o400)
                 os.fsync(target.fileno())

@@ -24,9 +24,12 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 export POSTGRES_PASSWORD=$(openssl rand -hex 24)
+export UVIBE_IMPORT_TEST_PASSWORD=$(openssl rand -hex 24)
 export UVIBE_SCOPED_PASSWORD=$(openssl rand -hex 24)
 export UVIBE_SCOPED_ADMIN_DSN="host=/run/postgresql user=postgres dbname=uvibe password=$POSTGRES_PASSWORD"
 export UVIBE_SCOPED_DSN="host=/run/postgresql user=uvibe_scoped_test dbname=uvibe password=$UVIBE_SCOPED_PASSWORD connect_timeout=2 options='-c statement_timeout=3500 -c lock_timeout=2500 -c idle_in_transaction_session_timeout=5000'"
+
+export UVIBE_OWNED_IMPORT_DSN="host=/run/postgresql user=uvibe_import dbname=uvibe password=$UVIBE_IMPORT_TEST_PASSWORD connect_timeout=2 options='-c statement_timeout=3500 -c lock_timeout=2500'"
 
 docker volume create "$prefix-socket" >/dev/null
 docker run -d --pull=never --name "$prefix-db" --network none     --memory 256m --pids-limit 64     --tmpfs /var/lib/postgresql:rw,nosuid,nodev,size=128m     --mount "source=$prefix-socket,target=/var/run/postgresql"     -e POSTGRES_PASSWORD -e POSTGRES_DB=uvibe -e POSTGRES_INITDB_ARGS=--auth-local=scram-sha-256 "$postgres"     -c listen_addresses='' >/dev/null
@@ -47,5 +50,5 @@ verify() {
     docker run --rm --pull=never --name "$prefix-$name" --network none         --read-only --cap-drop ALL --security-opt no-new-privileges         --memory 256m --pids-limit 64 --cpus 1         --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m         --sysctl net.ipv4.ip_unprivileged_port_start=0         --mount "source=$prefix-socket,target=/run/postgresql,readonly"         "$@"
 }
 
-verify init -e UVIBE_SCOPED_ADMIN_DSN -e UVIBE_SCOPED_PASSWORD     --entrypoint /app/.venv/bin/python "$image" tests/fixtures/quarantine_schema.py
-verify tests -e UVIBE_SCOPED_DSN -e UVIBE_LOCAL_TLS_TESTS=1     --entrypoint /app/.venv/bin/python "$image"     -m pytest -q -p no:cacheprovider tests/integration/test_scoped_acquisition.py
+verify init -e UVIBE_IMPORT_TEST_PASSWORD -e UVIBE_SCOPED_ADMIN_DSN -e UVIBE_SCOPED_PASSWORD     --entrypoint /app/.venv/bin/python "$image" tests/fixtures/quarantine_schema.py
+verify tests -e UVIBE_OWNED_IMPORT_DSN -e UVIBE_SCOPED_DSN -e UVIBE_LOCAL_TLS_TESTS=1     --entrypoint /app/.venv/bin/python "$image"     -m pytest -q -p no:cacheprovider tests/integration/test_scoped_acquisition.py tests/integration/test_owned_import.py

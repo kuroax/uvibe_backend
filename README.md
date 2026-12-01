@@ -1,6 +1,6 @@
 # Uvibe Backend
 
-YouTube is Uvibe’s only media provider. The intended flow is offline YouTube video identification, authorized acquisition, private quarantine, isolated multimedia processing, and delivery of a verified MP3 or MP4. The current backend identifies YouTube URLs offline and processes generated local fixtures. Provider acquisition and acquired-media execution are disabled. The frontend has its own repository and lifecycle.
+YouTube is Uvibe’s only media provider. The intended flow is offline YouTube video identification, authorized acquisition, private quarantine, isolated multimedia processing, and delivery of a verified MP3 or MP4. The backend identifies YouTube URLs offline, accepts operator-approved local imports into private quarantine, and processes generated local fixtures. Automated provider acquisition and acquired-media execution remain disabled. The frontend has its own repository and lifecycle.
 
 The next development path starts with a video exported by its owner through YouTube Studio. See the [YouTube source contract and import decision](docs/adr/0008-youtube-source-and-owned-import.md).
 
@@ -91,6 +91,10 @@ If the worker has an unconfirmed media execution or died during processing, also
 
 Artifacts already committed when lifecycle support is installed keep their availability. They still consume capacity. A database owner can schedule an explicitly selected legacy artifact after reviewing the retention decision. Set `expires_at` and `delete_check_at` to the same future timestamp for the selected row, with an `expires_at IS NULL` guard. Maintenance handles subsequent safety checks and deletion.
 
+## Private YouTube owned-media import
+
+The Linux operator command `python -m uvibe.bootstrap.owned_import` registers an approved local handoff, streams the reviewed file into quarantine, and resolves or revokes the resulting reference. It requires the separately provisioned database role and private filesystem roots described in the operator procedure. The normal Compose services have no quarantine mount or ledger credentials. [Owner verification procedure](docs/security/youtube-acquisition.md#manual-owner-verification).
+
 ## Verify changes
 
 ```sh
@@ -119,7 +123,7 @@ sh docker/verify-fetch.sh --yt-dlp
 
 Review the [runtime security procedure and disposition register](docs/security/README.md) when changing image pins, platform, native packages, or the Python lockfile. The [multimedia execution policy](docs/security/multimedia-threat-model.md) defines the admitted fixture source and the conditions for any future input class.
 
-The acquisition checks use the locally built verification image, Docker Linux isolated bridge networking, and a private loopback namespace for TLS. Certificates and partial responses live on disposable tmpfs. The checks use synthetic DNS and make no Internet requests. The quarantine suite adds a disposable PostgreSQL database on a private Unix socket. It exercises the permanent coordinator with scoped test grants, real TLS and crash recovery. Standard runtimes have no acquisition entry point or quarantine permissions. [Acquisition transport ADR](docs/adr/0005-secure-acquisition-transport.md), [Quarantine lifecycle](docs/architecture.md#scoped-acquisition-and-private-quarantine).
+The acquisition checks use the locally built verification image, Docker Linux isolated bridge networking, and a private loopback namespace for TLS. Certificates and partial responses live on disposable tmpfs. The checks use synthetic DNS and make no Internet requests. The quarantine suite adds a disposable PostgreSQL database on a private Unix socket. It exercises scoped test grants over local TLS, the private import command with synthetic operator evidence, and crash recovery for both paths. [Acquisition transport ADR](docs/adr/0005-secure-acquisition-transport.md), [Quarantine lifecycle](docs/architecture.md#scoped-acquisition-and-private-quarantine).
 
 The Fetch integration requires host Python 3.10 or later and Docker Linux with private cgroup v2 and isolated IPv4 and IPv6 bridge gateway modes. The verification image supplies the pinned authoritative DNS binary and tests. The Fetch image serves one transfer per fresh container and also supplies the trusted numeric TCP dialer entry point. The harness starts disposable PostgreSQL, DNS and TLS services and tests the live egress boundary. The host-side deadline starts before either execution container and verifies both exits by Docker ID before remote capacity is released. The harness removes its own containers, network and volumes on exit. The standard Compose services keep acquisition disabled. [Fetch Runtime ADR](docs/adr/0006-isolated-fetch-runtime.md).
 

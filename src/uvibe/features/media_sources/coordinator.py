@@ -1,6 +1,7 @@
 """Acquire an explicitly authorized source and seal it as untrusted private input."""
 
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from dataclasses import dataclass
 from typing import Protocol
@@ -44,6 +45,9 @@ class PrivateInputs(Protocol):
     @property
     def boundary_id(self) -> UUID: ...
     def protect(self, object_id: UUID, received: ReceivedBytes, max_bytes: int) -> None: ...
+    async def protect_import(
+        self, object_id: UUID, chunks: AsyncIterator[bytes], size: int, sha256: str
+    ) -> tuple[int, str]: ...
     def verify(self, sealed: SealedInput) -> None: ...
     def delete(self, object_id: UUID) -> None: ...
 

@@ -193,6 +193,7 @@ def disposable_project(home: Path) -> Iterator[Project]:
             "Applied business 003",
             "Applied business 004",
             "Applied business 005",
+            "Applied business 006",
         ]
         eventually(lambda: sandbox.http("/health/ready")[0], lambda code: code == 200)
         code, data = sandbox.http("/conversions", method="POST", key="pending-storage-audit")
@@ -411,6 +412,7 @@ def test_existing_schema_upgrade_preserves_retained_artifacts(project: Project) 
         "Applied business 003",
         "Applied business 004",
         "Applied business 005",
+        "Applied business 006",
     ]
     assert not project.compose(*command)
     assert project.sql(r"""
