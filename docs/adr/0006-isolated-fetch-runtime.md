@@ -10,8 +10,6 @@ Fetch is PID 1 in a fresh non-restarting Docker container with network mode `non
 
 The trusted launcher commits capacity admission before creating Fetch and its dialer. The host-side verifier binds the ledger generation to the two full Docker IDs, role labels and explicit no-restart policy before either container starts. A host process starts a monotonic 14-second timer before issuing Docker start. At expiry it asks the engine to send SIGKILL to both exact IDs. After normal Fetch exit it can end the remaining dialer earlier. It verifies both engine records still match the original generation and identities, show `exited` with PID zero, and have zero restarts. The trusted launcher records the generation's exit only after both checks pass, then removes the stopped containers and their disposable IPC volumes. A lost observation retains capacity. Host supervisor and engine availability are prerequisites for the local deadline. Daemon failure and host loss require separate recovery evidence before an external deployment. Fresh containers eliminate process and writable filesystem reuse across acquisitions. A compromised Fetch peer can use the permitted endpoint streams outside normal request policy and can misrepresent in-scope provenance or content.
 
-The Vimeo-specific extension was superseded by [ADR 0008](0008-youtube-source-and-owned-import.md). The [historical integration report](../security/2026-12-vimeo-api-integration.md) records the former composition.
-
 ## Alternatives considered
 
 - A bridge with an internal gateway mode constrains routes. Peers within that bridge remain reachable. The Fetch Runtime therefore gets no bridge attachment.

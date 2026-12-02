@@ -1,12 +1,6 @@
 # Runtime security review
 
-External acquisition has no enabled runtime composition. The isolated Fetch Runtime uses disposable trust roots, authoritative synthetic DNS and a fixed-endpoint dialer. The local suite checks socket reachability independently of URL policy and observes container exit from the Docker operator side. Provider-specific egress, resolver and filesystem controls require separate target-deployment verification. [Acquisition threat model](multimedia-threat-model.md#media-source-and-acquisition-policy), [Fetch Runtime ADR](../adr/0006-isolated-fetch-runtime.md).
-
-The local scope covers generated media, private synthetic acquisition and the isolated synthetic yt-dlp evaluation. YouTube is the only product provider. See the [multimedia threat model](multimedia-threat-model.md), [finding register](dispositions.md), [YouTube acquisition requirements](youtube-acquisition.md), and [synthetic yt-dlp report](2026-11-yt-dlp-evaluation.md). Superseded Vimeo evidence is retained in the [historical provider validation](2026-11-first-provider-validation.md) and [API integration report](2026-12-vimeo-api-integration.md).
-
-## Images and boundaries
-
-The Dockerfile pins the CPython 3.14 slim Trixie and uv image indexes by digest. The API, maintenance, provisioning and migration services share the runtime image. Worker uses the same Python dependencies and includes generated fixtures. Media Executor uses the Python base and a signed Debian snapshot for FFmpeg, FFprobe and their native dependencies. The synthetic Fetch image contains h11, dnspython and libseccomp. The separate verification image supplies the pinned authoritative DNS binary. Compose pins one official PostgreSQL 18 Trixie index. The [architecture](../architecture.md) describes the process, network, database and storage boundaries.
+YouTube is the only product provider. The backend identifies video URLs offline and implements a private Linux operator import into quarantine. Regression coverage uses synthetic operator review evidence. Verification with a real YouTube Studio export remains pending separate approval. The isolated Fetch acquisition checks and yt-dlp extraction evaluation use synthetic endpoints and inputs. Automated provider acquisition and acquired-media execution remain disabled. The local conversion interface admits generated fixtures only. [YouTube acquisition and operator procedure](youtube-acquisition.md), [Multimedia threat model](multimedia-threat-model.md), [Synthetic extractor evidence](../adr/0007-yt-dlp-extraction-evaluation.md#verification-evidence), [Finding register](dispositions.md).
 
 ## Updating and reviewing
 

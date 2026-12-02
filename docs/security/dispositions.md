@@ -1,6 +1,6 @@
 # Runtime vulnerability disposition register
 
-Reviewed 2026-11-30 UTC on Linux ARM64. Scope is the artifacts identified in the [engineering report](2026-11-runtime-review.md). Severity is Docker Scout's unless specified. Reopen on advisory, artifact, platform or exposure changes and before expanding the workload. No residual risk has owner approval.
+The baseline review covers the local Linux ARM64 Compose deployment on Docker Desktop Engine 29.9.3, reviewed 2026-11-30 UTC. The exact image identities, process and startup assumptions, and distinctions between system and bundled native libraries are recorded in the pinned review and its inventories. The baseline uses Docker Scout v1.28.0 SARIF and SPDX plus an OSV-backed locked uv audit. Scout did not report an advisory database timestamp. Severity is Docker Scout's unless specified. Reopen on advisory, artifact, platform or exposure changes and before expanding the workload. No residual risk has owner approval. [Pinned runtime review](https://github.com/kuroax/uvibe_backend/blob/d8e169206f93fc98a1fe68d9589d9a1e953e7b7c/docs/security/2026-11-runtime-review.md), [Initial and final SARIF](evidence/scout-sarif.tar.gz), [SPDX inventories](evidence/arm64-spdx.tar.gz), [gosu binary analysis](evidence/gosu-binary.txt).
 
 ## PostgreSQL image — Go standard library in gosu
 

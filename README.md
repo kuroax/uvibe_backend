@@ -2,7 +2,7 @@
 
 YouTube is Uvibe’s only media provider. The intended flow is offline YouTube video identification, authorized acquisition, private quarantine, isolated multimedia processing, and delivery of a verified MP3 or MP4. The backend identifies YouTube URLs offline, accepts operator-approved local imports into private quarantine, and processes generated local fixtures. Automated provider acquisition and acquired-media execution remain disabled. The frontend has its own repository and lifecycle.
 
-The next development path starts with a video exported by its owner through YouTube Studio. See the [YouTube source contract and import decision](docs/adr/0008-youtube-source-and-owned-import.md).
+The private import regression tests use synthetic operator evidence. A real YouTube Studio export still requires an approved verification. [YouTube source contract and import decision](docs/adr/0008-youtube-source-and-owned-import.md).
 
 ## Requirements
 
@@ -11,7 +11,7 @@ The next development path starts with a video exported by its owner through YouT
 
 ## Start the local runtimes
 
-Create a private `.env` from `.env.example`. Set a different random password for each blank variable, for example using `openssl rand -hex 24`. With an existing `.env`, keep its PostgreSQL bootstrap password and add the four new role passwords. Set `UVIBE_TRUSTED_JOBS=true` and `UVIBE_ENVIRONMENT=local` to enable the local workload.
+Create a private `.env` from `.env.example`. Generate a distinct random password for each login with `openssl rand -hex 24`. When reusing an existing database volume, keep its PostgreSQL bootstrap password and supply any missing role passwords. Set `UVIBE_TRUSTED_JOBS=true` and `UVIBE_ENVIRONMENT=local` to enable the local workload.
 
 ```sh
 docker compose config --quiet
@@ -55,7 +55,6 @@ docker compose run --rm --no-deps --entrypoint /usr/bin/ffmpeg media-executor -v
 docker compose run --rm --no-deps --entrypoint /usr/bin/ffprobe media-executor -version
 ```
 
-
 Set `UVIBE_ENVIRONMENT=production` and `UVIBE_TRUSTED_JOBS=false` to verify the routes are unavailable in production mode. Keep the host binding on loopback for the unauthenticated local interface.
 
 | Configuration | Default | Meaning |
@@ -65,7 +64,7 @@ Set `UVIBE_ENVIRONMENT=production` and `UVIBE_TRUSTED_JOBS=false` to verify the 
 | `UVIBE_LOG_LEVEL` | `INFO` | Structured application log level |
 | `UVIBE_HTTP_PORT` | `8000` | Compose loopback port |
 | `UVIBE_DATABASE_PASSWORD` | Required for database-backed operation | Compose maps each runtime's individual password to this setting |
-| `UVIBE_RETENTION_SECONDS` | `3600` | Grace period before closed attempt staging and private objects can be cleaned, subject to verified exit |
+| `UVIBE_RETENTION_SECONDS` | `3600` | Grace period before closed conversion-attempt staging and unpublished output can be cleaned, subject to verified exit |
 | `UVIBE_ARTIFACT_AVAILABILITY_SECONDS` | `86400` | Availability of newly published results, from 1 second to 365 days. This is a development policy. |
 | `UVIBE_MAX_ATTEMPTS` | `3` | Initial attempt plus replacements, persisted on submission |
 | `UVIBE_MAX_RESERVED_ATTEMPTS` | `128` | Shared admission ceiling. Keep the same value across the submitter and coordinator. |
@@ -73,6 +72,8 @@ Set `UVIBE_ENVIRONMENT=production` and `UVIBE_TRUSTED_JOBS=false` to verify the 
 | `UVIBE_STORAGE_HEADROOM_BYTES` | `67108864` | Filesystem free-space margin for admission and processing. Keep the same value across the runtimes. |
 | `UVIBE_LEASE_SECONDS` | `20` | Business running lease |
 | `UVIBE_EXECUTION_SECONDS` | `15` | One wall deadline for media probing, conversion and verification |
+
+Private quarantine uses [separate retention settings](docs/architecture.md#scoped-acquisition-and-private-quarantine) for sealed inputs and stopped partial acquisitions.
 
 API readiness checks the database and queue schema. Liveness reports whether the API can serve HTTP. Compose probes the worker and coordinator without HTTP servers. Logs include the request, job, generation, and outcome. Use `docker compose logs worker media-executor maintenance` to inspect execution and recovery.
 
@@ -125,8 +126,8 @@ Review the [runtime security procedure and disposition register](docs/security/R
 
 The acquisition checks use the locally built verification image, Docker Linux isolated bridge networking, and a private loopback namespace for TLS. Certificates and partial responses live on disposable tmpfs. The checks use synthetic DNS and make no Internet requests. The quarantine suite adds a disposable PostgreSQL database on a private Unix socket. It exercises scoped test grants over local TLS, the private import command with synthetic operator evidence, and crash recovery for both paths. [Acquisition transport ADR](docs/adr/0005-secure-acquisition-transport.md), [Quarantine lifecycle](docs/architecture.md#scoped-acquisition-and-private-quarantine).
 
-The Fetch integration requires host Python 3.10 or later and Docker Linux with private cgroup v2 and isolated IPv4 and IPv6 bridge gateway modes. The verification image supplies the pinned authoritative DNS binary and tests. The Fetch image serves one transfer per fresh container and also supplies the trusted numeric TCP dialer entry point. The harness starts disposable PostgreSQL, DNS and TLS services and tests the live egress boundary. The host-side deadline starts before either execution container and verifies both exits by Docker ID before remote capacity is released. The harness removes its own containers, network and volumes on exit. The standard Compose services keep acquisition disabled. [Fetch Runtime ADR](docs/adr/0006-isolated-fetch-runtime.md).
+The Fetch integration requires host Python 3.10 or later and Docker Linux with private cgroup v2 and isolated IPv4 and IPv6 bridge gateway modes. It uses the verification and Fetch images built above and creates disposable PostgreSQL, DNS and TLS services. The harness checks egress, deadline enforcement and verified exit before capacity release, then removes its own resources. [Fetch Runtime ADR](docs/adr/0006-isolated-fetch-runtime.md).
 
 The `yt-dlp-evaluation` target adds the pinned PyPI wheel for a test-only extractor. Use `--yt-dlp` to exercise synthetic extraction, redirect authorization, sealing and deadline enforcement for synchronous stalls. The image contains no JavaScript runtime or EJS package. Run the Fetch suites serially because they share fixed synthetic subnets. [yt-dlp evaluation ADR](docs/adr/0007-yt-dlp-extraction-evaluation.md).
 
-The container suite creates and tears down a uniquely named project, credentials, and volumes. Run it against a local Docker daemon. The verification image contains tests and development dependencies. The default runtime serves API and Maintenance. The worker target includes generated local fixtures and opens them from a read-only filesystem. The executor target contains the signed native packages and a standard-library Python entry point. Executor startup requires the Compose network, PID, filesystem and privilege settings, a private cgroup v2 with the declared resource bounds, and bounded scratch and IPC tmpfs mounts. The executor recreates the listener at startup. [Architecture](docs/architecture.md), [Durable processing ADR](docs/adr/0001-durable-processing.md), [Artifact storage ADR](docs/adr/0002-local-artifact-lifecycle.md), [Native multimedia ADR](docs/adr/0003-native-multimedia.md), [Isolated execution ADR](docs/adr/0004-isolated-media-execution.md), [Repository instructions](AGENTS.md).
+Run the container suite against a local Docker daemon. It creates and tears down a uniquely named project, credentials and volumes. Executor startup requires the Compose isolation settings, private cgroup v2 with the declared resource bounds, and bounded scratch and IPC tmpfs mounts. [Architecture](docs/architecture.md), [Isolated execution ADR](docs/adr/0004-isolated-media-execution.md), [Repository instructions](AGENTS.md).

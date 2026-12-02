@@ -18,4 +18,4 @@ h11 owns HTTP/1.1 serialization, parsing and fixed-length framing on that socket
 
 The initial HTTP subset intentionally limits compatible origins. Future capabilities require a concrete provider need and equivalent connection, framing and resource checks. [Acquisition threat model](../security/multimedia-threat-model.md#media-source-and-acquisition-policy).
 
-The Vimeo-specific extension was superseded by [ADR 0008](0008-youtube-source-and-owned-import.md). The [historical integration report](../security/2026-12-vimeo-api-integration.md) records the former composition.
+The direct regression adapter opens the numeric socket. In the isolated synthetic composition, the trusted dialer owns the TCP socket while Fetch verifies TLS and authorizes HTTP requests and redirects. This boundary is accepted for synthetic verification. [Fetch Runtime ADR](0006-isolated-fetch-runtime.md), [Current provider decision](0008-youtube-source-and-owned-import.md).
