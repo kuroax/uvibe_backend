@@ -1,5 +1,0 @@
-Disposable Uvibe containers: 0
-Disposable Uvibe volumes: 0
-Disposable Uvibe networks: 0
-FFmpeg/FFprobe in running Uvibe Compose containers: 0
-Remaining integration credential files: 0
