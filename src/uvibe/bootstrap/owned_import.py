@@ -73,8 +73,8 @@ async def run(args: argparse.Namespace, settings: Settings) -> bool:
                 validate_youtube_source(args.video),
                 partial(reviewed_input, args.input_directory, args.name),
             )
-        grant = await store.import_grant(args.id)
-        if grant is None or grant.principal_id != principal.id:
+        existing_grant = await store.import_grant(args.id)
+        if existing_grant is None or existing_grant.principal_id != principal.id:
             return False
         if args.action == "cancel":
             return await lifecycle.cancel(principal, args.id)

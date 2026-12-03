@@ -58,6 +58,7 @@ select = ["E", "F", "I", "UP", "B", "S"]
 
 [tool.mypy]
 python_version = "3.14"
+platform = "linux"
 strict = true
 
 [[tool.mypy.overrides]]

@@ -50,8 +50,8 @@ def require_container() -> None:
     mounts = {}
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         before, _, after = line.partition(" - ")
-        point, options = before.split()[4:6]
-        mounts[point] = (after.split()[0], set(options.split(",")))
+        point, raw_options = before.split()[4:6]
+        mounts[point] = (after.split()[0], set(raw_options.split(",")))
     filesystem, options = mounts.get(str(directory), ("", set()))
     if (
         filesystem != "tmpfs"
