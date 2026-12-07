@@ -14,10 +14,10 @@ from uvibe.infrastructure.fetch.runtime import EVALUATION_SOURCES, main
 
 
 async def select(url: str, scope: TransferScope) -> tuple[str, frozenset[str]]:
-    # Import the library after Fetch installs seccomp.
+    # Import the evaluator and its library after Fetch installs seccomp.
     from yt_dlp.extractor.common import InfoExtractor
 
-    from uvibe.infrastructure.fetch.yt_dlp_evaluation import read_document, select_resource
+    from tests.fixtures.yt_dlp_evaluation import read_document, select_resource
 
     class SyntheticIE(InfoExtractor):
         _VALID_URL = r"https://one\.fetch\.test/media/(?P<id>eval-[a-z-]+)$"

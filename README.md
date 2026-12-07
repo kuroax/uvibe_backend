@@ -104,8 +104,8 @@ uv lock --check
 uv sync --locked
 uv run --locked ruff check .
 uv run --locked ruff format --check .
-uv run --locked mypy src
-uv run --locked lint-imports
+uv run --locked mypy src tests/fixtures/yt_dlp_evaluation.py
+PYTHONPATH=. uv run --locked lint-imports
 uv run --locked pytest
 uv build
 uv audit --locked

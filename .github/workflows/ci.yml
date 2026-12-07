@@ -31,14 +31,32 @@ jobs:
           uv run --locked ruff format --check .
       - name: Check types and dependency direction
         run: |
-          uv run --locked mypy src
-          uv run --locked lint-imports
+          uv run --locked mypy src tests/fixtures/yt_dlp_evaluation.py
+          PYTHONPATH=. uv run --locked lint-imports
       - name: Run tests
         run: uv run --locked pytest
       - name: Audit locked Python dependencies
         run: uv audit --locked
-      - name: Build package
-        run: uv build
+      - name: Build package and check evaluation source exclusion
+        run: |
+          uv build
+          uv run --locked python - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from tarfile import open as open_tar
+          from zipfile import ZipFile
+
+          evaluator_files = {"yt_dlp_evaluation.py", "yt_dlp_provider.py"}
+          wheel, = Path("dist").glob("*.whl")
+          sdist, = Path("dist").glob("*.tar.gz")
+          with ZipFile(wheel) as archive:
+              wheel_paths = archive.namelist()
+          with open_tar(sdist) as archive:
+              sdist_paths = archive.getnames()
+          for artifact, paths in ((wheel, wheel_paths), (sdist, sdist_paths)):
+              leaked = evaluator_files.intersection(PurePosixPath(path).name for path in paths)
+              if leaked:
+                  raise SystemExit(f"Evaluation source included in {artifact}: {sorted(leaked)}")
+          PY
       - name: Build disposable integration images
         run: |
           docker buildx build --load --tag uvibe-durable-check:local .

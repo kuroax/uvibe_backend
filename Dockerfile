@@ -91,9 +91,9 @@ RUN uv sync --locked --only-group yt-dlp-evaluation --no-build
 FROM fetch AS yt-dlp-evaluation
 ENV YTDLP_NO_PLUGINS=1
 COPY --from=yt-dlp-build /app/.venv/lib/python3.14/site-packages/ /app/yt-dlp-libs/
-COPY tests/fixtures/yt_dlp_provider.py /app/fixtures/yt_dlp_provider.py
-ENV PYTHONPATH=/app/src:/app/fetch-libs:/app/yt-dlp-libs:/app/fixtures
-CMD ["/usr/local/bin/python", "-m", "yt_dlp_provider"]
+COPY tests/fixtures/yt_dlp_provider.py tests/fixtures/yt_dlp_evaluation.py /app/tests/fixtures/
+ENV PYTHONPATH=/app/src:/app/fetch-libs:/app/yt-dlp-libs
+CMD ["/usr/local/bin/python", "-m", "tests.fixtures.yt_dlp_provider"]
 
 FROM runtime-base AS runtime
 COPY --from=build /app/.venv /app/.venv
