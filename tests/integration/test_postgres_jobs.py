@@ -4,7 +4,10 @@ import asyncio
 import hashlib
 import json
 import os
+import sys
 import time
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -34,7 +37,7 @@ from uvibe.features.conversions.domain import (
 )
 from uvibe.features.conversions.maintenance import Maintenance
 from uvibe.features.conversions.media import Container
-from uvibe.features.conversions.persistence import one
+from uvibe.features.conversions.persistence import PostgresJobs, one
 from uvibe.infrastructure.database.connections import conninfo, database
 from uvibe.infrastructure.multimedia.ffmpeg import (
     FFMPEG,
@@ -54,6 +57,131 @@ def settings(role: str) -> Settings:
         database_password=SecretStr(os.environ[f"UVIBE_{role.upper()}_PASSWORD"]),
         retention_seconds=0,
     )
+
+
+async def make_first_due(conn: psycopg.AsyncConnection[object], job_id: UUID) -> None:
+    # Only move this test's row. Other tests can leave older due jobs in the shared database.
+    await conn.execute(
+        """
+        UPDATE uvibe.jobs SET next_check_at = LEAST(
+            statement_timestamp(), (SELECT min(next_check_at) FROM uvibe.jobs WHERE id <> %s)
+        ) - interval '1 microsecond' WHERE id = %s
+        """,
+        (job_id, job_id),
+    )
+    first = await one(
+        conn,
+        """
+        SELECT id FROM uvibe.jobs WHERE next_check_at <= statement_timestamp()
+        ORDER BY next_check_at, id LIMIT 1
+        """,
+    )
+    assert first == {"id": job_id}, f"expected {job_id} first in recovery order, got {first}"
+
+
+async def recover_attempt(coordinator: Maintenance, old: Dispatch) -> None:
+    # The nested verifier has stopped the worker and background maintenance.
+    async with coordinator.store.transaction() as conn:
+        await make_first_due(conn, old.job_id)
+    assert await coordinator.recover_one(), old
+
+    async with coordinator.store.transaction() as conn:
+        committed = await one(
+            conn,
+            """
+            SELECT j.state, j.generation, j.artifact_id,
+                   ARRAY(SELECT jsonb_build_array(a.generation, a.dispatch_id, a.outcome,
+                                                  a.token IS NULL, a.reserved)
+                         FROM uvibe.attempts a WHERE a.job_id = j.id
+                         ORDER BY a.generation) AS attempts,
+                   ARRAY(SELECT jsonb_build_array(q.id, q.status, (q.args->>'generation')::int)
+                         FROM procrastinate_jobs q WHERE q.args->>'job_id' = j.id::text
+                         ORDER BY q.id) AS dispatches,
+                   EXISTS(SELECT 1 FROM uvibe.artifacts WHERE job_id = j.id) AS has_artifact
+            FROM uvibe.jobs j WHERE j.id = %s
+            """,
+            old.job_id,
+        )
+
+    generation = old.generation + 1
+    assert committed is not None, old
+    assert (committed["state"], committed["generation"]) == (State.QUEUED, generation), (
+        old,
+        committed,
+    )
+    assert committed["artifact_id"] is None and not committed["has_artifact"], old
+    attempts, dispatches = committed["attempts"], committed["dispatches"]
+    assert len(attempts) == len(dispatches) == 2, (old, committed)
+    previous, successor = attempts
+    assert previous == [old.generation, old.queue_id, "superseded", False, True], (old, previous)
+    successor_id = successor[1]
+    assert successor_id != old.queue_id
+    assert successor == [generation, successor_id, None, True, True], (old, successor)
+    old_id, _, old_generation = dispatches[0]
+    assert (old_id, old_generation) == (old.queue_id, old.generation), (old, dispatches)
+    assert dispatches[1] == [successor_id, "todo", generation], (old, dispatches)
+
+
+@asynccontextmanager
+async def cancel_test_job(
+    api: PostgresJobs, job_id: UUID, *, reconcile_pending: Maintenance | None = None
+) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        failure = sys.exception()
+        try:
+            cancelled = await api.cancel(job_id)
+            assert cancelled and cancelled.state == State.CANCELLED, job_id
+            if failure is None and reconcile_pending is not None:
+                # Reconcile only the unclaimed current attempt. A superseded claimed attempt
+                # keeps its reservation until there is an actual execution-exit receipt.
+                async with reconcile_pending.store.transaction() as conn:
+                    attempt = await one(
+                        conn,
+                        """
+                        UPDATE uvibe.attempts AS a SET
+                            reconcile_at = LEAST(statement_timestamp(), (
+                                SELECT min(reconcile_at) FROM uvibe.attempts
+                            )) - interval '1 microsecond',
+                            cleanup_at = LEAST(statement_timestamp(), (
+                                SELECT min(cleanup_at) FROM uvibe.attempts
+                            )) - interval '1 microsecond'
+                        FROM uvibe.jobs AS j
+                        WHERE (a.job_id, a.generation) = (j.id, j.generation)
+                          AND j.id = %s AND a.outcome = 'cancelled' AND a.token IS NULL
+                        RETURNING a.dispatch_id
+                        """,
+                        job_id,
+                    )
+                assert attempt is not None, job_id
+                dispatch_id = attempt["dispatch_id"]
+                assert await reconcile_pending.reconcile_queue_one(), dispatch_id
+                assert await reconcile_pending.reconcile_artifact_one(), dispatch_id
+                async with reconcile_pending.store.transaction() as conn:
+                    settled = await one(
+                        conn,
+                        """
+                        SELECT j.next_check_at, a.reconcile_at, a.cleanup_at, a.reserved,
+                               a.exited_at, q.status::text AS queue_state
+                        FROM uvibe.jobs j JOIN uvibe.attempts a ON j.id = a.job_id
+                        JOIN procrastinate_jobs q ON q.id = a.dispatch_id
+                        WHERE a.dispatch_id = %s
+                        """,
+                        dispatch_id,
+                    )
+                assert settled == {
+                    "next_check_at": None,
+                    "reconcile_at": None,
+                    "cleanup_at": None,
+                    "reserved": False,
+                    "exited_at": None,
+                    "queue_state": "cancelled",
+                }, (job_id, dispatch_id, settled)
+        except Exception as cleanup_error:
+            if failure is None:
+                raise
+            failure.add_note(f"Cleanup failed for test job {job_id}: {cleanup_error!r}")
 
 
 def test_role_privileges() -> None:
@@ -189,11 +317,7 @@ def test_recovery_fences_cancel_retry_and_publication() -> None:
 
             async def force_due(job_id: UUID) -> None:
                 async with recovery.transaction() as conn:
-                    await conn.execute(
-                        "UPDATE uvibe.jobs SET next_check_at = now() - interval '1 day' "
-                        "WHERE id = %s",
-                        (job_id,),
-                    )
+                    await make_first_due(conn, job_id)
 
             async def install_and_claim():
                 job = await api.submit(str(uuid4()), 1)
@@ -360,12 +484,16 @@ def test_queue_reconciliation_replays_after_committed_settlement(
             await psycopg.AsyncConnection.connect(
                 conninfo(maintenance_cfg, "uvibe_maintenance"), autocommit=True
             ) as read,
+            AsyncExitStack() as cleanup,
         ):
             api = job_store(api_pool, queue, api_cfg)
             worker = job_store(worker_pool, queue, worker_cfg)
             recovery = job_store(maintenance_pool, queue, maintenance_cfg)
             coordinator = Maintenance(recovery, storage)
             job = await api.submit(str(uuid4()), 1)
+            await cleanup.enter_async_context(
+                cancel_test_job(api, job.id, reconcile_pending=coordinator)
+            )
             initial = await one(
                 read, "SELECT dispatch_id FROM uvibe.attempts WHERE job_id = %s", job.id
             )
@@ -394,20 +522,26 @@ def test_queue_reconciliation_replays_after_committed_settlement(
             observed = await queue.observe(read, dispatch_id)
             assert observed.phase == "executing" and observed.stalled
 
-            async with recovery.transaction() as conn:
-                await conn.execute(
-                    "UPDATE uvibe.jobs SET next_check_at = TIMESTAMPTZ '2000-01-01 UTC' "
-                    "WHERE id = %s",
-                    (job.id,),
-                )
-            assert await coordinator.recover_one()
+            await recover_attempt(coordinator, old.dispatch)
             async with recovery.transaction() as conn:
                 # Make the pending marker first even when prior tests left due candidates.
                 await conn.execute(
-                    "UPDATE uvibe.attempts SET reconcile_at = TIMESTAMPTZ '2000-01-01 UTC' "
-                    "WHERE dispatch_id = %s AND reconcile_at IS NOT NULL",
+                    """
+                    UPDATE uvibe.attempts SET reconcile_at = LEAST(statement_timestamp(), (
+                        SELECT min(reconcile_at) FROM uvibe.attempts
+                    )) - interval '1 microsecond'
+                    WHERE dispatch_id = %s AND reconcile_at IS NOT NULL
+                    """,
                     (dispatch_id,),
                 )
+                assert await one(
+                    conn,
+                    """
+                    SELECT dispatch_id FROM uvibe.attempts
+                    WHERE reconcile_at <= statement_timestamp()
+                    ORDER BY reconcile_at, dispatch_id LIMIT 1
+                    """,
+                ) == {"dispatch_id": dispatch_id}
 
             async def snapshot() -> DictRow:
                 row = await one(
@@ -490,28 +624,76 @@ def test_database_controls_running_process(action: str, tmp_path: Path) -> None:
             database(worker_cfg, "uvibe_worker") as worker_pool,
             database(maintenance_cfg, "uvibe_maintenance") as maintenance_pool,
             queue.app.open_async(pool=maintenance_pool),
+            AsyncExitStack() as cleanup,
         ):
             api = job_store(api_pool, queue, api_cfg)
             worker = job_store(worker_pool, queue, worker_cfg)
             recovery = job_store(maintenance_pool, queue, maintenance_cfg)
             storage = PrivateStorage(tmp_path)
             storage.initialize()
+            coordinator = Maintenance(recovery, PrivateStorage(api_cfg.storage_root))
             job = await api.submit(str(uuid4()), 1)
+            await cleanup.enter_async_context(cancel_test_job(api, job.id))
             async with worker.transaction() as conn:
                 reference = await one(
                     conn, "SELECT dispatch_id FROM uvibe.attempts WHERE job_id=%s", job.id
                 )
             owner = await worker.claim(Dispatch(job.id, 1, reference["dispatch_id"]), uuid4())
             assert owner
+            competitor_id = None
+            competitor_before = None
+
+            async def competitor_state(job_id: UUID) -> DictRow | None:
+                async with recovery.transaction() as conn:
+                    return await one(
+                        conn,
+                        """
+                        SELECT j.state, j.generation, j.next_check_at,
+                               j.next_check_at <= statement_timestamp() AS due,
+                               a.dispatch_id, q.status::text AS queue_state
+                        FROM uvibe.jobs j JOIN uvibe.attempts a
+                          ON (j.id, j.generation) = (a.job_id, a.generation)
+                        JOIN procrastinate_jobs q ON q.id = a.dispatch_id
+                        WHERE j.id = %s
+                        """,
+                        job_id,
+                    )
+
+            if action == "recover":
+                competitor_id = (await api.submit(str(uuid4()), 1)).id
+                await cleanup.enter_async_context(
+                    cancel_test_job(api, competitor_id, reconcile_pending=coordinator)
+                )
+                async with recovery.transaction() as conn:
+                    # This pending job would precede a target made due with now().
+                    await conn.execute(
+                        "UPDATE uvibe.jobs SET next_check_at = now() - interval '1 day' "
+                        "WHERE id = %s",
+                        (competitor_id,),
+                    )
+                competitor_before = await competitor_state(competitor_id)
+                assert competitor_before is not None and competitor_before["due"]
+                assert competitor_before["state"] == State.QUEUED
+                assert competitor_before["queue_state"] == "todo"
+
             output = storage.stage(owner.artifact_id) / "output"
             running = asyncio.Event()
             changed = asyncio.Event()
+            renewal_cancelled = asyncio.Event()
+            renewal = None
 
             async def checkpoint() -> bool:
-                if output.stat().st_size:
-                    running.set()
-                    await changed.wait()
-                return await worker.renew(owner)
+                nonlocal renewal
+                if not output.stat().st_size:
+                    return await worker.renew(owner)
+                running.set()
+                await changed.wait()
+                try:
+                    renewal = await worker.renew(owner)
+                except asyncio.CancelledError:
+                    renewal_cancelled.set()
+                    raise
+                return renewal
 
             async def change_authority() -> None:
                 await asyncio.wait_for(running.wait(), 3)
@@ -519,32 +701,36 @@ def test_database_controls_running_process(action: str, tmp_path: Path) -> None:
                     result = await api.cancel(job.id)
                     assert result and result.state == State.CANCELLED
                 elif action == "recover":
-                    async with recovery.transaction() as conn:
-                        await conn.execute(
-                            "UPDATE uvibe.jobs SET next_check_at = now() WHERE id = %s", (job.id,)
-                        )
-                    coordinator = Maintenance(recovery, storage)
-                    assert await coordinator.recover_one()
+                    await recover_attempt(coordinator, owner.dispatch)
                 changed.set()
 
             with storage.output(owner.artifact_id) as fd:
-                handling = asyncio.create_task(supervise(script, ("resistant",), fd, checkpoint, 8))
-                if action == "database_checkpoint_timeout":
-                    await asyncio.wait_for(running.wait(), 3)
-                    async with api.transaction() as blocked:
-                        await blocked.execute(
-                            "SELECT id FROM uvibe.jobs WHERE id = %s FOR UPDATE", (job.id,)
-                        )
-                        changed.set()
-                        result = await asyncio.wait_for(handling, 5)
-                else:
-                    result, _ = await asyncio.gather(handling, change_authority())
+                async with asyncio.TaskGroup() as tasks:
+                    handling = tasks.create_task(
+                        supervise(script, ("resistant",), fd, checkpoint, 8)
+                    )
+                    if action == "database_checkpoint_timeout":
+                        await asyncio.wait_for(running.wait(), 3)
+                        async with api.transaction() as blocked:
+                            await blocked.execute(
+                                "SELECT id FROM uvibe.jobs WHERE id = %s FOR UPDATE", (job.id,)
+                            )
+                            changed.set()
+                            await asyncio.wait_for(handling, 5)
+                            assert renewal_cancelled.is_set() and renewal is None
+                    else:
+                        tasks.create_task(change_authority())
+            result = handling.result()
+            if action != "database_checkpoint_timeout":
+                assert renewal is False, f"{owner.dispatch}: checkpoint did not decline renewal"
+            if competitor_id is not None:
+                assert await competitor_state(competitor_id) == competitor_before
             assert result.reason == "authority_lost" and result.forced
             marker = json.loads(output.read_text())
+            assert marker["descendant"] is not None
             assert not live_group(marker["pid"])
             await worker.exited(owner)
             assert (await api.get(job.id)).artifact is None
-            await api.cancel(job.id)
 
     asyncio.run(run())
 
@@ -560,6 +746,7 @@ def test_database_revokes_actual_ffmpeg(action: str, tmp_path: Path) -> None:
             database(api_cfg, "uvibe_api") as api_pool,
             database(worker_cfg, "uvibe_worker") as worker_pool,
             database(maintenance_cfg, "uvibe_maintenance") as maintenance_pool,
+            AsyncExitStack() as cleanup,
             queue.app.open_async(pool=maintenance_pool),
         ):
             api = job_store(api_pool, queue, api_cfg)
@@ -567,6 +754,7 @@ def test_database_revokes_actual_ffmpeg(action: str, tmp_path: Path) -> None:
             recovery = job_store(maintenance_pool, queue, maintenance_cfg)
             media = MediaRequest(Operation.REMUX_MP4, Fixture.AV_MKV)
             job = await api.submit(str(uuid4()), media)
+            await cleanup.enter_async_context(cancel_test_job(api, job.id))
             async with worker.transaction() as conn:
                 ref = await one(
                     conn, "SELECT dispatch_id FROM uvibe.attempts WHERE job_id=%s", job.id
@@ -577,19 +765,28 @@ def test_database_revokes_actual_ffmpeg(action: str, tmp_path: Path) -> None:
             running = asyncio.Event()
             changed = asyncio.Event()
             active_pid = None
+            renewal = None
 
             async def checkpoint() -> bool:
-                nonlocal active_pid
+                nonlocal active_pid, renewal
                 children = Path(f"/proc/self/task/{os.getpid()}/children").read_text().split()
                 for child in children:
+                    pid = int(child)
                     try:
-                        if Path(f"/proc/{child}/comm").read_text().strip() == "ffmpeg":
-                            active_pid = int(child)
-                            running.set()
-                            await changed.wait()
-                            break
-                    except FileNotFoundError:
+                        args = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+                        intended_child = (
+                            args[0] == os.fsencode(FFMPEG)
+                            and args[-3:] == [b"-fd", str(target).encode(), b"fd:"]
+                            and os.getpgid(pid) == pid
+                        )
+                    except FileNotFoundError, ProcessLookupError:
                         continue
+                    if intended_child:
+                        active_pid = pid
+                        running.set()
+                        await changed.wait()
+                        renewal = await worker.renew(owner)
+                        return renewal
                 return await worker.renew(owner)
 
             async def revoke() -> None:
@@ -598,44 +795,41 @@ def test_database_revokes_actual_ffmpeg(action: str, tmp_path: Path) -> None:
                     cancelled = await api.cancel(job.id)
                     assert cancelled and cancelled.state == State.CANCELLED
                 else:
-                    async with recovery.transaction() as conn:
-                        await conn.execute(
-                            "UPDATE uvibe.jobs SET next_check_at=now() WHERE id=%s", (job.id,)
-                        )
-                    coordinator = Maintenance(recovery, storage)
-                    assert await coordinator.recover_one()
+                    await recover_attempt(Maintenance(recovery, storage), owner.dispatch)
                 changed.set()
 
             with (
                 open_fixture(Fixture.AV_MKV) as source,
                 storage.output(owner.artifact_id) as target,
             ):
-                result, _ = await asyncio.gather(
-                    execute(
-                        FFMPEG,
-                        (
-                            "-nostdin",
-                            "-n",
-                            "-re",
-                            *input_options(source, Container.MKV),
-                            "-map",
-                            "0",
-                            "-c",
-                            "copy",
-                            "-f",
-                            "mp4",
-                            "-fd",
-                            str(target),
-                            "fd:",
-                        ),
-                        (source, target),
-                        checkpoint,
-                        time.monotonic() + 5,
-                        output_bytes=65536,
-                    ),
-                    revoke(),
-                )
-            assert result is None and active_pid is not None
+                async with asyncio.TaskGroup() as tasks:
+                    execution = tasks.create_task(
+                        execute(
+                            FFMPEG,
+                            (
+                                "-nostdin",
+                                "-n",
+                                "-re",
+                                *input_options(source, Container.MKV),
+                                "-map",
+                                "0",
+                                "-c",
+                                "copy",
+                                "-f",
+                                "mp4",
+                                "-fd",
+                                str(target),
+                                "fd:",
+                            ),
+                            (source, target),
+                            checkpoint,
+                            time.monotonic() + 5,
+                            output_bytes=65536,
+                        )
+                    )
+                    tasks.create_task(revoke())
+            assert renewal is False, f"{owner.dispatch}: checkpoint did not decline renewal"
+            assert execution.result() is None and active_pid is not None
             assert not Path(f"/proc/{active_pid}").exists()
             obsolete = PreparedResult(
                 Artifact(owner.artifact_id, 1, "0" * 64),
@@ -645,6 +839,5 @@ def test_database_revokes_actual_ffmpeg(action: str, tmp_path: Path) -> None:
             await worker.exited(owner)
             current = await api.get(job.id)
             assert current and current.artifact is None
-            await api.cancel(job.id)
 
     asyncio.run(run())
