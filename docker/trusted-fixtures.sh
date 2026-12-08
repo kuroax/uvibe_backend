@@ -2,7 +2,7 @@
 set -eu
 
 # Verify the executable pair, distribution build flags and every required capability.
-version=7.1.5-0+deb13u1
+version=7.1.6-0+deb13u1
 for tool in /usr/bin/ffmpeg /usr/bin/ffprobe; do
     "$tool" -version | sed -n '1p' | grep -F "version $version "
     "$tool" -buildconf 2>&1 | grep -xE ' +--enable-gpl'

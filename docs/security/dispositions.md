@@ -2,6 +2,31 @@
 
 The baseline review covers the local Linux ARM64 Compose deployment on Docker Desktop Engine 29.9.3, reviewed 2026-11-30 UTC. The exact image identities, process and startup assumptions, and distinctions between system and bundled native libraries are recorded in the pinned review and its inventories. The baseline uses Docker Scout v1.28.0 SARIF and SPDX plus an OSV-backed locked uv audit. Scout did not report an advisory database timestamp. Severity is Docker Scout's unless specified. Reopen on advisory, artifact, platform or exposure changes and before expanding the workload. No residual risk has owner approval. [Pinned runtime review](https://github.com/kuroax/uvibe_backend/blob/d8e169206f93fc98a1fe68d9589d9a1e953e7b7c/docs/security/2026-11-runtime-review.md), [Initial and final SARIF](evidence/scout-sarif.tar.gz), [SPDX inventories](evidence/arm64-spdx.tar.gz), [gosu binary analysis](evidence/gosu-binary.txt).
 
+## Debian Trixie OpenSSL and FFmpeg security refresh
+
+The signed `20261206T000000Z` snapshot supplied the revisions below. The installed package and linkage checks and Scout comparisons cover the Linux ARM64 and amd64 manifests from these OCI indexes. Maintenance uses the API artifact in the default Compose configuration. Runtime regression passed on native ARM64. The amd64 package checks ran under emulation. Native amd64 multimedia and Fetch confinement verification remains open because filter installation fails in the emulated environment.
+
+| Target | Verified OCI index |
+| --- | --- |
+| API Runtime and default Maintenance | `sha256:60d64c9a889a41d91810a8f671023e4e12f12ad7a0cc84998fd4feb66eb8cde5` |
+| Worker | `sha256:0e4dd7dd91bf7b3a56fce81352a408cb895fdb82abe3f450706ec4ea2285d304` |
+| Media Executor | `sha256:a418da06726b40e5826a8f50ba84d6262c287d8224b6044d6f5994a239bc331b` |
+| Fetch and Trusted Dialer | `sha256:dd918ce3db8156840f8efde77869818eecab1698572045a46216587e80b3c836` |
+| Synthetic yt-dlp evaluation | `sha256:7e93ee2cea1d49ad77556710a53fd9eaacecc13066fb5709a025238fbd931993` |
+| Test verification image | `sha256:80e5c0ceb08120c5f80ea64a26c104984eefa03edbce06a7c0a3594632453155` |
+
+| Finding | Scope and disposition |
+| --- | --- |
+| [DSA-6682-1](https://security-tracker.debian.org/tracker/DSA-6682-1) | **FIXED** for Debian system OpenSSL in these artifacts. `libssl3t64`, `openssl`, and `openssl-provider-legacy` are `3.5.10-1~deb13u1`. CPython `_ssl` loads the corrected shared library. The Psycopg wheel and PostgreSQL image retain their independent OpenSSL dispositions. |
+| [DSA-6684-1](https://security-tracker.debian.org/tracker/DSA-6684-1), including [CVE-2026-145314](https://security-tracker.debian.org/tracker/CVE-2026-145314) | **FIXED** for the Executor and verification artifacts. FFmpeg, FFprobe and the matching `libav*`, resampling, scaling and postprocessing libraries are installed from `7:7.1.6-0+deb13u1`. Debian identifies this revision as fixed for the MPEG decoder finding that Scout omitted. |
+| [CVE-2026-124851](https://security-tracker.debian.org/tracker/CVE-2026-124851) | **FIXED** remains supported in these artifacts. CPython `_zstd` loads Debian `libzstd1 1.5.7+dfsg-1+deb13u1`. The PostgreSQL disposition is recorded separately below. |
+| [CVE-2010-0928](https://security-tracker.debian.org/tracker/CVE-2010-0928) | **NOT AFFECTED** on the reviewed platforms. The residual Scout OpenSSL match describes OpenSSL 0.9.8i on a LEON3 FPGA implementation, outside the installed OpenSSL versions and platforms. |
+| [CVE-2026-30999](https://security-tracker.debian.org/tracker/CVE-2026-30999) | **UNDER INVESTIGATION** remains applicable to the FFmpeg-bearing artifacts. Debian still lists the patched Trixie revision as open and the published report describes 8.0.1. |
+| [CVE-2026-141595](https://security-tracker.debian.org/tracker/CVE-2026-141595), [CVE-2026-141596](https://security-tracker.debian.org/tracker/CVE-2026-141596) | **AFFECTED** at the library level for system Expat in the Executor and verification artifacts and for bundled Expat in CPython. The first requires XML DTD attribute processing. The second requires a callback that suspends entity CDATA parsing. The current application has no untrusted XML input path in Python. Native parser reachability remains **UNDER INVESTIGATION**. |
+| [CVE-2026-137081](https://security-tracker.debian.org/tracker/CVE-2026-137081) | **AFFECTED** at the library level for the installed `libflac14`. The leak requires reusing a FLAC encoder. Current conversion profiles emit MP3 or MP4. |
+
+System and bundled Expat, FLAC, Speex, the Psycopg wheel, PostgreSQL, and static verification helpers require their separate dispositions. The older sections retain the context of the original artifacts and configurations.
+
 ## PostgreSQL image — Go standard library in gosu
 
 All rows below concern the statically linked `/usr/local/bin/gosu` 1.20, built with Go 1.24.6 and `CGO_ENABLED=0`. The official entrypoint invokes it as root to switch to the `postgres` account and re-exec the entrypoint. That occurs on empty-volume initialization and subsequent root-entrypoint startups. The Go process is replaced by exec before the database processes SQL or client traffic. The tagged gosu source resolves local users and groups, switches credentials, resolves the command and invokes exec. It starts no Go HTTP, TLS or application protocol service. [Official entrypoint](https://github.com/docker-library/postgres/blob/31f4af9d429410ba4ad1f6e394daecd9ae7edfa7/18/trixie/docker-entrypoint.sh), [gosu 1.20 source](https://github.com/tianon/gosu/tree/1.20).

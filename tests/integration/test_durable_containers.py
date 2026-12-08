@@ -634,7 +634,7 @@ def test_trusted_multimedia_profiles(project: Project) -> None:
         "! dpkg-query -W ffmpeg libavcodec61 2>/dev/null",
     )
     assert project.compose("exec", "-T", "media-executor", "dpkg-query", "-W", "ffmpeg") == (
-        "ffmpeg\t7:7.1.5-0+deb13u1"
+        "ffmpeg\t7:7.1.6-0+deb13u1"
     )
     cases = (
         ("extract-mp3", "av-mp4", "mp4", "audio/mpeg"),

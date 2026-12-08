@@ -27,21 +27,26 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 # Signed Debian snapshots freeze package updates and the native dependency closure.
 # Snapshot Valid-Until must be disabled for historical indexes. Signatures remain required.
-RUN rm /etc/apt/sources.list.d/debian.sources \
+RUN snapshot=20261206T000000Z \
+    && snapshot_options='check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg' \
+    && openssl_version=3.5.10-1~deb13u1 \
+    && rm /etc/apt/sources.list.d/debian.sources \
     && printf '%s\n' \
-       'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261129T000000Z/ trixie main' \
-       'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261129T000000Z/ trixie-updates main' \
-       'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20261129T000000Z/ trixie-security main' \
+       "deb [$snapshot_options] https://snapshot.debian.org/archive/debian/$snapshot/ trixie main" \
+       "deb [$snapshot_options] https://snapshot.debian.org/archive/debian/$snapshot/ trixie-updates main" \
+       "deb [$snapshot_options] https://snapshot.debian.org/archive/debian-security/$snapshot/ trixie-security main" \
        > /etc/apt/sources.list.d/trixie-snapshot.list \
-    && apt-get update -o Acquire::Retries=2 -o Acquire::https::Timeout=30 \
-    && apt-get install -y --no-install-recommends libzstd1=1.5.7+dfsg-1+deb13u1 \
+    && apt-get update -o APT::Update::Error-Mode=any -o Acquire::Retries=2 -o Acquire::https::Timeout=30 \
+    && apt-get install -y --no-install-recommends \
+       libssl3t64="$openssl_version" openssl="$openssl_version" openssl-provider-legacy="$openssl_version" \
+       libzstd1=1.5.7+dfsg-1+deb13u1 \
     && rm -rf /var/lib/apt/lists/* \
     && python -m pip uninstall --yes pip \
     && rm -rf /usr/local/lib/python3.14/ensurepip
 
 FROM runtime-base AS multimedia-native
-RUN apt-get update -o Acquire::Retries=2 -o Acquire::https::Timeout=30 \
-    && apt-get install -y --no-install-recommends ffmpeg=7:7.1.5-0+deb13u1 libseccomp2 \
+RUN apt-get update -o APT::Update::Error-Mode=any -o Acquire::Retries=2 -o Acquire::https::Timeout=30 \
+    && apt-get install -y --no-install-recommends ffmpeg=7:7.1.6-0+deb13u1 libseccomp2 \
     && rm -rf /var/lib/apt/lists/*
 FROM multimedia-native AS trusted-fixtures
 RUN --mount=type=bind,source=docker/trusted-fixtures.sh,target=/trusted-fixtures.sh \
@@ -74,7 +79,7 @@ USER 10001:10001
 CMD ["/app/.venv/bin/python", "-m", "uvibe.bootstrap.worker"]
 
 FROM runtime-base AS fetch
-RUN apt-get update -o Acquire::Retries=2 -o Acquire::https::Timeout=30 \
+RUN apt-get update -o APT::Update::Error-Mode=any -o Acquire::Retries=2 -o Acquire::https::Timeout=30 \
     && apt-get install -y --no-install-recommends libseccomp2 \
     && rm -rf /var/lib/apt/lists/*
 ENV PYTHONPATH=/app/src:/app/fetch-libs
