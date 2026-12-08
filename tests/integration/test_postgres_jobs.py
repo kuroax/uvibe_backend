@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+from psycopg.rows import DictRow
 from pydantic import SecretStr
 
 from uvibe.bootstrap.runtime import job_store
@@ -41,7 +42,7 @@ from uvibe.infrastructure.multimedia.ffmpeg import (
     input_options,
 )
 from uvibe.infrastructure.multimedia.fixtures import open_fixture
-from uvibe.infrastructure.queue import Queue
+from uvibe.infrastructure.queue import QUEUE, Queue
 
 pytestmark = pytest.mark.skipif(
     os.getenv("UVIBE_DB_TESTS") != "1", reason="requires disposable PostgreSQL and runtime roles"
@@ -338,6 +339,142 @@ def test_recovery_fences_cancel_retry_and_publication() -> None:
                 await saturated.submit(str(uuid4()), 1)
 
     asyncio.run(run())
+
+
+def test_queue_reconciliation_replays_after_committed_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class InterruptedReconciliation(Exception):
+        pass
+
+    async def run() -> None:
+        api_cfg, worker_cfg, maintenance_cfg = map(settings, ("api", "worker", "maintenance"))
+        storage = PrivateStorage(api_cfg.storage_root)
+        storage.initialize()
+        queue = Queue()
+        async with (
+            database(api_cfg, "uvibe_api") as api_pool,
+            database(worker_cfg, "uvibe_worker") as worker_pool,
+            database(maintenance_cfg, "uvibe_maintenance") as maintenance_pool,
+            queue.app.open_async(pool=maintenance_pool),
+            await psycopg.AsyncConnection.connect(
+                conninfo(maintenance_cfg, "uvibe_maintenance"), autocommit=True
+            ) as read,
+        ):
+            api = job_store(api_pool, queue, api_cfg)
+            worker = job_store(worker_pool, queue, worker_cfg)
+            recovery = job_store(maintenance_pool, queue, maintenance_cfg)
+            coordinator = Maintenance(recovery, storage)
+            job = await api.submit(str(uuid4()), 1)
+            initial = await one(
+                read, "SELECT dispatch_id FROM uvibe.attempts WHERE job_id = %s", job.id
+            )
+            assert initial is not None
+            dispatch_id = initial["dispatch_id"]
+            async with worker.transaction() as conn:
+                registered = await one(conn, "SELECT procrastinate_register_worker_v1() AS id")
+                assert registered is not None
+                worker_id = registered["id"]
+                # Pick this dispatch ahead of ordinary work in the shared integration database.
+                await conn.execute(
+                    "UPDATE procrastinate_jobs SET priority = 1 WHERE id = %s", (dispatch_id,)
+                )
+                fetched = await one(
+                    conn,
+                    "SELECT id FROM procrastinate_fetch_job_v2(ARRAY[%s]::varchar[], %s)",
+                    QUEUE,
+                    worker_id,
+                )
+                assert fetched == {"id": dispatch_id}
+            old = await worker.claim(Dispatch(job.id, 1, dispatch_id), uuid4())
+            assert old is not None
+            async with worker.transaction() as conn:
+                # A reaped queue worker leaves its dispatch doing with no worker heartbeat.
+                await conn.execute("SELECT procrastinate_unregister_worker_v1(%s)", (worker_id,))
+            observed = await queue.observe(read, dispatch_id)
+            assert observed.phase == "executing" and observed.stalled
+
+            async with recovery.transaction() as conn:
+                await conn.execute(
+                    "UPDATE uvibe.jobs SET next_check_at = TIMESTAMPTZ '2000-01-01 UTC' "
+                    "WHERE id = %s",
+                    (job.id,),
+                )
+            assert await coordinator.recover_one()
+            async with recovery.transaction() as conn:
+                # Make the pending marker first even when prior tests left due candidates.
+                await conn.execute(
+                    "UPDATE uvibe.attempts SET reconcile_at = TIMESTAMPTZ '2000-01-01 UTC' "
+                    "WHERE dispatch_id = %s AND reconcile_at IS NOT NULL",
+                    (dispatch_id,),
+                )
+
+            async def snapshot() -> DictRow:
+                row = await one(
+                    read,
+                    """
+                    SELECT to_jsonb(j) AS job,
+                           ARRAY(SELECT to_jsonb(a) FROM uvibe.attempts a WHERE a.job_id = j.id
+                                 ORDER BY a.generation) AS attempts,
+                           ARRAY(SELECT to_jsonb(q) FROM procrastinate_jobs q
+                                 WHERE q.args->>'job_id' = j.id::text ORDER BY q.id) AS dispatches,
+                           ARRAY(SELECT to_jsonb(a) FROM uvibe.artifacts a WHERE a.job_id = j.id
+                                 ORDER BY a.id) AS artifacts
+                    FROM uvibe.jobs j WHERE j.id = %s
+                    """,
+                    job.id,
+                )
+                assert row is not None
+                return row
+
+            before = await snapshot()
+            obsolete, successor = before["attempts"]
+            doing, pending = before["dispatches"]
+            assert before["job"]["state"] == State.QUEUED and before["job"]["generation"] == 2
+            assert obsolete["dispatch_id"] == doing["id"] == dispatch_id
+            assert obsolete["outcome"] == "superseded" and obsolete["reconcile_at"] is not None
+            assert obsolete["failure"] == Failure.STALLED
+            assert doing["status"] == "doing" and doing["worker_id"] is None
+            assert successor["generation"] == 2 and successor["outcome"] is None
+            assert successor["token"] is None and successor["reconcile_at"] is None
+            assert obsolete["reserved"] and successor["reserved"] and before["artifacts"] == []
+            assert successor["dispatch_id"] == pending["id"] != dispatch_id
+            assert pending["status"] == "todo"
+
+            schedule_queue = coordinator.schedule_queue
+
+            async def interrupt(
+                conn: psycopg.AsyncConnection[object], queue_id: int, delay: int | None
+            ) -> None:
+                assert queue_id == dispatch_id and delay is None
+                await schedule_queue(conn, queue_id, delay)
+                assert await one(
+                    conn, "SELECT reconcile_at FROM uvibe.attempts WHERE dispatch_id = %s", queue_id
+                ) == {"reconcile_at": None}
+                assert await one(
+                    read,
+                    "SELECT status::text AS status FROM procrastinate_jobs WHERE id = %s",
+                    queue_id,
+                ) == {"status": "failed"}
+                raise InterruptedReconciliation
+
+            with monkeypatch.context() as patch, pytest.raises(InterruptedReconciliation):
+                patch.setattr(coordinator, "schedule_queue", interrupt)
+                await coordinator.reconcile_queue_one()
+
+            interrupted = await snapshot()
+            failed, _ = interrupted["dispatches"]
+            assert failed["id"] == dispatch_id and failed["status"] == "failed"
+            assert interrupted == before | {"dispatches": [failed, pending]}
+
+            assert await coordinator.reconcile_queue_one()
+            assert not await worker.renew(old)
+            # A NULL marker excludes this attempt from selection even if other attempts are due.
+            assert await snapshot() == interrupted | {
+                "attempts": [obsolete | {"reconcile_at": None}, successor]
+            }
+
+    asyncio.run(asyncio.wait_for(run(), timeout=30))
 
 
 @pytest.mark.parametrize("action", ["cancel", "recover", "database_checkpoint_timeout"])
