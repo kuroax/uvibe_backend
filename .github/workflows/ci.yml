@@ -35,6 +35,10 @@ jobs:
           PYTHONPATH=. uv run --locked lint-imports
       - name: Run tests
         run: uv run --locked pytest
+      - name: Run offline acquisition pilot tests
+        env:
+          PYTHONPATH: docker/youtube_pilot
+        run: uv run --locked pytest docker/youtube_pilot
       - name: Audit locked Python dependencies
         run: uv audit --locked
       - name: Build package and check evaluation source exclusion

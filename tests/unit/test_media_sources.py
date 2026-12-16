@@ -285,6 +285,21 @@ def test_youtube_forms_share_one_offline_identity(url: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "query",
+    [
+        "v=mwC_neW0v-c&list=PL7jzOyEOhW7BhSr3ZLC_LRhY60m1unHhg&index=27",
+        "index=27&v=mwC_neW0v-c&list=PL7jzOyEOhW7BhSr3ZLC_LRhY60m1unHhg",
+        "v=mwC_neW0v-c&list=PL7jzOyEOhW7BhSr3ZLC_LRhY60m1unHhg",
+        "v=mwC_neW0v-c&index=27",
+    ],
+)
+def test_youtube_watch_discards_playback_context(query: str) -> None:
+    identity = validate_youtube_source(f"https://www.youtube.com/watch?{query}")
+    assert identity.video_id == "mwC_neW0v-c"
+    assert identity.canonical_url == "https://www.youtube.com/watch?v=mwC_neW0v-c"
+
+
+@pytest.mark.parametrize(
     "url",
     [
         "https://vimeo.com/12345678901",
@@ -301,7 +316,14 @@ def test_youtube_forms_share_one_offline_identity(url: str) -> None:
         "https://youtube.com/watch?",
         "https://youtube.com/watch?V=AbC_12-DeFA",
         "https://youtube.com/watch?v=AbC_12-DeFA&v=AbC_12-DeFA",
-        "https://youtube.com/watch?v=AbC_12-DeFA&list=PLx",
+        "https://youtube.com/watch?list=PLx&index=27",
+        "https://youtube.com/watch?v=AbC_12-DeFA&list=",
+        "https://youtube.com/watch?v=AbC_12-DeFA&list=PLx&list=PLx",
+        "https://youtube.com/watch?v=AbC_12-DeFA&list=%50Lx",
+        "https://youtube.com/watch?v=AbC_12-DeFA&index=1&index=2",
+        "https://youtube.com/watch?v=AbC_12-DeFA&index=-2",
+        "https://youtube.com/watch?v=AbC_12-DeFA&index=%32",
+        "https://youtube.com/watch?v=AbC_12-DeFA&redirect=example.com",
         "https://youtube.com/watch?v=AbC_12-DeFA;list=PLx",
         "https://youtube.com/watch?v=AbC_12-DeFA&",
         "https://youtube.com/watch?v=AbC_12-DeF",

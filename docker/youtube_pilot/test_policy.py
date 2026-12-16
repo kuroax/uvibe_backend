@@ -1,0 +1,165 @@
+import json
+from urllib.parse import urlencode
+
+import pytest
+from policy import (
+    MAX_FORMATS,
+    VIDEO,
+    WEB_HOST,
+    Denied,
+    PilotPolicy,
+    PlayerResponseCode,
+    PlayerResponseDenied,
+)
+
+CDN = "rr2---sn-example.googlevideo.com"
+PLAYER = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+FIELDS = {"id": "opaque", "itag": "251", "clen": "120", "sparams": "id,itag,clen", "n": "short"}
+
+
+def address(host: str = CDN, **changes: str) -> str:
+    return f"https://{host}/videoplayback?{urlencode(FIELDS | changes)}"
+
+
+def audio_format(host: str = CDN, **changes: object) -> dict[str, object]:
+    return {
+        "mimeType": 'audio/webm; codecs="opus"',
+        "signatureCipher": urlencode({"url": address(host), "s": "encrypted", "sp": "sig"}),
+        "contentLength": "120",
+        "itag": 251,
+    } | changes
+
+
+def player(**changes: object) -> bytes:
+    payload = {
+        "videoDetails": {"videoId": VIDEO.video_id, "isLiveContent": False},
+        "playabilityStatus": {"status": "OK"},
+        "streamingData": {"adaptiveFormats": [audio_format()]},
+    }
+    return json.dumps(payload | changes).encode()
+
+
+def test_only_expected_video_may_request_player_metadata() -> None:
+    policy = PilotPolicy()
+    policy.authorize("POST", PLAYER, json.dumps({"videoId": VIDEO.video_id}).encode())
+    with pytest.raises(Denied):
+        policy.authorize("POST", PLAYER, b'{"videoId":"other"}')
+    with pytest.raises(Denied):
+        policy.authorize("GET", VIDEO.canonical_url + "&v=other", b"")
+    with pytest.raises(Denied):
+        policy.authorize("GET", "https://127.0.0.1/", b"")
+
+
+def test_cdn_request_requires_matching_provider_resource_and_range() -> None:
+    policy = PilotPolicy()
+    with pytest.raises(Denied):
+        policy.authorize("GET", address(n="solved", sig="signature"), b"")
+    policy.observe_player(player())
+    for url in (address(id="different", sig="signature"), address(sig="signature", foo="extra")):
+        with pytest.raises(Denied):
+            policy.authorize("GET", url, b"")
+    with pytest.raises(Denied):
+        policy.authorize("GET", address(sig="signature"), b"", "bytes=0-120")
+    permitted = policy.authorize("GET", address(n="solved", sig="signature"), b"", "bytes=0-119")
+    assert permitted is not None and permitted.byte_count == 120
+    with pytest.raises(Denied):
+        policy.authorize("GET", address(n="different", sig="signature"), b"")
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    (
+        (b"", PlayerResponseCode.MALFORMED_JSON),
+        (b"{", PlayerResponseCode.MALFORMED_JSON),
+        (b'{"playabilityStatus":{"status":NaN}}', PlayerResponseCode.MALFORMED_JSON),
+        (b'{"playabilityStatus":{},"playabilityStatus":{}}', PlayerResponseCode.INVALID_RESPONSE),
+        (b"[]", PlayerResponseCode.INVALID_RESPONSE),
+        (b"{}", PlayerResponseCode.MISSING_STATUS),
+        (player(playabilityStatus={}), PlayerResponseCode.MISSING_STATUS),
+        (player(playabilityStatus=None), PlayerResponseCode.INVALID_STATUS_TYPE),
+        (player(playabilityStatus={"status": 401}), PlayerResponseCode.INVALID_STATUS_TYPE),
+        (
+            player(playabilityStatus={"status": "https://example.test/private-token"}),
+            PlayerResponseCode.UNKNOWN_STATUS,
+        ),
+        (player(playabilityStatus={"status": "LOGIN_REQUIRED"}), PlayerResponseCode.LOGIN_REQUIRED),
+        (player(playabilityStatus={"status": "ERROR"}), PlayerResponseCode.PROVIDER_ERROR),
+        (
+            player(playabilityStatus={"status": "LIVE_STREAM_OFFLINE"}),
+            PlayerResponseCode.PROVIDER_OFFLINE,
+        ),
+    ),
+    ids=(
+        "empty",
+        "syntax",
+        "nonstandard-json",
+        "duplicate-key",
+        "non-object",
+        "missing-container",
+        "missing-status",
+        "wrong-container-type",
+        "wrong-status-type",
+        "unknown-private-value",
+        "explicit-provider-denial",
+        "provider-error",
+        "offline",
+    ),
+)
+def test_rejected_player_response_revokes_existing_grants(
+    body: bytes, code: PlayerResponseCode
+) -> None:
+    policy = PilotPolicy()
+    policy.observe_player(player())
+    resource_url = address(n="solved", sig="signature")
+    assert policy.authorize("GET", resource_url, b"") is not None
+    with pytest.raises(PlayerResponseDenied) as rejected:
+        policy.observe_player(body)
+    assert rejected.value.code is code
+    assert str(rejected.value) == code.value
+    assert policy.closed and not policy.resources and policy.selected is None
+    assert not policy.permits_host(WEB_HOST)
+    assert not policy.permits_host(CDN)
+    with pytest.raises(Denied, match="attempt closed"):
+        policy.authorize("GET", resource_url, b"")
+    with pytest.raises(Denied, match="attempt closed"):
+        policy.authorize("GET", VIDEO.canonical_url, b"")
+    with pytest.raises(PlayerResponseDenied, match="attempt_closed"):
+        policy.observe_player(player())
+
+
+@pytest.mark.parametrize("invalid_entry", (None, audio_format(contentLength=-1), {"mimeType": 7}))
+def test_partly_invalid_format_list_publishes_no_grants(invalid_entry: object) -> None:
+    policy = PilotPolicy()
+    body = player(streamingData={"adaptiveFormats": [audio_format(), invalid_entry]})
+    with pytest.raises(PlayerResponseDenied, match="invalid_player_formats"):
+        policy.observe_player(body)
+    assert policy.closed and not policy.resources
+    with pytest.raises(Denied, match="attempt closed"):
+        policy.authorize("GET", address(n="solved", sig="signature"), b"")
+
+
+def test_oversized_format_list_is_rejected_instead_of_truncated() -> None:
+    policy = PilotPolicy()
+    formats = [audio_format()] * MAX_FORMATS + [None]
+    with pytest.raises(PlayerResponseDenied, match="invalid_player_formats"):
+        policy.observe_player(player(streamingData={"adaptiveFormats": formats}))
+    assert policy.closed and not policy.resources
+
+
+def test_completely_valid_player_response_publishes_all_eligible_grants() -> None:
+    alternative = "rr2---sn-alternative.googlevideo.com"
+    formats = [audio_format(), {"mimeType": "video/webm"}, audio_format(alternative)]
+    policy = PilotPolicy()
+    result = policy.observe_player(player(streamingData={"adaptiveFormats": formats}))
+    assert result is PlayerResponseCode.OK
+    assert tuple(resource.host for resource in policy.resources) == (CDN, alternative)
+    assert policy.authorize("GET", address(alternative, sig="signature"), b"") is not None
+
+
+def test_live_player_response_never_authorizes_media() -> None:
+    policy = PilotPolicy()
+    with pytest.raises(PlayerResponseDenied, match="invalid_player_video"):
+        policy.observe_player(
+            player(videoDetails={"videoId": VIDEO.video_id, "isLiveContent": True})
+        )
+    assert not policy.permits_host(CDN)

@@ -46,7 +46,7 @@ Submission returns `202` and a `Location` header. Reuse the same idempotency key
 | `remux-mp4` | `av-mkv` | MP4 with the source H.264 and AAC streams copied |
 | `transcode-mp4` | `av-mkv` | MP4 with H.264 and AAC encoded from the fixture |
 
-`video-mp4` is a video-only fixture for verifying the unsupported-media outcome. Requests with unknown profiles or fixtures, extra arguments, paths or URLs receive `422`. An accepted job can fail with `unsupported_media` if its known fixture and profile are incompatible. Use the result URL to download the verified artifact. Artifacts are limited to 64 KiB.
+`video-mp4` is a video-only fixture for verifying the unsupported-media outcome. Requests with unknown profiles or fixtures, extra arguments, or invalid source URLs receive `422`. A valid YouTube URL submitted with `extract-mp3` receives `503 YouTube acquisition unavailable` before job admission. An accepted job can fail with `unsupported_media` if its known fixture and profile are incompatible. Use the result URL to download the verified artifact. Artifacts are limited to 64 KiB.
 
 For an existing stack, stop the old API, Worker and Maintenance before applying the migration and starting the newly built images. Keep the database and artifact volumes. To inspect native tool provenance in the local executor image, run
 

@@ -1,0 +1,282 @@
+"""Request policy for the disposable, single-video acquisition pilot."""
+
+import json
+import re
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any, Never
+from urllib.parse import parse_qsl
+
+from uvibe.features.media_sources.urls import InvalidSourceURL, validate_source_url
+from uvibe.features.media_sources.youtube import YouTubeVideo
+
+VIDEO = YouTubeVideo("mwC_neW0v-c")
+WEB_HOST = "www.youtube.com"
+MAX_AUDIO_BYTES = 32 * 1024**2
+MAX_METADATA_BYTES = 4 * 1024**2
+MAX_REQUESTS = 24
+MAX_FORMATS = 64
+_CDN = re.compile(r"rr?[0-9]{1,4}---sn-[a-z0-9-]{1,63}\.googlevideo\.com")
+_PLAYER_JS = re.compile(
+    r"/s/player/[a-fA-F0-9]{8,16}/(?:[a-zA-Z0-9_.-]+/){1,6}"
+    r"(?:base|tv-player-ias|tv-player-es6)\.js"
+)
+_TOKEN = re.compile(r"[a-zA-Z0-9_.-]{1,1024}")
+_RANGE = re.compile(r"bytes=(\d{1,9})-(\d{0,9})")
+
+
+class Denied(ValueError):
+    """The request, response, or media descriptor is outside the pilot grant."""
+
+
+class PlayerResponseCode(StrEnum):
+    OK = "playback_ok"
+    CLOSED = "attempt_closed"
+    RESPONSE_LIMIT = "player_response_byte_limit"
+    MALFORMED_JSON = "malformed_player_json"
+    INVALID_RESPONSE = "invalid_player_response"
+    MISSING_STATUS = "missing_playback_status"
+    INVALID_STATUS_TYPE = "invalid_playback_status_type"
+    UNKNOWN_STATUS = "unknown_playback_status"
+    PROVIDER_ERROR = "provider_error"
+    PROVIDER_OFFLINE = "provider_offline"
+    AGE_CHECK_REQUIRED = "provider_denial_age_check_required"
+    CONTENT_CHECK_REQUIRED = "provider_denial_content_check_required"
+    LOGIN_REQUIRED = "provider_denial_login_required"
+    UNPLAYABLE = "provider_denial_unplayable"
+    INVALID_VIDEO = "invalid_player_video"
+    INVALID_FORMATS = "invalid_player_formats"
+
+
+_PLAYBACK_FAILURES = {
+    "AGE_CHECK_REQUIRED": PlayerResponseCode.AGE_CHECK_REQUIRED,
+    "CONTENT_CHECK_REQUIRED": PlayerResponseCode.CONTENT_CHECK_REQUIRED,
+    "ERROR": PlayerResponseCode.PROVIDER_ERROR,
+    "LIVE_STREAM_OFFLINE": PlayerResponseCode.PROVIDER_OFFLINE,
+    "LOGIN_REQUIRED": PlayerResponseCode.LOGIN_REQUIRED,
+    "UNPLAYABLE": PlayerResponseCode.UNPLAYABLE,
+}
+
+
+class PlayerResponseDenied(Denied):
+    def __init__(self, code: PlayerResponseCode) -> None:
+        self.code = code
+        super().__init__(code.value)
+
+
+def _fields(query: str | None) -> dict[str, str]:
+    if query is None:
+        return {}
+    pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, max_num_fields=64)
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise Denied("duplicate query field")
+    return fields
+
+
+def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise Denied("duplicate JSON field")
+    return result
+
+
+def _reject_constant(_: str) -> Never:
+    raise ValueError("invalid JSON constant")
+
+
+def _json(data: bytes) -> dict[str, Any]:
+    value = json.loads(data, object_pairs_hook=_object, parse_constant=_reject_constant)
+    if not isinstance(value, dict):
+        raise Denied("expected a JSON object")
+    return value
+
+
+@dataclass(frozen=True)
+class AudioResource:
+    host: str
+    byte_count: int
+    fields: dict[str, str] = field(repr=False)
+    signature: str | None = None
+
+    def permits(self, fields: dict[str, str], requested_range: str) -> bool:
+        mutable = ({"n"} if "n" in self.fields else set()) | (
+            {self.signature} if self.signature else set()
+        )
+        if (
+            set(fields) != set(self.fields) | mutable
+            or any(not _TOKEN.fullmatch(fields[key]) for key in mutable)
+            or any(fields[key] != value for key, value in self.fields.items() if key not in mutable)
+        ):
+            return False
+        if not requested_range:
+            return True
+        match = _RANGE.fullmatch(requested_range)
+        if match is None:
+            return False
+        first, last = match.groups()
+        return int(first) <= (int(last) if last else self.byte_count - 1) < self.byte_count
+
+
+def _resource(entry: dict[str, Any]) -> AudioResource:
+    url = entry.get("url")
+    signature = None
+    if url is None:
+        encoded_cipher = entry["signatureCipher"]
+        if not isinstance(encoded_cipher, str):
+            raise Denied("invalid signature descriptor")
+        cipher = _fields(encoded_cipher)
+        url = cipher["url"]
+        signature = cipher.get("sp", "signature")
+        if signature not in ("sig", "signature") or not _TOKEN.fullmatch(cipher["s"]):
+            raise Denied("invalid signature descriptor")
+    candidate = validate_source_url(url)
+    fields = _fields(candidate.query)
+    raw_size = entry["contentLength"]
+    if type(raw_size) is not int and (
+        not isinstance(raw_size, str) or not re.fullmatch(r"[0-9]{1,8}", raw_size)
+    ):
+        raise Denied("invalid audio byte count")
+    size = int(raw_size)
+    raw_itag = entry["itag"]
+    if type(raw_itag) is not int and not isinstance(raw_itag, str):
+        raise Denied("invalid audio format identifier")
+    itag = str(raw_itag)
+    if (
+        not _CDN.fullmatch(candidate.hostname)
+        or candidate.path != "/videoplayback"
+        or not fields.get("id")
+        or not fields.get("sparams")
+        or not (signature or fields.get("sig") or fields.get("signature"))
+        or not re.fullmatch(r"[0-9]{1,9}", itag)
+        or fields.get("itag") != itag
+        or fields.get("clen") != str(size)
+        or not 0 < size <= MAX_AUDIO_BYTES
+        or (signature and signature in fields)
+    ):
+        raise Denied("invalid audio resource")
+    return AudioResource(candidate.hostname, size, fields, signature)
+
+
+def _validated_resources(body: bytes) -> tuple[AudioResource, ...]:
+    if len(body) > MAX_METADATA_BYTES:
+        raise PlayerResponseDenied(PlayerResponseCode.RESPONSE_LIMIT)
+    try:
+        response = _json(body)
+    except Denied:
+        raise PlayerResponseDenied(PlayerResponseCode.INVALID_RESPONSE) from None
+    except ValueError, RecursionError:
+        raise PlayerResponseDenied(PlayerResponseCode.MALFORMED_JSON) from None
+    if "playabilityStatus" not in response:
+        raise PlayerResponseDenied(PlayerResponseCode.MISSING_STATUS)
+    playability = response["playabilityStatus"]
+    if not isinstance(playability, dict):
+        raise PlayerResponseDenied(PlayerResponseCode.INVALID_STATUS_TYPE)
+    if "status" not in playability:
+        raise PlayerResponseDenied(PlayerResponseCode.MISSING_STATUS)
+    status = playability["status"]
+    if not isinstance(status, str):
+        raise PlayerResponseDenied(PlayerResponseCode.INVALID_STATUS_TYPE)
+    if status != "OK":
+        raise PlayerResponseDenied(
+            _PLAYBACK_FAILURES.get(status, PlayerResponseCode.UNKNOWN_STATUS)
+        )
+
+    details = response.get("videoDetails")
+    if (
+        not isinstance(details, dict)
+        or details.get("videoId") != VIDEO.video_id
+        or details.get("isLiveContent") is not False
+    ):
+        raise PlayerResponseDenied(PlayerResponseCode.INVALID_VIDEO)
+    streaming = response.get("streamingData", {})
+    formats = streaming.get("adaptiveFormats", []) if isinstance(streaming, dict) else None
+    if not isinstance(formats, list) or len(formats) > MAX_FORMATS:
+        raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS)
+    resources = []
+    for entry in formats:
+        mime_type = entry.get("mimeType") if isinstance(entry, dict) else None
+        if not isinstance(mime_type, str) or not mime_type:
+            raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS)
+        if mime_type == 'audio/webm; codecs="opus"':
+            try:
+                resources.append(_resource(entry))
+            except KeyError, TypeError, ValueError:
+                raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS) from None
+    return tuple(resources)
+
+
+class PilotPolicy:
+    def __init__(self) -> None:
+        self.resources: tuple[AudioResource, ...] = ()
+        self.selected: tuple[str, dict[str, str]] | None = None
+        self.requests = 0
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+        self.resources = ()
+        self.selected = None
+
+    def permits_host(self, host: str) -> bool:
+        return not self.closed and (
+            host == WEB_HOST or any(resource.host == host for resource in self.resources)
+        )
+
+    def authorize(
+        self, method: str, url: str, body: bytes, requested_range: str = ""
+    ) -> AudioResource | None:
+        if self.closed:
+            raise Denied("attempt closed")
+        self.requests += 1
+        try:
+            candidate = validate_source_url(url)
+        except InvalidSourceURL:
+            raise Denied("invalid request URL") from None
+        if self.requests > MAX_REQUESTS or not self.permits_host(candidate.hostname):
+            raise Denied("request scope exhausted")
+        fields = _fields(candidate.query)
+        if candidate.hostname == WEB_HOST:
+            if requested_range:
+                raise Denied("range on metadata request")
+            if method == "GET" and not body:
+                if (
+                    candidate.path == "/watch"
+                    and fields.get("v") == VIDEO.video_id
+                    and (fields.keys() <= {"v", "bpctr", "has_verified", "pp"})
+                ):
+                    return None
+                if candidate.query is None and (
+                    candidate.path in {"/", "/iframe_api", "/tv"}
+                    or _PLAYER_JS.fullmatch(candidate.path)
+                ):
+                    return None
+            if (
+                method == "POST"
+                and candidate.path == "/youtubei/v1/player"
+                and fields.keys() <= {"key", "prettyPrint"}
+                and 0 < len(body) <= 16 * 1024
+                and _json(body).get("videoId") == VIDEO.video_id
+            ):
+                return None
+        if method == "GET" and candidate.path == "/videoplayback" and not body:
+            key = (candidate.hostname, fields)
+            if self.selected is None or self.selected == key:
+                for resource in self.resources:
+                    if resource.host == candidate.hostname and resource.permits(
+                        fields, requested_range
+                    ):
+                        self.selected = key
+                        return resource
+        raise Denied("request outside pilot scope")
+
+    def observe_player(self, body: bytes) -> PlayerResponseCode:
+        if self.closed:
+            raise PlayerResponseDenied(PlayerResponseCode.CLOSED)
+        try:
+            resources = _validated_resources(body)
+        except PlayerResponseDenied:
+            self.close()
+            raise
+        self.resources += resources
+        return PlayerResponseCode.OK

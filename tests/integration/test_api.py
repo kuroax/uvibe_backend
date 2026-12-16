@@ -1,6 +1,8 @@
 from contextlib import closing
 from importlib.metadata import version
 from typing import Literal
+from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,6 +10,59 @@ from pydantic import SecretStr, ValidationError
 
 from uvibe.bootstrap.api import create_app
 from uvibe.config import Settings
+from uvibe.features.conversions.presentation import SubmitYouTubeConversion
+
+YOUTUBE_URL = (
+    "https://www.youtube.com/watch?v=mwC_neW0v-c&list=PL7jzOyEOhW7BhSr3ZLC_LRhY60m1unHhg&index=27"
+)
+
+
+@pytest.mark.parametrize(
+    ("fields", "status", "detail"),
+    [
+        (
+            {"url": YOUTUBE_URL},
+            503,
+            "YouTube acquisition unavailable",
+        ),
+        (
+            {"url": "https://www.youtube.com/watch?v=mwC_neW0v-c&v=AbC_12-DeFA"},
+            422,
+            "Invalid request",
+        ),
+        ({"url": YOUTUBE_URL, "fixture": "av-mp4"}, 422, "Invalid request"),
+        (
+            {"url": "https://user:query-secret@www.youtube.com/watch?v=mwC_neW0v-c"},
+            422,
+            "Invalid request",
+        ),
+    ],
+)
+def test_youtube_submission_stops_before_job_admission(
+    fields: dict[str, str], status: int, detail: str
+) -> None:
+    app = create_app(
+        Settings(environment="local", trusted_jobs=True, database_password=SecretStr("unused"))
+    )
+    app.state.jobs = jobs = Mock()
+
+    with closing(TestClient(app)) as client:
+        response = client.post(
+            "/conversions",
+            headers={"Idempotency-Key": str(uuid4())},
+            json={"operation": "extract-mp3", **fields},
+        )
+
+    assert response.status_code == status
+    assert response.json() == {"detail": detail}
+    assert "Location" not in response.headers
+    jobs.submit.assert_not_called()
+
+
+def test_youtube_submission_repr_excludes_url() -> None:
+    body = SubmitYouTubeConversion(operation="extract-mp3", url=YOUTUBE_URL)
+    assert body.url == "https://www.youtube.com/watch?v=mwC_neW0v-c"
+    assert "mwC_neW0v-c" not in repr(body)
 
 
 def test_local_openapi_describes_the_installed_app(monkeypatch: pytest.MonkeyPatch) -> None:

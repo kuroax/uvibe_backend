@@ -100,6 +100,28 @@ COPY tests/fixtures/yt_dlp_provider.py tests/fixtures/yt_dlp_evaluation.py /app/
 ENV PYTHONPATH=/app/src:/app/fetch-libs:/app/yt-dlp-libs
 CMD ["/usr/local/bin/python", "-m", "tests.fixtures.yt_dlp_provider"]
 
+FROM denoland/deno:2.9.8@sha256:4b7a0491cc5de580af102c1e2ce34af23a845f17a1dd6c750aee29c9de935ff5 AS pilot-deno
+
+FROM fetch-build AS youtube-pilot-build
+RUN uv sync --locked --only-group yt-dlp-pilot --no-build
+
+FROM runtime-base AS youtube-pilot-acquisition
+COPY --from=pilot-deno /usr/bin/deno /usr/local/bin/deno
+COPY --from=youtube-pilot-build /app/.venv/lib/python3.14/site-packages/ /app/pilot-libs/
+COPY src/uvibe/features/media_sources/ /app/src/uvibe/features/media_sources/
+COPY docker/youtube_pilot/acquire.py docker/youtube_pilot/policy.py docker/youtube_pilot/probe.py docker/youtube_pilot/session.py /app/pilot/
+ENV PYTHONPATH=/app/src:/app/pilot-libs YTDLP_NO_PLUGINS=1 HOME=/scratch DENO_DIR=/scratch/deno
+USER 10005:10005
+CMD ["/usr/local/bin/python", "/app/pilot/acquire.py"]
+
+FROM mitmproxy/mitmproxy:12.3.1@sha256:2711066c855659b5af8b1dbb84494ed3eff69b42ece439c60b4fe09a2db829d4 AS youtube-pilot-egress
+COPY --from=fetch-build /app/.venv/lib/python3.14/site-packages/dns/ /app/pilot-libs/dns/
+COPY src/uvibe/features/media_sources/ /app/src/uvibe/features/media_sources/
+COPY docker/youtube_pilot/egress.py docker/youtube_pilot/policy.py /app/pilot/
+ENV PYTHONPATH=/app/pilot:/app/src:/app/pilot-libs PYTHONDONTWRITEBYTECODE=1
+USER 10006:10006
+ENTRYPOINT ["/usr/local/bin/mitmdump"]
+
 FROM runtime-base AS runtime
 COPY --from=build /app/.venv /app/.venv
 USER 10001:10001

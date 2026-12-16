@@ -5,11 +5,11 @@ from __future__ import annotations
 import logging
 from asyncio import timeout
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
@@ -23,6 +23,7 @@ from uvibe.features.conversions.application import (
     ResultPending,
 )
 from uvibe.features.conversions.domain import Failure, Fixture, Job, MediaRequest, Operation, State
+from uvibe.features.media_sources.youtube import validate_youtube_source
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/conversions", tags=["Conversions"])
@@ -38,6 +39,17 @@ class SubmitMediaConversion(BaseModel):
     model_config = ConfigDict(extra="forbid")
     fixture: Fixture
     operation: Operation
+
+
+class SubmitYouTubeConversion(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    operation: Literal["extract-mp3"]
+    url: str = Field(repr=False)
+
+    @field_validator("url")
+    @classmethod
+    def canonical_url(cls, url: str) -> str:
+        return validate_youtube_source(url).canonical_url
 
 
 class ConversionStatus(BaseModel):
@@ -82,11 +94,11 @@ async def lookup(request: Request, job_id: UUID) -> Job:
     return job
 
 
-@router.post("", status_code=202)
+@router.post("", status_code=202, responses={503: {"description": "Conversion unavailable"}})
 async def submit(
     request: Request,
     response: Response,
-    body: SubmitConversion | SubmitMediaConversion,
+    body: SubmitConversion | SubmitMediaConversion | SubmitYouTubeConversion,
     key: Annotated[
         str,
         Header(
@@ -94,6 +106,8 @@ async def submit(
         ),
     ],
 ) -> ConversionStatus:
+    if isinstance(body, SubmitYouTubeConversion):
+        raise HTTPException(status_code=503, detail="YouTube acquisition unavailable")
     try:
         workload = (
             body.repetitions

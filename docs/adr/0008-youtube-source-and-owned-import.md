@@ -10,11 +10,11 @@ YouTube is Uvibe’s only media provider. The intended product flow is source id
 
 | Exact hostname | Exact path | Query |
 | --- | --- | --- |
-| `youtube.com`, `www.youtube.com` | `/watch` | Exactly `v=VIDEO_ID` |
+| `youtube.com`, `www.youtube.com` | `/watch` | Exactly one `v=VIDEO_ID`, with optional `list` and `index` playback parameters |
 | `youtu.be` | `/VIDEO_ID` | Absent |
 | `youtube.com`, `www.youtube.com` | `/shorts/VIDEO_ID` | Absent |
 
-HTTPS and the hostname are case-insensitive. An explicit port must be spelled `443`. Path and query are literal and case-sensitive. Credentials, fragments, whitespace, encoded forms, empty query delimiters, extra or repeated parameters, trailing slashes, and all other hosts and paths are rejected. The canonical URL is `https://www.youtube.com/watch?v=VIDEO_ID`. Playlists, channels, and live streams are outside the product contract. A syntactically valid watch ID can identify a live stream, so a future authorized acquisition path must verify video type before admission. Identity alone establishes neither existence, access, rights, nor execution eligibility.
+HTTPS and the hostname are case-insensitive. An explicit port must be spelled `443`. Path and query are literal and case-sensitive. `list` accepts nonempty ASCII letters, digits, underscores, and hyphens. `index` accepts nonempty ASCII digits. The canonical URL is `https://www.youtube.com/watch?v=VIDEO_ID` and omits both playback parameters. Credentials, fragments, whitespace, encoded forms, empty query delimiters, unknown or repeated parameters, trailing slashes, and all other hosts and paths are rejected. Playlists, channels, and live streams are outside the product contract. A syntactically valid watch ID can identify a live stream, so a future authorized acquisition path must verify video type before admission. Identity alone establishes neither existence, access, rights, nor execution eligibility.
 
 ## Acquisition decision
 

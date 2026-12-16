@@ -22,7 +22,7 @@ Domain and application modules depend on business contracts. Conversions uses th
 
 ## Media sources
 
-The local API accepts a fixed fixture ID and conversion operation. The application assigns generated-fixture provenance through the closed fixture catalog and binds the ID to packaged bytes. Conversion submission and processing both check the workload type. YouTube identity and sealed input references carry external-candidate provenance and cannot select fixture bytes. The database and executor wire format keep their existing contracts.
+The local API admits a fixed fixture ID and conversion operation. It validates YouTube URLs submitted for `extract-mp3` offline and returns `503 YouTube acquisition unavailable` before job admission. The application assigns generated-fixture provenance through the closed fixture catalog and binds the ID to packaged bytes. Conversion submission and processing both check the workload type. YouTube identity and sealed input references carry external-candidate provenance and cannot select fixture bytes. The database and executor wire format keep their existing contracts.
 
 The YouTube policy maps an eligible individual video URL to a typed, case-sensitive ID and a canonical watch URL without I/O. Identity conveys no acquisition authority. The synthetic transport uses its own reserved-host policy and independent grants. Media Sources has no HTTP routes. [YouTube source contract](adr/0008-youtube-source-and-owned-import.md#source-contract).
 

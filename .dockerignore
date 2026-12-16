@@ -14,3 +14,9 @@
 **/*.key
 !docker/
 !docker/trusted-fixtures.sh
+!docker/youtube_pilot/
+!docker/youtube_pilot/acquire.py
+!docker/youtube_pilot/egress.py
+!docker/youtube_pilot/policy.py
+!docker/youtube_pilot/probe.py
+!docker/youtube_pilot/session.py

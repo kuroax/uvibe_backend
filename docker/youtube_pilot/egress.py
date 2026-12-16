@@ -1,0 +1,341 @@
+"""Single-attempt policy add-on for mitmdump's regular HTTPS proxy mode."""
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+
+from dns.asyncresolver import Resolver
+from dns.exception import DNSException
+from dns.rdatatype import RdataType
+from mitmproxy import ctx, http
+from mitmproxy.proxy.server_hooks import ServerConnectionHookData
+from policy import (
+    MAX_METADATA_BYTES,
+    VIDEO,
+    WEB_HOST,
+    AudioResource,
+    Denied,
+    PilotPolicy,
+    PlayerResponseCode,
+    PlayerResponseDenied,
+)
+
+from uvibe.features.media_sources.destinations import all_addresses_public_unicast
+
+CLAIM = Path("/claim/proxy.json")
+FAILURE = Path("/claim/failure-code")
+READY = Path("/tmp/uvibe-pilot-ready")  # noqa: S108 - per-container tmpfs
+_SESSION_HEADERS = (
+    "cookie",
+    "authorization",
+    "x-origin",
+    "x-goog-pageid",
+    "x-goog-authuser",
+    "x-goog-visitor-id",
+    "x-youtube-bootstrap-logged-in",
+)
+_SID_COMPONENT = r"SAPISID(?:1P|3P)?HASH [0-9]{1,12}_[0-9a-f]{40}(?:_u)?"
+_SID_AUTH = re.compile(rf"{_SID_COMPONENT}(?: {_SID_COMPONENT}){{0,2}}")
+_HTTP_FAILURES = {
+    401: "provider_authentication_required",
+    403: "provider_denial_http",
+    429: "provider_rate_limited",
+    451: "provider_denial_http",
+}
+
+
+async def resolve_public(host: str) -> list[str]:
+    resolver = Resolver()
+    resolver.cache = None
+    answers = await asyncio.gather(
+        *(
+            resolver.resolve(
+                host + ".", record_type, search=False, lifetime=3, raise_on_no_answer=False
+            )
+            for record_type in ("A", "AAAA")
+        )
+    )
+    peers: list[str] = []
+    for answer in answers:
+        aliases = 0
+        for rrset in answer.response.answer:
+            if rrset.ttl > 3600:
+                raise Denied("unexpected DNS TTL")
+            if rrset.rdtype == RdataType.CNAME:
+                aliases += 1
+                for entry in rrset:
+                    target = entry.target.to_text(omit_final_dot=True)
+                    if target != "youtube-ui.l.google.com" and not target.endswith(
+                        (".youtube.com", ".googlevideo.com")
+                    ):
+                        raise Denied("unexpected upstream DNS alias")
+        if aliases > 4:
+            raise Denied("too many DNS aliases")
+        peers.extend(entry.address for entry in answer)
+    if not all_addresses_public_unicast(peers):
+        raise Denied("ineligible upstream address")
+    return peers
+
+
+class Proxy:
+    def __init__(self) -> None:
+        self.policy = PilotPolicy()
+        self.authorized: set[str] = set()
+        self.bytes = 0
+        self.digest = hashlib.sha256()
+        self.tracing = os.environ.get("UVIBE_PILOT_TRACE") == "1"
+        self.authenticated = os.environ.get("UVIBE_PILOT_AUTH") == "1"
+        self.events = 0
+        self.failure_recorded = False
+        self.terminal_failure = False
+
+    def trace(self, event: str) -> None:
+        if self.tracing and self.events < 64:
+            self.events += 1
+            try:
+                with Path("/claim/events").open("a") as events:
+                    events.write(event + "\n")
+            except OSError:
+                ctx.master.shutdown()
+
+    def record_failure(self, code: str, *, terminal: bool = False) -> None:
+        if not self.tracing or self.terminal_failure or (self.failure_recorded and not terminal):
+            return
+        try:
+            FAILURE.write_text(code + "\n", encoding="ascii")
+        except OSError:
+            ctx.master.shutdown()
+            return
+        self.failure_recorded = True
+        self.terminal_failure = terminal
+
+    def close_attempt(self) -> None:
+        self.policy.close()
+        self.authorized.clear()
+        try:
+            CLAIM.unlink(missing_ok=True)
+        except OSError:
+            self.trace("media_claim_revocation_failed")
+            ctx.master.shutdown()
+
+    def running(self) -> None:
+        options = ctx.options
+        if (
+            options.ssl_insecure
+            or options.upstream_cert
+            or options.rawtcp
+            or options.http2
+            or options.http3
+            or options.websocket
+            or options.connection_strategy != "lazy"
+            or list(options.mode) != ["regular"]
+            or not options.body_size_limit
+            or options.save_stream_file
+            or options.flow_detail != 0
+            or options.proxy_debug
+        ):
+            ctx.master.shutdown()
+            return
+        try:
+            READY.touch(mode=0o600, exist_ok=False)
+        except OSError:
+            ctx.master.shutdown()
+
+    def http_connect(self, flow: http.HTTPFlow) -> None:
+        request = flow.request
+        if request.port != 443 or not self.policy.permits_host(request.host):
+            self.reject(flow)
+            self.record_failure("local_egress_denied")
+            self.trace("CONNECT rejected by destination policy")
+
+    def request(self, flow: http.HTTPFlow) -> None:
+        request = flow.request
+        host = request.host
+        path = request.path.partition("?")[0]
+        if host == WEB_HOST and path == "/youtubei/v1/player":
+            route = "player"
+        else:
+            route = "media" if host != WEB_HOST else "page or player asset"
+        try:
+            if (
+                request.scheme != "https"
+                or request.port != 443
+                or flow.client_conn.sni != host
+                or request.host_header not in {host, f"{host}:443"}
+                or any(name in request.headers for name in ("proxy-authorization", "upgrade"))
+                or (not self.authenticated and "authorization" in request.headers)
+            ):
+                raise Denied("invalid tunnel authority or credentials")
+            resource = self.policy.authorize(
+                request.method,
+                request.url,
+                request.raw_content or b"",
+                request.headers.get("range", ""),
+            )
+            # Authorize the method, path and video before allowing session material upstream.
+            if (
+                self.authenticated
+                and host == WEB_HOST
+                and path in {"/watch", "/youtubei/v1/player"}
+            ):
+                auth = request.headers.get("authorization")
+                if auth is not None and (
+                    route != "player"
+                    or request.headers.get("x-origin") != f"https://{WEB_HOST}"
+                    or not _SID_AUTH.fullmatch(auth)
+                ):
+                    raise Denied("invalid YouTube session authorization")
+            elif self.authenticated:
+                for name in _SESSION_HEADERS:
+                    request.headers.pop(name, None)
+            else:
+                request.headers.pop("cookie", None)
+            flow.metadata["pilot_audio"] = resource
+            flow.metadata["pilot_route"] = route
+            self.authorized.add(host)
+            self.trace(f"{route} request approved")
+        except KeyError, TypeError, ValueError, RecursionError:
+            if self.authenticated:
+                for name in _SESSION_HEADERS:
+                    request.headers.pop(name, None)
+            self.reject(flow)
+            self.record_failure("local_egress_denied")
+            self.trace(f"{route} request rejected by application policy")
+
+    async def server_connect(self, data: ServerConnectionHookData) -> None:
+        server = data.server
+        try:
+            if server.address is None:
+                raise Denied("missing server address")
+            host, port = server.address
+            if port != 443 or host not in self.authorized or not self.policy.permits_host(host):
+                raise Denied("unapproved upstream connection")
+            # Reuse the checked address for connect, with origin hostname preserved for TLS.
+            peers = await resolve_public(host)
+            if not self.policy.permits_host(host):
+                raise Denied("upstream permission revoked during DNS resolution")
+            server.address = (peers[0], port)
+            server.sni = host
+            self.trace("upstream DNS and numeric destination approved")
+        except DNSException, OSError, ValueError, TimeoutError:
+            server.error = "pilot upstream denied"
+            self.record_failure("local_egress_denied")
+            self.trace("upstream DNS or numeric destination rejected")
+
+    def responseheaders(self, flow: http.HTTPFlow) -> None:
+        route = flow.metadata.get("pilot_route")
+        if flow.response is None:
+            if route == "player":
+                self.record_failure(PlayerResponseCode.INVALID_RESPONSE.value, terminal=True)
+                self.close_attempt()
+            flow.kill()
+            return
+        status = flow.response.status_code
+        if self.authenticated:
+            flow.response.headers.pop("set-cookie", None)
+        if route is not None:
+            self.trace(f"{route} upstream HTTP {status}")
+        if self.policy.closed:
+            self.reject(flow)
+        elif (
+            status in _HTTP_FAILURES or 300 <= status < 400 or (route == "player" and status != 200)
+        ):
+            if status in _HTTP_FAILURES:
+                code = _HTTP_FAILURES[status]
+            elif 300 <= status < 400:
+                code = "local_redirect_denied"
+            else:
+                code = PlayerResponseCode.INVALID_RESPONSE.value
+            self.record_failure(code, terminal=True)
+            self.reject(flow)
+            self.close_attempt()
+
+    def response(self, flow: http.HTTPFlow) -> None:
+        is_player = flow.metadata.get("pilot_route") == "player"
+        response = flow.response
+        if response is None:
+            if is_player:
+                self.record_failure(PlayerResponseCode.INVALID_RESPONSE.value, terminal=True)
+                self.close_attempt()
+            flow.kill()
+            return
+        if self.policy.closed:
+            self.reject(flow)
+            return
+        try:
+            resource = flow.metadata.get("pilot_audio")
+            if isinstance(resource, AudioResource):
+                if (
+                    response.status_code not in {200, 206}
+                    or response.headers.get("content-type", "").split(";", 1)[0] != "audio/webm"
+                    or response.headers.get("content-encoding", "identity") != "identity"
+                ):
+                    raise Denied("invalid media response")
+                content = response.raw_content or b""
+                end = self.bytes + len(content)
+                if response.status_code == 206:
+                    content_range = re.fullmatch(
+                        r"bytes (\d{1,9})-(\d{1,9})/(\d{1,9})",
+                        response.headers.get("content-range", ""),
+                    )
+                    if content_range is None or tuple(map(int, content_range.groups())) != (
+                        self.bytes,
+                        end - 1,
+                        resource.byte_count,
+                    ):
+                        raise Denied("invalid media byte range")
+                elif self.bytes or end != resource.byte_count:
+                    raise Denied("incorrect media response length")
+                if not content or end > resource.byte_count:
+                    raise Denied("media byte budget exceeded")
+                self.digest.update(content)
+                self.bytes = end
+                if self.bytes == resource.byte_count:
+                    with CLAIM.open("x") as claim:
+                        json.dump(
+                            {
+                                "video_id": VIDEO.video_id,
+                                "origin": resource.host,
+                                "size": self.bytes,
+                                "sha256": self.digest.hexdigest(),
+                            },
+                            claim,
+                        )
+            elif is_player:
+                if response.status_code != 200:
+                    raise PlayerResponseDenied(PlayerResponseCode.INVALID_RESPONSE)
+                if len(response.raw_content or b"") > MAX_METADATA_BYTES:
+                    raise PlayerResponseDenied(PlayerResponseCode.RESPONSE_LIMIT)
+                self.trace(self.policy.observe_player(response.content or b"").value)
+        except PlayerResponseDenied as failure:
+            self.record_failure(failure.code.value, terminal=True)
+            self.reject(flow)
+            self.close_attempt()
+            self.trace(failure.code.value)
+        except AttributeError, KeyError, OSError, TypeError, ValueError, RecursionError:
+            self.reject(flow)
+            if is_player:
+                self.record_failure(PlayerResponseCode.INVALID_RESPONSE.value, terminal=True)
+                self.close_attempt()
+                self.trace(PlayerResponseCode.INVALID_RESPONSE.value)
+            else:
+                self.record_failure("unexpected_media_response")
+                self.trace("upstream response rejected by application policy")
+
+    def error(self, flow: http.HTTPFlow) -> None:
+        route = flow.metadata.get("pilot_route")
+        if route == "player":
+            self.close_attempt()
+        if route is not None:
+            self.record_failure("upstream_transport_failure")
+            self.trace("upstream transport failed")
+
+    @staticmethod
+    def reject(flow: http.HTTPFlow) -> None:
+        flow.response = http.Response.make(403, b"pilot request denied\n")
+
+
+addons = [Proxy()]

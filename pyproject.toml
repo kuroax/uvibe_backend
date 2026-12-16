@@ -21,6 +21,7 @@ dependencies = [
 [dependency-groups]
 fetch = ["dnspython==2.9.2", "h11==0.16.0"]
 yt-dlp-evaluation = ["yt-dlp==2026.11.23"]
+yt-dlp-pilot = [{include-group = "yt-dlp-evaluation"}, "yt-dlp-ejs==0.8.0"]
 dev = [
     {include-group = "fetch"},
     "httpx2>=2.16.2,<3",
@@ -55,6 +56,7 @@ select = ["E", "F", "I", "UP", "B", "S"]
 [tool.ruff.lint.per-file-ignores]
 "tests/integration/test_durable_containers.py" = ["S607", "S608"] # Fixed Docker CLI and generated SQL identifiers.
 "tests/**/*.py" = ["S101"] # pytest uses assert statements for test expectations.
+"docker/youtube_pilot/test_*.py" = ["S101"] # Pilot policy tests run separately.
 
 [tool.mypy]
 python_version = "3.14"
@@ -160,6 +162,9 @@ forbidden_modules = [
     "uvibe.features.media_sources.urls", "uvibe.features.media_sources.synthetic",
     "uvibe.features.media_sources.youtube",
     "uvibe.features.media_sources.destinations", "uvibe.features.media_sources.acquisition",
+]
+ignore_imports = [
+    "uvibe.features.conversions.presentation -> uvibe.features.media_sources.youtube",
 ]
 
 [[tool.importlinter.contracts]]

@@ -9,6 +9,11 @@ from uvibe.features.media_sources.urls import validate_source_url
 
 _YOUTUBE_HOSTS = frozenset({"youtube.com", "www.youtube.com"})
 _VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+_WATCH_PARAMETERS = {
+    "v": _VIDEO_ID,
+    "list": re.compile(r"[A-Za-z0-9_-]+"),
+    "index": re.compile(r"[0-9]+"),
+}
 
 
 class InvalidYouTubeSource(ValueError):
@@ -34,13 +39,15 @@ class YouTubeVideo:
 
 def validate_youtube_source(url: str) -> YouTubeVideo:
     source = validate_source_url(url)
-    if (
-        source.hostname in _YOUTUBE_HOSTS
-        and source.path == "/watch"
-        and source.query is not None
-        and source.query.startswith("v=")
-    ):
-        return YouTubeVideo(source.query[2:])
+    if source.hostname in _YOUTUBE_HOSTS and source.path == "/watch" and source.query is not None:
+        parameters: dict[str, str] = {}
+        for parameter in source.query.split("&"):
+            name, _, value = parameter.partition("=")
+            pattern = _WATCH_PARAMETERS.get(name)
+            if pattern is None or name in parameters or not pattern.fullmatch(value):
+                raise InvalidYouTubeSource("unsupported_youtube_source")
+            parameters[name] = value
+        return YouTubeVideo(parameters.get("v", ""))
     if source.query is None:
         if source.hostname == "youtu.be":
             return YouTubeVideo(source.path.removeprefix("/"))
