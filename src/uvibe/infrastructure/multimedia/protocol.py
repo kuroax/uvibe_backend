@@ -127,7 +127,9 @@ class Request:
                 if set(data) != base | {"profile", "audio", "video"}:
                     raise ProtocolError
                 profile = Profile.parse(data["profile"], data["audio"], data["video"])
-                if container != INPUT_FORMAT[profile.operation]:
+                if container != INPUT_FORMAT[profile.operation] and (
+                    container != Container.WEBM or profile.operation != Operation.EXTRACT_MP3
+                ):
                     raise ProtocolError
             else:
                 profile = None
@@ -147,7 +149,7 @@ class Request:
 
 
 OUTPUT_CONTAINERS = {Container.MP3, Container.MP4}
-INSPECTION_CONTAINERS = OUTPUT_CONTAINERS | {Container.MKV, Container.WAV}
+INSPECTION_CONTAINERS = OUTPUT_CONTAINERS | {Container.MKV, Container.WAV, Container.WEBM}
 
 
 @dataclass(frozen=True)

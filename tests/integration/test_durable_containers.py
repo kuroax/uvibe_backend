@@ -753,6 +753,32 @@ def test_controlled_youtube_conversion(fault_project: Project, pilot_handoff: bo
             "GRANT UPDATE (updated_at) ON uvibe.jobs TO uvibe_import_test;"
         )
     project.compose("up", "--no-build", "-d", "--wait", EXECUTOR)
+    if pilot_handoff:
+        assert (
+            project.docker(
+                "network", "inspect", "--format", "{{.Internal}}", f"{project.name}_database"
+            )
+            == "true"
+        )
+        assert (
+            project.docker(
+                "inspect", "--format", "{{.HostConfig.NetworkMode}}", project.identifier(EXECUTOR)
+            )
+            == "none"
+        )
+        demuxers = project.compose(
+            "exec", "-T", EXECUTOR, "/usr/bin/ffmpeg", "-hide_banner", "-demuxers"
+        )
+        decoders = project.compose(
+            "exec", "-T", EXECUTOR, "/usr/bin/ffmpeg", "-hide_banner", "-decoders"
+        )
+        webm = next(
+            line for line in demuxers.splitlines() if line.split()[:2] == ["D", "matroska,webm"]
+        )
+        opus = next(line for line in decoders.splitlines() if line.split()[1:2] == ["opus"])
+        assert opus.strip().startswith("A")
+        print(f"Executor demuxer {webm.strip()}")
+        print(f"Executor decoder {opus.strip()}")
     project.env["UVIBE_IMPORT_TEST_PASSWORD"] = password
     project.env["UVIBE_WORKER_IMAGE"] = os.getenv(
         "UVIBE_VERIFICATION_IMAGE", "uvibe-durable-tests:local"

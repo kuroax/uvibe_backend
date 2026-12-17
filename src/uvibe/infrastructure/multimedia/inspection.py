@@ -123,7 +123,7 @@ def stream_metadata(row: object) -> Stream:
     )
 
 
-def parse_probe(payload: bytes, size: int) -> Media:
+def parse_probe(payload: bytes, size: int, *, webm: bool = False) -> Media:
     if not 0 < len(payload) <= PROBE_OUTPUT_BYTES:
         raise MediaInspectionError
     try:
@@ -154,6 +154,9 @@ def parse_probe(payload: bytes, size: int) -> Media:
         raise MediaInspectionError
     name = reported.get("format_name")
     container = FORMATS.get(name, Container.UNKNOWN) if isinstance(name, str) else Container.UNKNOWN
+    if webm and container == Container.MKV:
+        # The executor checks EBML DocType before invoking the shared demuxer.
+        container = Container.WEBM
     if container == Container.MP4 and tags.get("major_brand") not in ("isom", "mp41", "mp42"):
         container = Container.UNKNOWN
     tracks = tuple(stream_metadata(row) for row in streams)

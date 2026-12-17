@@ -13,8 +13,10 @@ from uvibe.features.conversions.media import (
     Stream,
     StreamType,
     plan_media,
+    plan_pilot_webm,
     verify_media,
 )
+from uvibe.infrastructure.multimedia.ffmpeg import require_webm_header
 from uvibe.infrastructure.multimedia.inspection import parse_probe, parse_progress
 
 
@@ -152,4 +154,39 @@ def test_audio_selection_requires_a_supported_and_unambiguous_track() -> None:
     for streams in ((), (audio, replace(audio, index=6)), (replace(audio, codec="opus"),)):
         with pytest.raises(ProcessingFailed) as error:
             plan_media(request, replace(source, streams=streams))
+        assert error.value.failure == Failure.UNSUPPORTED
+
+
+def test_webm_requires_the_ebml_document_type() -> None:
+    doctype = b"\x42\x82\x84webm"
+    require_webm_header(b"\x1a\x45\xdf\xa3\x87" + doctype)
+    for bad in (
+        b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska",
+        b"\x1a\x45\xdf\xa3\xff" + doctype,
+        b"\x1a\x45\xdf\xa3\x87" + doctype[:-1],
+        b"\x1a\x45\xdf\xa3\x8e" + doctype * 2,
+    ):
+        with pytest.raises(MediaInspectionError):
+            require_webm_header(bad)
+
+
+def test_webm_pilot_plan_requires_one_bounded_mono_opus_stream() -> None:
+    audio = Stream(0, StreamType.AUDIO, "opus", sample_rate=48000, channels=1)
+    source = Media(Container.WEBM, 1.75, 8000, (audio,))
+    plan = plan_pilot_webm(source)
+    assert (plan.operation, plan.target, plan.audio, plan.video) == (
+        Operation.EXTRACT_MP3,
+        Container.MP3,
+        audio,
+        None,
+    )
+    for candidate in (
+        replace(source, container=Container.MKV),
+        replace(source, duration=4.01),
+        replace(source, streams=(replace(audio, codec="vorbis"),)),
+        replace(source, streams=(replace(audio, channels=2),)),
+        replace(source, streams=(audio, Stream(1, StreamType.VIDEO, "vp9"))),
+    ):
+        with pytest.raises(ProcessingFailed) as error:
+            plan_pilot_webm(candidate)
         assert error.value.failure == Failure.UNSUPPORTED

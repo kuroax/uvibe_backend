@@ -98,7 +98,12 @@ async def execute_request(
                 if request.profile is None:
                     raise ProtocolError
                 completed = await native.encode(
-                    source, output.fileno(), request.profile, connected, deadline
+                    source,
+                    output.fileno(),
+                    request.profile,
+                    connected,
+                    deadline,
+                    container=request.container,
                 )
                 if not completed:
                     return Receipt(Status.STOPPED), b""

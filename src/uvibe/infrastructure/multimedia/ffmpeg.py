@@ -1,4 +1,4 @@
-"""Descriptor-only FFmpeg conversion and FFprobe inspection for trusted fixtures."""
+"""Descriptor-only FFmpeg conversion and FFprobe inspection."""
 
 import logging
 import os
@@ -12,11 +12,11 @@ from uvibe.features.artifacts.application import MAX_ARTIFACT_BYTES
 from uvibe.features.conversions.application import Checkpoint, ProcessingFailed
 from uvibe.features.conversions.domain import Failure, Operation
 from uvibe.features.conversions.media import (
-    INPUT_FORMAT,
     Container,
     Media,
     MediaInspectionError,
     MediaPlan,
+    plan_pilot_webm,
 )
 from uvibe.infrastructure.multimedia.inspection import parse_probe, parse_progress
 from uvibe.infrastructure.multimedia.launcher import SETUP_ERROR
@@ -30,6 +30,7 @@ LAUNCHER = Path(__file__).with_name("launcher.py")
 DEMUXER = {
     Container.MP4: "mov",
     Container.MKV: "matroska",
+    Container.WEBM: "matroska",
     Container.WAV: "wav",
     Container.MP3: "mp3",
 }
@@ -48,6 +49,52 @@ PROBE_FIELDS = (
     "format=format_name,duration,size,bit_rate:format_tags=major_brand:"
     "stream=index,codec_type,codec_name,duration,width,height,avg_frame_rate,sample_rate,channels,bit_rate"
 )
+
+
+def ebml_width(first: int, maximum: int) -> int:
+    width = 9 - first.bit_length()
+    if width > maximum:
+        raise MediaInspectionError
+    return width
+
+
+def ebml_size(data: bytes, offset: int) -> tuple[int, int]:
+    width = ebml_width(data[offset], 8)
+    end = offset + width
+    if end > len(data):
+        raise MediaInspectionError
+    marker = 1 << (7 * width)
+    size = int.from_bytes(data[offset:end], "big") ^ marker
+    if size == marker - 1:
+        raise MediaInspectionError
+    return size, end
+
+
+def require_webm_header(data: bytes) -> None:
+    # FFprobe reports Matroska and WebM under the same demuxer name.
+    if not data.startswith(b"\x1a\x45\xdf\xa3"):
+        raise MediaInspectionError
+    try:
+        size, position = ebml_size(data, 4)
+        end = position + size
+        if end > len(data):
+            raise MediaInspectionError
+        webm = False
+        while position < end:
+            id_end = position + ebml_width(data[position], 4)
+            element = data[position:id_end]
+            size, start = ebml_size(data, id_end)
+            position = start + size
+            if position > end:
+                raise MediaInspectionError
+            if element == b"\x42\x82":
+                if webm or data[start:position] != b"webm":
+                    raise MediaInspectionError
+                webm = True
+    except IndexError:
+        raise MediaInspectionError from None
+    if not webm:
+        raise MediaInspectionError
 
 
 def input_options(fd: int, container: Container) -> tuple[str, ...]:
@@ -157,6 +204,8 @@ class FFmpeg:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_INPUT_BYTES:
             raise MediaInspectionError
+        if container == Container.WEBM:
+            require_webm_header(os.pread(fd, info.st_size, 0))
         os.lseek(fd, 0, os.SEEK_SET)
         result = await execute(
             FFPROBE,
@@ -175,17 +224,37 @@ class FFmpeg:
         self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
     ) -> Media | None:
         payload = await self.probe(fd, container, checkpoint, deadline)
-        return None if payload is None else parse_probe(payload, os.fstat(fd).st_size)
+        return (
+            None
+            if payload is None
+            else parse_probe(payload, os.fstat(fd).st_size, webm=container == Container.WEBM)
+        )
 
     async def encode(
-        self, source: int, target: int, profile: Profile, checkpoint: Checkpoint, deadline: float
+        self,
+        source: int,
+        target: int,
+        profile: Profile,
+        checkpoint: Checkpoint,
+        deadline: float,
+        *,
+        container: Container,
     ) -> bool:
+        if container == Container.WEBM:
+            try:
+                inspected = await self.inspect(source, container, checkpoint, deadline)
+            except MediaInspectionError:
+                raise ProcessingFailed(Failure.UNSUPPORTED) from None
+            if inspected is None:
+                return False
+            if profile != Profile.from_plan(plan_pilot_webm(inspected)):
+                raise ProcessingFailed(Failure.UNSUPPORTED)
         os.lseek(source, 0, os.SEEK_SET)
         result = await execute(
             FFMPEG,
             (
                 *FFMPEG_OPTIONS,
-                *input_options(source, INPUT_FORMAT[profile.operation]),
+                *input_options(source, container),
                 *output_options(profile),
                 "-map_metadata",
                 "-1",
@@ -219,7 +288,9 @@ class FFmpeg:
     async def convert(
         self, source: int, target: int, plan: MediaPlan, checkpoint: Checkpoint, deadline: float
     ) -> bool:
-        return await self.encode(source, target, Profile.from_plan(plan), checkpoint, deadline)
+        return await self.encode(
+            source, target, Profile.from_plan(plan), checkpoint, deadline, container=plan.source
+        )
 
     async def decode_progress(
         self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float

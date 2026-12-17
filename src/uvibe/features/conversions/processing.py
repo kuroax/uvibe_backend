@@ -22,13 +22,22 @@ from uvibe.features.conversions.application import (
     ProcessingFailed,
     require_trusted_workload,
 )
-from uvibe.features.conversions.domain import Attempt, Failure, Fixture, MediaRequest, Operation
+from uvibe.features.conversions.domain import (
+    Attempt,
+    Failure,
+    Fixture,
+    MediaRequest,
+    Operation,
+    SealedMediaRequest,
+)
 from uvibe.features.conversions.media import (
     DURATION_TOLERANCE,
     INPUT_FORMAT,
+    Container,
     MediaEngine,
     MediaInspectionError,
     plan_operation,
+    plan_pilot_webm,
     require_supported_source,
     verify_media,
 )
@@ -103,23 +112,35 @@ class TrustedProcessor:
         operation: Operation,
         input_file: AbstractContextManager[int],
         checkpoint: Checkpoint,
+        *,
+        pilot_webm: bool = False,
     ) -> PreparedResult | None:
+        if pilot_webm and (
+            operation != Operation.EXTRACT_MP3
+            or not isinstance(attempt.workload, SealedMediaRequest)
+        ):
+            raise ProcessingFailed(Failure.UNSUPPORTED)
         started = monotonic()
         deadline = started + self.deadline_seconds
         artifact_id = attempt.artifact_id
         try:
             with input_file as source:
-                inspection = await self.media.inspect(
-                    source, INPUT_FORMAT[operation], checkpoint, deadline
-                )
+                container = Container.WEBM if pilot_webm else INPUT_FORMAT[operation]
+                inspection = await self.media.inspect(source, container, checkpoint, deadline)
                 if inspection is None:
                     return None
-                plan = plan_operation(operation, inspection)
+                plan = (
+                    plan_pilot_webm(inspection)
+                    if pilot_webm
+                    else plan_operation(operation, inspection)
+                )
                 self.storage.require_space(ATTEMPT_BYTES, 4, self.storage_headroom_bytes)
                 with self.storage.output(artifact_id) as output:
                     if not await self.media.convert(source, output, plan, checkpoint, deadline):
                         return None
         except MediaInspectionError:
+            if pilot_webm:
+                raise ProcessingFailed(Failure.UNSUPPORTED) from None
             # Inspection of approved input failed in the execution adapter.
             raise ProcessingFailed(Failure.PROCESS) from None
 

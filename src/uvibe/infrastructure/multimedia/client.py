@@ -4,6 +4,7 @@ import asyncio
 import os
 import stat
 from collections.abc import Callable
+from functools import partial
 from time import monotonic
 from uuid import uuid4
 
@@ -214,7 +215,8 @@ class IsolatedMedia:
     async def inspect(
         self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
     ) -> Media | None:
-        return await self.request(Action.INSPECT, fd, container, checkpoint, deadline, parse_probe)
+        parse = partial(parse_probe, webm=container == Container.WEBM)
+        return await self.request(Action.INSPECT, fd, container, checkpoint, deadline, parse)
 
     async def convert(
         self, source: int, target: int, plan: MediaPlan, checkpoint: Checkpoint, deadline: float

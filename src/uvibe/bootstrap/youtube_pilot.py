@@ -2,7 +2,7 @@
 
 import asyncio
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from dataclasses import dataclass, field
 from typing import BinaryIO, Protocol
@@ -27,10 +27,17 @@ from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
 from uvibe.infrastructure.multimedia.protocol import MAX_INPUT_BYTES
 from uvibe.infrastructure.quarantine import LocalInputs, LocalQuarantine
 
-type PrepareMedia = Callable[
-    [Attempt, Operation, AbstractContextManager[int], Checkpoint],
-    Awaitable[PreparedResult | None],
-]
+
+class PrepareMedia(Protocol):
+    async def __call__(
+        self,
+        attempt: Attempt,
+        operation: Operation,
+        input_file: AbstractContextManager[int],
+        checkpoint: Checkpoint,
+        *,
+        pilot_webm: bool = False,
+    ) -> PreparedResult | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +51,7 @@ class PilotLimits:
 
     def compatible(self, grant: PilotNetworkGrant) -> bool:
         return (
-            (self.container, self.codec) == ("mp4", "aac")
+            (self.container, self.codec) in {("mp4", "aac"), ("webm", "opus")}
             and 0 < self.input_bytes <= min(grant.max_bytes, MAX_INPUT_BYTES)
             and 0 < self.output_bytes <= MAX_ARTIFACT_BYTES
             and self.media_seconds == MAX_MEDIA_SECONDS
@@ -163,7 +170,11 @@ class YouTubePilot:
             if sealed is None:
                 raise ProcessingFailed(Failure.UNSUPPORTED)
             result = await self.prepare_media(
-                attempt, workload.operation, files.open_verified(sealed), checkpoint
+                attempt,
+                workload.operation,
+                files.open_verified(sealed),
+                checkpoint,
+                pilot_webm=self.guest.limits.container == "webm",
             )
             if result is not None and result.metadata.size > self.guest.limits.output_bytes:
                 raise ProcessingFailed(Failure.RESOURCE)

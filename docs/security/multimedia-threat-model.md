@@ -69,7 +69,7 @@ The supervisor drains output pipes and verifies the process group is quiescent. 
 | Externally acquired bytes | Disabled. Authorized provider access and recorded provenance would identify retrieval origin, while the content bytes remain untrusted. | Separate acquisition boundary and approved untrusted execution and verification before processing. |
 | User-provided bytes | Disabled. A user claim, file name, MIME type or remote provider assertion cannot grant trust. | Future authenticated and authorized ingress, per-tenant accounting, quarantine and approved untrusted execution and verification. |
 
-The local enablement setting controls route and Worker availability subject to local configuration checks. It cannot grant a new input class, add a protocol or select a different source adapter. The database schema and Worker accept the same fixed vocabulary for queued work. The executor authenticates its producer and enforces the same wire/profile vocabulary. It does not classify the bytes it receives and depends on the Worker as the admission authority.
+The local enablement setting controls route and Worker availability subject to local configuration checks. It cannot grant a new input class, add a protocol or select a different source adapter. The database schema and Worker accept the same fixed vocabulary for queued work. The executor authenticates its producer and enforces the same wire/profile vocabulary. The Worker establishes input provenance and admission authority. For the controlled pilot profile, the executor checks the WebM document type and the audio stream requirements before encoding.
 
 | Phase | Limits and residual pressure |
 | --- | --- |

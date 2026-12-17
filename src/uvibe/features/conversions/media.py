@@ -12,6 +12,7 @@ from uvibe.features.conversions.domain import Failure, Fixture, MediaRequest, Op
 class Container(StrEnum):
     MP4 = "mp4"
     MKV = "mkv"
+    WEBM = "webm"
     WAV = "wav"
     MP3 = "mp3"
     UNKNOWN = "unknown"
@@ -106,6 +107,25 @@ def require_supported_source(request: MediaRequest) -> None:
 def plan_media(request: MediaRequest, source: Media) -> MediaPlan:
     require_supported_source(request)
     return plan_operation(request.operation, source)
+
+
+def plan_pilot_webm(source: Media) -> MediaPlan:
+    if (
+        source.container != Container.WEBM
+        or source.duration is None
+        or not 0 < source.duration <= MAX_MEDIA_SECONDS
+        or len(source.streams) != 1
+    ):
+        raise ProcessingFailed(Failure.UNSUPPORTED)
+    (audio,) = source.streams
+    if (audio.kind, audio.codec, audio.sample_rate, audio.channels) != (
+        StreamType.AUDIO,
+        "opus",
+        48000,
+        1,
+    ) or (audio.duration is not None and not 0 < audio.duration <= MAX_MEDIA_SECONDS):
+        raise ProcessingFailed(Failure.UNSUPPORTED)
+    return MediaPlan(Operation.EXTRACT_MP3, Container.WEBM, Container.MP3, source.duration, audio)
 
 
 def plan_operation(operation: Operation, source: Media) -> MediaPlan:
