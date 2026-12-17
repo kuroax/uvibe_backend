@@ -17,6 +17,8 @@ from uuid import UUID
 
 import pytest
 
+from tests.fixtures.youtube_conversion import URL as YOUTUBE_URL
+
 pytestmark = pytest.mark.skipif(
     os.getenv("UVIBE_CONTAINER_TESTS") != "1",
     reason="requires Docker and built verification images",
@@ -194,6 +196,7 @@ def disposable_project(home: Path) -> Iterator[Project]:
             "Applied business 004",
             "Applied business 005",
             "Applied business 006",
+            "Applied business 007",
         ]
         eventually(lambda: sandbox.http("/health/ready")[0], lambda code: code == 200)
         code, data = sandbox.http("/conversions", method="POST", key="pending-storage-audit")
@@ -413,6 +416,7 @@ def test_existing_schema_upgrade_preserves_retained_artifacts(project: Project) 
         "Applied business 004",
         "Applied business 005",
         "Applied business 006",
+        "Applied business 007",
     ]
     assert not project.compose(*command)
     assert project.sql(r"""
@@ -721,6 +725,53 @@ def test_trusted_multimedia_profiles(project: Project) -> None:
 EXECUTOR = "media-executor"
 EXECUTOR_PYTHON = "/usr/local/bin/python"
 SOCKET = "/run/uvibe-media/executor.sock"
+
+
+def test_controlled_youtube_conversion(fault_project: Project) -> None:
+    project = fault_project
+    code, body = project.http(
+        "/conversions",
+        method="POST",
+        key=secrets.token_hex(16),
+        media={"operation": "extract-mp3", "url": YOUTUBE_URL},
+    )
+    assert (code, json.loads(body)) == (503, {"detail": "YouTube acquisition unavailable"})
+    assert project.sql("SELECT count(*) FROM uvibe.jobs") == "0"
+    password = secrets.token_hex(24)
+    project.sql(
+        f"CREATE ROLE uvibe_import_test LOGIN PASSWORD '{password}';"
+        "GRANT CONNECT ON DATABASE uvibe TO uvibe_import_test;"
+        "GRANT USAGE ON SCHEMA uvibe TO uvibe_import_test;"
+        "GRANT SELECT, INSERT, UPDATE ON uvibe.acquisitions TO uvibe_import_test;"
+    )
+    project.compose("up", "--no-build", "-d", "--wait", EXECUTOR)
+    project.env["UVIBE_IMPORT_TEST_PASSWORD"] = password
+    project.env["UVIBE_WORKER_IMAGE"] = os.getenv(
+        "UVIBE_VERIFICATION_IMAGE", "uvibe-durable-tests:local"
+    )
+    output = project.compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "-e",
+        "UVIBE_API_PASSWORD",
+        "-e",
+        "UVIBE_WORKER_PASSWORD",
+        "-e",
+        "UVIBE_IMPORT_TEST_PASSWORD",
+        "--entrypoint",
+        PYTHON,
+        "worker",
+        "-m",
+        "tests.fixtures.youtube_conversion",
+    )
+    print(output)
+    assert project.compose("logs", "--no-log-prefix", EXECUTOR).splitlines()[-4:] == [
+        "media inspect ok",
+        "media convert ok",
+        "media inspect ok",
+        "media decode ok",
+    ]
 
 
 def test_executor_isolation_and_wire_limits(project: Project) -> None:

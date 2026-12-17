@@ -42,7 +42,13 @@ class MediaRequest:
     fixture: Fixture
 
 
-type Workload = int | MediaRequest
+@dataclass(frozen=True)
+class SealedMediaRequest:
+    operation: Operation
+    acquisition_id: UUID
+
+
+type Workload = int | MediaRequest | SealedMediaRequest
 
 
 @dataclass(frozen=True)

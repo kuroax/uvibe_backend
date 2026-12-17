@@ -105,7 +105,11 @@ def require_supported_source(request: MediaRequest) -> None:
 
 def plan_media(request: MediaRequest, source: Media) -> MediaPlan:
     require_supported_source(request)
-    if source.container != INPUT_FORMAT[request.operation] or (
+    return plan_operation(request.operation, source)
+
+
+def plan_operation(operation: Operation, source: Media) -> MediaPlan:
+    if source.container != INPUT_FORMAT[operation] or (
         source.duration is None or not 0 < source.duration <= MAX_MEDIA_SECONDS
     ):
         raise ProcessingFailed(Failure.UNSUPPORTED)
@@ -122,9 +126,9 @@ def plan_media(request: MediaRequest, source: Media) -> MediaPlan:
         and track.duration > MAX_MEDIA_SECONDS + DURATION_TOLERANCE
     ):
         raise ProcessingFailed(Failure.UNSUPPORTED)
-    if request.operation in {Operation.EXTRACT_MP3, Operation.WAV_TO_MP3}:
+    if operation in {Operation.EXTRACT_MP3, Operation.WAV_TO_MP3}:
         return MediaPlan(
-            request.operation,
+            operation,
             source.container,
             Container.MP3,
             track.duration or source.duration,
@@ -141,9 +145,7 @@ def plan_media(request: MediaRequest, source: Media) -> MediaPlan:
         raise ProcessingFailed(Failure.UNSUPPORTED)
     if track.sample_rate != 48000:
         raise ProcessingFailed(Failure.UNSUPPORTED)
-    return MediaPlan(
-        request.operation, source.container, Container.MP4, source.duration, track, picture
-    )
+    return MediaPlan(operation, source.container, Container.MP4, source.duration, track, picture)
 
 
 def verify_media(plan: MediaPlan, output: Media) -> None:

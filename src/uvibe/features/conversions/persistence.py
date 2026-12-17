@@ -34,6 +34,7 @@ from uvibe.features.conversions.domain import (
     Job,
     MediaRequest,
     Operation,
+    SealedMediaRequest,
     State,
     Workload,
 )
@@ -52,6 +53,8 @@ def as_dispatch(row: DictRow) -> Dispatch:
 def as_workload(row: DictRow) -> Workload:
     if row["repetitions"] is not None:
         return int(row["repetitions"])
+    if row["acquisition_id"] is not None:
+        return SealedMediaRequest(Operation(row["operation"]), row["acquisition_id"])
     return MediaRequest(Operation(row["operation"]), Fixture(row["fixture"]))
 
 
@@ -234,14 +237,17 @@ class PostgresJobs:
             row = await one(
                 conn,
                 """INSERT INTO uvibe.jobs
-                    (id, idempotency_key, repetitions, operation, fixture, state, generation,
+                    (id, idempotency_key, repetitions, operation, fixture, acquisition_id,
+                     state, generation,
                      attempt_limit, next_check_at)
-                   VALUES (%s, %s, %s, %s, %s, 'queued', 1, %s, clock_timestamp()) RETURNING *""",
+                   VALUES (%s, %s, %s, %s, %s, %s, 'queued', 1, %s, clock_timestamp())
+                   RETURNING *""",
                 job_id,
                 key,
                 workload if isinstance(workload, int) else None,
-                workload.operation.value if isinstance(workload, MediaRequest) else None,
+                None if isinstance(workload, int) else workload.operation.value,
                 workload.fixture.value if isinstance(workload, MediaRequest) else None,
+                workload.acquisition_id if isinstance(workload, SealedMediaRequest) else None,
                 self.max_attempts,
             )
             if row is None:
@@ -294,7 +300,7 @@ class PostgresJobs:
                 download = Download(
                     job.artifact,
                     opener(job.artifact),
-                    workload.operation if isinstance(workload, MediaRequest) else None,
+                    None if isinstance(workload, int) else workload.operation,
                 )
         except BaseException:
             if download is not None:
@@ -426,6 +432,7 @@ class PostgresJobs:
                     AND has_table_privilege('uvibe.jobs', 'INSERT')
                     AND has_column_privilege('uvibe.jobs', 'operation', 'SELECT,INSERT')
                     AND has_column_privilege('uvibe.jobs', 'fixture', 'SELECT,INSERT')
+                    AND has_column_privilege('uvibe.jobs', 'acquisition_id', 'SELECT,INSERT')
                     AND has_table_privilege('uvibe.attempts', 'INSERT')
                     AND has_table_privilege('uvibe.artifacts', 'SELECT')
                     AND has_table_privilege('uvibe.storage_accounting', 'SELECT')

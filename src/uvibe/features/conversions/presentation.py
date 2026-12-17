@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from asyncio import timeout
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -23,11 +24,12 @@ from uvibe.features.conversions.application import (
     ResultPending,
 )
 from uvibe.features.conversions.domain import Failure, Fixture, Job, MediaRequest, Operation, State
-from uvibe.features.media_sources.youtube import validate_youtube_source
+from uvibe.features.media_sources.youtube import YouTubeVideo, validate_youtube_source
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/conversions", tags=["Conversions"])
 DOWNLOAD_TIMEOUT_SECONDS = 30
+type SubmitYouTube = Callable[[str, YouTubeVideo], Awaitable[Job]]
 
 
 class SubmitConversion(BaseModel):
@@ -106,15 +108,21 @@ async def submit(
         ),
     ],
 ) -> ConversionStatus:
-    if isinstance(body, SubmitYouTubeConversion):
-        raise HTTPException(status_code=503, detail="YouTube acquisition unavailable")
     try:
-        workload = (
-            body.repetitions
-            if isinstance(body, SubmitConversion)
-            else MediaRequest(body.operation, body.fixture)
-        )
-        job = await service(request).submit(key, workload)
+        if isinstance(body, SubmitYouTubeConversion):
+            submit_youtube: SubmitYouTube | None = getattr(
+                request.app.state, "submit_youtube", None
+            )
+            if submit_youtube is None:
+                raise HTTPException(status_code=503, detail="YouTube acquisition unavailable")
+            job = await submit_youtube(key, validate_youtube_source(body.url))
+        else:
+            workload = (
+                body.repetitions
+                if isinstance(body, SubmitConversion)
+                else MediaRequest(body.operation, body.fixture)
+            )
+            job = await service(request).submit(key, workload)
     except IdempotencyConflict:
         raise HTTPException(
             status_code=409, detail="Idempotency key conflicts with prior request"

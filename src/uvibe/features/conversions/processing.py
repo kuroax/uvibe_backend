@@ -22,13 +22,13 @@ from uvibe.features.conversions.application import (
     ProcessingFailed,
     require_trusted_workload,
 )
-from uvibe.features.conversions.domain import Attempt, Failure, Fixture, MediaRequest
+from uvibe.features.conversions.domain import Attempt, Failure, Fixture, MediaRequest, Operation
 from uvibe.features.conversions.media import (
     DURATION_TOLERANCE,
-    FIXTURE_FORMAT,
+    INPUT_FORMAT,
     MediaEngine,
     MediaInspectionError,
-    plan_media,
+    plan_operation,
     require_supported_source,
     verify_media,
 )
@@ -55,7 +55,13 @@ class TrustedProcessor:
             )
             return None
         if isinstance(attempt.workload, MediaRequest):
-            return await self.prepare_media(attempt, attempt.workload, checkpoint)
+            request = attempt.workload
+            require_supported_source(request)
+            return await self.prepare_media(
+                attempt, request.operation, self.open_fixture(request.fixture), checkpoint
+            )
+        if not isinstance(attempt.workload, int):
+            raise ProcessingFailed(Failure.UNSUPPORTED)
         repetitions = attempt.workload
         payload = BLOCK * repetitions
         artifact = Artifact(attempt.artifact_id, len(payload), hashlib.sha256(payload).hexdigest())
@@ -92,26 +98,29 @@ class TrustedProcessor:
         return PreparedResult(artifact, partial(self.storage.install, artifact.id))
 
     async def prepare_media(
-        self, attempt: Attempt, request: MediaRequest, checkpoint: Checkpoint
+        self,
+        attempt: Attempt,
+        operation: Operation,
+        input_file: AbstractContextManager[int],
+        checkpoint: Checkpoint,
     ) -> PreparedResult | None:
         started = monotonic()
         deadline = started + self.deadline_seconds
-        require_supported_source(request)
         artifact_id = attempt.artifact_id
         try:
-            with self.open_fixture(request.fixture) as source:
+            with input_file as source:
                 inspection = await self.media.inspect(
-                    source, FIXTURE_FORMAT[request.fixture], checkpoint, deadline
+                    source, INPUT_FORMAT[operation], checkpoint, deadline
                 )
                 if inspection is None:
                     return None
-                plan = plan_media(request, inspection)
+                plan = plan_operation(operation, inspection)
                 self.storage.require_space(ATTEMPT_BYTES, 4, self.storage_headroom_bytes)
                 with self.storage.output(artifact_id) as output:
                     if not await self.media.convert(source, output, plan, checkpoint, deadline):
                         return None
         except MediaInspectionError:
-            # Approved fixture inspection failures indicate an installation or adapter fault.
+            # Inspection of approved input failed in the execution adapter.
             raise ProcessingFailed(Failure.PROCESS) from None
 
         with self.storage.candidate(artifact_id) as reader:
@@ -150,7 +159,7 @@ class TrustedProcessor:
                 "job_id": attempt.dispatch.job_id,
                 "generation": attempt.dispatch.generation,
                 "duration_ms": round((monotonic() - started) * 1000),
-                "outcome": request.operation,
+                "outcome": operation,
                 "artifact_bytes": artifact.size,
             },
         )

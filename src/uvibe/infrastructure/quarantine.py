@@ -132,6 +132,11 @@ class LocalInputs:
         os.fsync(self.root)
 
     def verify(self, sealed: SealedInput) -> None:
+        with self.open_verified(sealed):
+            pass
+
+    @contextmanager
+    def open_verified(self, sealed: SealedInput) -> Iterator[int]:
         with (
             self._directory(sealed.object_id) as directory,
             os.fdopen(os.open(_INPUT, OPEN_READ, dir_fd=directory), "rb") as source,
@@ -144,6 +149,8 @@ class LocalInputs:
             ):
                 raise InvalidQuarantineInput
             _copy_verified(source, sealed.size, sealed.sha256)
+            source.seek(0)
+            yield source.fileno()
 
     def delete(self, object_id: UUID) -> None:
         # Also synchronize absence after a crash between unlink and ledger settlement.
