@@ -22,6 +22,7 @@ from uvibe.features.conversions.application import (
     IdempotencyConflict,
     ResultExpired,
     ResultPending,
+    YouTubeUnavailable,
 )
 from uvibe.features.conversions.domain import Failure, Fixture, Job, MediaRequest, Operation, State
 from uvibe.features.media_sources.youtube import YouTubeVideo, validate_youtube_source
@@ -114,7 +115,7 @@ async def submit(
                 request.app.state, "submit_youtube", None
             )
             if submit_youtube is None:
-                raise HTTPException(status_code=503, detail="YouTube acquisition unavailable")
+                raise YouTubeUnavailable
             job = await submit_youtube(key, validate_youtube_source(body.url))
         else:
             workload = (
@@ -123,6 +124,8 @@ async def submit(
                 else MediaRequest(body.operation, body.fixture)
             )
             job = await service(request).submit(key, workload)
+    except YouTubeUnavailable:
+        raise HTTPException(status_code=503, detail="YouTube acquisition unavailable") from None
     except IdempotencyConflict:
         raise HTTPException(
             status_code=409, detail="Idempotency key conflicts with prior request"

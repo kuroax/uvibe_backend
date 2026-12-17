@@ -9,9 +9,13 @@ from psycopg import sql
 with psycopg.connect(os.environ["UVIBE_SCOPED_ADMIN_DSN"]) as conn:
     conn.execute("CREATE SCHEMA uvibe")
     for migration in (
+        "001_jobs.sql",
+        "003_media_profiles.sql",
         "004_scoped_acquisition.sql",
         "005_isolated_fetch.sql",
         "006_owned_import.sql",
+        "007_sealed_conversion_input.sql",
+        "008_youtube_pilot_handoff.sql",
     ):
         conn.execute(files("uvibe.infrastructure.database").joinpath(migration).read_text())
     conn.execute(

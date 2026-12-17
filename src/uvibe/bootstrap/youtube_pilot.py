@@ -1,0 +1,211 @@
+"""Explicit pilot composition. Standard API and Worker startup never import it."""
+
+import asyncio
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, AbstractContextManager
+from dataclasses import dataclass, field
+from typing import BinaryIO, Protocol
+from uuid import UUID, uuid4
+
+from uvibe.features.artifacts.application import MAX_ARTIFACT_BYTES
+from uvibe.features.conversions.application import (
+    Checkpoint,
+    JobStore,
+    PreparedResult,
+    ProcessingFailed,
+    YouTubeUnavailable,
+)
+from uvibe.features.conversions.domain import Attempt, Failure, Job, Operation, SealedMediaRequest
+from uvibe.features.conversions.media import MAX_MEDIA_SECONDS
+from uvibe.features.media_sources.acquisition import AcquisitionRejected
+from uvibe.features.media_sources.coordinator import InvalidQuarantineInput, Receipt
+from uvibe.features.media_sources.scoped import Principal
+from uvibe.features.media_sources.youtube import YouTubeVideo
+from uvibe.features.media_sources.youtube_pilot import PilotNetworkGrant
+from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
+from uvibe.infrastructure.multimedia.protocol import MAX_INPUT_BYTES
+from uvibe.infrastructure.quarantine import LocalInputs, LocalQuarantine
+
+type PrepareMedia = Callable[
+    [Attempt, Operation, AbstractContextManager[int], Checkpoint],
+    Awaitable[PreparedResult | None],
+]
+
+
+@dataclass(frozen=True, slots=True)
+class PilotLimits:
+    container: str
+    codec: str
+    input_bytes: int
+    output_bytes: int
+    media_seconds: int
+    download_seconds: int
+
+    def compatible(self, grant: PilotNetworkGrant) -> bool:
+        return (
+            (self.container, self.codec) == ("mp4", "aac")
+            and 0 < self.input_bytes <= min(grant.max_bytes, MAX_INPUT_BYTES)
+            and 0 < self.output_bytes <= MAX_ARTIFACT_BYTES
+            and self.media_seconds == MAX_MEDIA_SECONDS
+            and 0 < self.download_seconds < 20
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class GuestReceipt:
+    boundary_id: UUID
+    video: YouTubeVideo
+    origin: str
+    duration: float
+    size: int
+    sha256: str
+    stream: BinaryIO = field(repr=False)
+
+
+class ApprovedGuest(Protocol):
+    """Trusted controller of an independently reviewed network and execution boundary."""
+
+    @property
+    def provider_method(self) -> str: ...
+    @property
+    def runtime(self) -> str: ...
+    @property
+    def review_id(self) -> UUID: ...
+    @property
+    def limits(self) -> PilotLimits: ...
+
+    def download(
+        self, grant: PilotNetworkGrant, conversion_token: UUID, boundary_id: UUID
+    ) -> AbstractAsyncContextManager[GuestReceipt]:
+        """Yield an attested handoff only after verified exit. Join teardown on cancellation."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class YouTubePilot:
+    ledger: PostgresAcquisitions
+    quarantine: LocalQuarantine
+    principal: Principal
+    guest: ApprovedGuest
+    prepare_media: PrepareMedia
+
+    async def submit(
+        self, jobs: JobStore, acquisition_id: UUID, key: str, video: YouTubeVideo
+    ) -> Job:
+        grant = await self.ledger.pilot_grant(acquisition_id)
+        if (
+            grant is None
+            or not grant.authorizes(self.principal, video)
+            or not self._approved(grant)
+        ):
+            raise YouTubeUnavailable
+        return await jobs.submit(key, SealedMediaRequest(Operation.EXTRACT_MP3, acquisition_id))
+
+    def _approved(self, grant: PilotNetworkGrant) -> bool:
+        return (
+            self.guest.provider_method == "yt-dlp"
+            and self.guest.runtime == "dedicated-linux-arm64-guest"
+            and self.guest.review_id == grant.review_id
+            and self.guest.limits.compatible(grant)
+        )
+
+    async def prepare(self, attempt: Attempt, checkpoint: Checkpoint) -> PreparedResult | None:
+        workload = attempt.workload
+        if (
+            not isinstance(workload, SealedMediaRequest)
+            or workload.operation != Operation.EXTRACT_MP3
+        ):
+            raise ProcessingFailed(Failure.UNSUPPORTED)
+        grant = await self.ledger.pilot_grant(workload.acquisition_id)
+        if grant is None or grant.principal_id != self.principal.id or not self._approved(grant):
+            raise ProcessingFailed(Failure.UNSUPPORTED)
+        if not await checkpoint():
+            return None
+
+        with self.quarantine.access() as files:
+            boundary_id = uuid4()
+            if not await self.ledger.admit(
+                grant,
+                files.boundary_id,
+                fetch_boundary_id=boundary_id,
+                conversion_token=attempt.token,
+            ):
+                raise ProcessingFailed(Failure.UNSUPPORTED)
+            token = await self.ledger.claim(
+                grant,
+                files.boundary_id,
+                fetch_boundary_id=boundary_id,
+                conversion_token=attempt.token,
+            )
+            if token is None:
+                return None
+            try:
+                async with asyncio.TaskGroup() as tasks:
+                    transfer = tasks.create_task(
+                        self._receive(files, grant, attempt.token, token, boundary_id)
+                    )
+                    while not transfer.done():
+                        await asyncio.wait({transfer}, timeout=0.1)
+                        if not transfer.done() and not await checkpoint():
+                            transfer.cancel()
+                receipt = None if transfer.cancelled() else transfer.result()
+                if receipt is None or not await self.ledger.accept(grant, token, receipt):
+                    await self.ledger.fail(grant.acquisition_id, token, "pilot_handoff_failed")
+                    raise ProcessingFailed(Failure.UNSUPPORTED)
+            except asyncio.CancelledError:
+                await self.ledger.fail(grant.acquisition_id, token, "execution_cancelled")
+                raise
+
+            sealed = await self.ledger.reference(
+                grant.acquisition_id, self.principal, files.boundary_id
+            )
+            if sealed is None:
+                raise ProcessingFailed(Failure.UNSUPPORTED)
+            result = await self.prepare_media(
+                attempt, workload.operation, files.open_verified(sealed), checkpoint
+            )
+            if result is not None and result.metadata.size > self.guest.limits.output_bytes:
+                raise ProcessingFailed(Failure.RESOURCE)
+            return result
+
+    async def _receive(
+        self,
+        files: LocalInputs,
+        grant: PilotNetworkGrant,
+        conversion_token: UUID,
+        token: UUID,
+        boundary_id: UUID,
+    ) -> Receipt | None:
+        async def chunks(stream: BinaryIO) -> AsyncIterator[bytes]:
+            while await self.ledger.active(grant.acquisition_id, token, pilot=True):
+                chunk = stream.read(8192)
+                if not chunk:
+                    return
+                yield chunk
+            raise AcquisitionRejected("pilot_attempt_lost")
+
+        limits = self.guest.limits
+        try:
+            async with (
+                asyncio.timeout(limits.download_seconds),
+                self.guest.download(grant, conversion_token, boundary_id) as received,
+            ):
+                if received.boundary_id != boundary_id:
+                    return None
+                if not await self.ledger.confirm_fetch_exit(boundary_id):
+                    return None
+                if (
+                    received.video != grant.video
+                    or not grant.permits_origin(received.origin)
+                    or not 0 < received.duration <= limits.media_seconds
+                    or not 0 < received.size <= limits.input_bytes
+                    or not re.fullmatch(r"[0-9a-f]{64}", received.sha256)
+                ):
+                    return None
+                size, sha256 = await files.protect_import(
+                    token, chunks(received.stream), received.size, received.sha256
+                )
+                return Receipt(received.origin, size, sha256)
+        except AcquisitionRejected, InvalidQuarantineInput, OSError, TimeoutError:
+            return None

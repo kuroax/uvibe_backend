@@ -231,6 +231,10 @@ class PostgresJobs:
                 if as_workload(existing) != workload:
                     raise IdempotencyConflict
                 return as_job(existing)
+            if isinstance(workload, SealedMediaRequest) and await one(
+                conn, "SELECT id FROM uvibe.jobs WHERE acquisition_id = %s", workload.acquisition_id
+            ):
+                raise IdempotencyConflict
             if not await self.has_capacity(conn):
                 raise CapacityExceeded
             job_id = uuid4()

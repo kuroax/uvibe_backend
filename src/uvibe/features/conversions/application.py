@@ -32,6 +32,10 @@ class CapacityExceeded(Exception):
     pass
 
 
+class YouTubeUnavailable(Exception):
+    pass
+
+
 class DatabaseUnavailable(Exception):
     pass
 

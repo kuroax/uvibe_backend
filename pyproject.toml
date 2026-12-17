@@ -181,7 +181,16 @@ ignore_imports = [
     "uvibe.bootstrap.owned_import -> uvibe.infrastructure.owned_input",
     "uvibe.bootstrap.owned_import -> uvibe.infrastructure.database.acquisitions",
     "uvibe.bootstrap.owned_import -> uvibe.infrastructure.quarantine",
+    "uvibe.bootstrap.youtube_pilot -> uvibe.features.media_sources.coordinator",
+    "uvibe.bootstrap.youtube_pilot -> uvibe.infrastructure.database.acquisitions",
+    "uvibe.bootstrap.youtube_pilot -> uvibe.infrastructure.quarantine",
 ]
+
+[[tool.importlinter.contracts]]
+name = "Standard composition roots cannot activate the YouTube pilot"
+type = "forbidden"
+source_modules = ["uvibe.bootstrap.api", "uvibe.bootstrap.worker", "uvibe.bootstrap.runtime"]
+forbidden_modules = ["uvibe.bootstrap.youtube_pilot"]
 
 
 [[tool.importlinter.contracts]]

@@ -197,6 +197,7 @@ def disposable_project(home: Path) -> Iterator[Project]:
             "Applied business 005",
             "Applied business 006",
             "Applied business 007",
+            "Applied business 008",
         ]
         eventually(lambda: sandbox.http("/health/ready")[0], lambda code: code == 200)
         code, data = sandbox.http("/conversions", method="POST", key="pending-storage-audit")
@@ -417,6 +418,7 @@ def test_existing_schema_upgrade_preserves_retained_artifacts(project: Project) 
         "Applied business 005",
         "Applied business 006",
         "Applied business 007",
+        "Applied business 008",
     ]
     assert not project.compose(*command)
     assert project.sql(r"""
@@ -727,7 +729,8 @@ EXECUTOR_PYTHON = "/usr/local/bin/python"
 SOCKET = "/run/uvibe-media/executor.sock"
 
 
-def test_controlled_youtube_conversion(fault_project: Project) -> None:
+@pytest.mark.parametrize("pilot_handoff", [False, True], ids=["owned-import", "network-handoff"])
+def test_controlled_youtube_conversion(fault_project: Project, pilot_handoff: bool) -> None:
     project = fault_project
     code, body = project.http(
         "/conversions",
@@ -744,6 +747,11 @@ def test_controlled_youtube_conversion(fault_project: Project) -> None:
         "GRANT USAGE ON SCHEMA uvibe TO uvibe_import_test;"
         "GRANT SELECT, INSERT, UPDATE ON uvibe.acquisitions TO uvibe_import_test;"
     )
+    if pilot_handoff:
+        project.sql(
+            "GRANT SELECT ON uvibe.jobs, uvibe.attempts TO uvibe_import_test;"
+            "GRANT UPDATE (updated_at) ON uvibe.jobs TO uvibe_import_test;"
+        )
     project.compose("up", "--no-build", "-d", "--wait", EXECUTOR)
     project.env["UVIBE_IMPORT_TEST_PASSWORD"] = password
     project.env["UVIBE_WORKER_IMAGE"] = os.getenv(
@@ -763,7 +771,11 @@ def test_controlled_youtube_conversion(fault_project: Project) -> None:
         PYTHON,
         "worker",
         "-m",
-        "tests.fixtures.youtube_conversion",
+        (
+            "tests.fixtures.youtube_pilot_handoff"
+            if pilot_handoff
+            else "tests.fixtures.youtube_conversion"
+        ),
     )
     print(output)
     assert project.compose("logs", "--no-log-prefix", EXECUTOR).splitlines()[-4:] == [
