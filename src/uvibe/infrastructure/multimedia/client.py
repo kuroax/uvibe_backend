@@ -161,6 +161,9 @@ async def exchange[T](
 
 
 class IsolatedMedia:
+    def __init__(self, *, mp3_validation_bytes: int | None = None) -> None:
+        self.mp3_validation_bytes = mp3_validation_bytes
+
     async def request[T](
         self,
         action: Action,
@@ -176,7 +179,12 @@ class IsolatedMedia:
         if not await observe_checkpoint(checkpoint):
             return None
         info = os.fstat(source)
-        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_INPUT_BYTES:
+        limit = MAX_INPUT_BYTES
+        if self.mp3_validation_bytes is not None:
+            if container != Container.MP3 or action == Action.CONVERT:
+                raise MediaInspectionError
+            limit = self.mp3_validation_bytes
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
             raise MediaInspectionError
         writer = None
         try:

@@ -171,7 +171,7 @@ def parse_probe(payload: bytes, size: int, *, webm: bool = False) -> Media:
     )
 
 
-def parse_progress(payload: bytes) -> float:
+def parse_progress(payload: bytes, *, max_seconds: float = MAX_MEDIA_SECONDS) -> float:
     if not 0 < len(payload) <= PROBE_OUTPUT_BYTES or not payload.endswith(b"\n"):
         raise ProcessingFailed(Failure.INTEGRITY)
     lines = payload[:-1].split(b"\n")
@@ -185,7 +185,7 @@ def parse_progress(payload: bytes) -> float:
                 elapsed = fields.get(b"out_time_us", b"")
                 if re.fullmatch(rb"[0-9]{1,9}", elapsed):
                     seconds = int(elapsed) / 1_000_000
-                    if 0 < seconds <= MAX_MEDIA_SECONDS + DURATION_TOLERANCE:
+                    if 0 < seconds <= max_seconds + DURATION_TOLERANCE:
                         return seconds
             if value == b"continue" and line_number < len(lines) and b"out_time_us" in fields:
                 fields.clear()

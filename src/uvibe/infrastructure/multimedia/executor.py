@@ -24,6 +24,7 @@ from uvibe.infrastructure.multimedia.protocol import (
     CHUNK_BYTES,
     EXECUTOR_PEER,
     IO_SECONDS,
+    MAX_INPUT_BYTES,
     SOCKET_PATH,
     UPLOADED,
     WORKER_PEER,
@@ -87,6 +88,8 @@ async def execute_request(
     output: BinaryIO,
     control: asyncio.Task[bytes],
     deadline: float,
+    *,
+    max_input_bytes: int,
 ) -> tuple[Receipt, bytes]:
     async def connected() -> bool:
         return not control.done()
@@ -111,7 +114,9 @@ async def execute_request(
                 status = Status.OK if 0 < size <= MAX_ARTIFACT_BYTES else Status.INVALID_OUTPUT
                 return Receipt(status, size if status == Status.OK else 0), b""
             case Action.INSPECT:
-                payload = await native.probe(source, request.container, connected, deadline)
+                payload = await native.probe(
+                    source, request.container, connected, deadline, max_input_bytes=max_input_bytes
+                )
             case Action.DECODE:
                 payload = await native.decode_progress(
                     source, request.container, connected, deadline
@@ -128,12 +133,17 @@ async def execute_request(
     return Receipt(Status.OK, len(payload)), payload
 
 
-async def serve_request(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+async def serve_request(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    *,
+    mp3_validation_bytes: int | None = None,
+) -> None:
     try:
         async with asyncio.timeout(IO_SECONDS):
             writer.write(ADMITTED)
             await writer.drain()
-            request = await Request.read(reader)
+            request = await Request.read(reader, mp3_validation_bytes=mp3_validation_bytes)
         deadline = monotonic() + request.budget_ms / 1000
         with TemporaryFile(dir=SCRATCH, buffering=0) as incoming:
             try:
@@ -157,7 +167,12 @@ async def serve_request(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             control = asyncio.create_task(reader.read(1))
             try:
                 receipt, payload = await execute_request(
-                    request, media.fileno(), output, control, deadline
+                    request,
+                    media.fileno(),
+                    output,
+                    control,
+                    deadline,
+                    max_input_bytes=mp3_validation_bytes or MAX_INPUT_BYTES,
                 )
                 if control.done():
                     if control.result():
@@ -181,12 +196,12 @@ async def serve_request(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         return
 
 
-async def serve() -> None:
+async def serve(*, mp3_validation_bytes: int | None = None) -> None:
     active: asyncio.Task[None] | None = None
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            await serve_request(reader, writer)
+            await serve_request(reader, writer, mp3_validation_bytes=mp3_validation_bytes)
         except Exception:
             abort_boundary()
         finally:
@@ -227,7 +242,7 @@ async def serve() -> None:
             await server.serve_forever()
 
 
-def require_resource_limits() -> None:
+def require_resource_limits(*, scratch_bytes: int = 1024**2) -> None:
     if Path("/proc/self/cgroup").read_text().strip() != "0::/":
         raise RuntimeError("media executor requires private cgroup v2")
     try:
@@ -250,7 +265,7 @@ def require_resource_limits() -> None:
         filesystem = after.split()[0]
         mounts[point] = (filesystem, set(mount_options.split(",")))
     for directory, mode, byte_limit, inode_limit in (
-        (SCRATCH, 0o700, 1024**2, 64),
+        (SCRATCH, 0o700, scratch_bytes, 64),
         (Path(SOCKET_PATH).parent, 0o711, 64 * 1024, 32),
     ):
         filesystem, options = mounts.get(str(directory), ("", set()))
@@ -267,7 +282,7 @@ def require_resource_limits() -> None:
             raise RuntimeError(f"invalid media executor mount: {directory}")
 
 
-def require_container() -> None:
+def require_container(*, scratch_bytes: int = 1024**2) -> None:
     if (
         sys.platform != "linux"
         or (os.geteuid(), os.getegid()) != EXECUTOR_PEER
@@ -296,21 +311,21 @@ def require_container() -> None:
         or any(int(status[key], 16) for key in ("CapEff", "CapPrm", "CapBnd", "CapAmb"))
     ):
         raise RuntimeError("missing media executor confinement")
-    require_resource_limits()
+    require_resource_limits(scratch_bytes=scratch_bytes)
     # Linux PR_SET_DUMPABLE prevents the same-UID native child opening our /proc descriptors.
     if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) != 0:
         raise RuntimeError("cannot protect media executor descriptors")
 
 
-def main() -> None:
+def main(*, mp3_validation_bytes: int | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:
-        require_container()
+        require_container(scratch_bytes=(mp3_validation_bytes or 0) + 1024**2)
     except RuntimeError as exc:
         logger.error("media executor startup rejected: %s", exc)
         raise SystemExit(1) from None
     try:
-        asyncio.run(serve())
+        asyncio.run(serve(mp3_validation_bytes=mp3_validation_bytes))
     except Exception as exc:
         logger.error("media executor failed: %s", type(exc).__name__)
         raise SystemExit(1) from None

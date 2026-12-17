@@ -17,6 +17,8 @@ from uuid import UUID
 
 import pytest
 
+from tests.fixtures.controlled_converter import MAX_MP3_BYTES
+from tests.fixtures.controlled_mp3_conversion import URL as CONTROLLED_MP3_URL
 from tests.fixtures.youtube_conversion import URL as YOUTUBE_URL
 
 pytestmark = pytest.mark.skipif(
@@ -198,6 +200,7 @@ def disposable_project(home: Path) -> Iterator[Project]:
             "Applied business 006",
             "Applied business 007",
             "Applied business 008",
+            "Applied business 009",
         ]
         eventually(lambda: sandbox.http("/health/ready")[0], lambda code: code == 200)
         code, data = sandbox.http("/conversions", method="POST", key="pending-storage-audit")
@@ -419,6 +422,7 @@ def test_existing_schema_upgrade_preserves_retained_artifacts(project: Project) 
         "Applied business 006",
         "Applied business 007",
         "Applied business 008",
+        "Applied business 009",
     ]
     assert not project.compose(*command)
     assert project.sql(r"""
@@ -727,6 +731,63 @@ def test_trusted_multimedia_profiles(project: Project) -> None:
 EXECUTOR = "media-executor"
 EXECUTOR_PYTHON = "/usr/local/bin/python"
 SOCKET = "/run/uvibe-media/executor.sock"
+
+
+def test_controlled_youtube_url_to_mp3(fault_project: Project, tmp_path: Path) -> None:
+    project = fault_project
+    code, body = project.http(
+        "/conversions",
+        method="POST",
+        key=secrets.token_hex(16),
+        media={"operation": "extract-mp3", "url": CONTROLLED_MP3_URL},
+    )
+    assert (code, json.loads(body)) == (503, {"detail": "YouTube acquisition unavailable"})
+    assert project.sql("SELECT count(*) FROM uvibe.jobs") == "0"
+
+    override = tmp_path / "controlled-mp3.yaml"
+    override.write_text(f"""\
+services:
+  media-executor:
+    command:
+      - {EXECUTOR_PYTHON}
+      - -c
+      - >-
+        from uvibe.infrastructure.multimedia.executor import main;
+        main(mp3_validation_bytes={MAX_MP3_BYTES})
+    tmpfs: !override
+      - /scratch:size=8m,nr_inodes=64,mode=0700,uid=10003,gid=10001,nosuid,nodev,noexec
+""")
+    project.env["COMPOSE_FILE"] = os.pathsep.join(map(str, (ROOT / "compose.yaml", override)))
+    project.compose("up", "--no-build", "-d", "--wait", EXECUTOR)
+    assert (
+        project.docker(
+            "inspect", "--format", "{{.HostConfig.NetworkMode}}", project.identifier(EXECUTOR)
+        )
+        == "none"
+    )
+    project.env["UVIBE_WORKER_IMAGE"] = os.getenv(
+        "UVIBE_VERIFICATION_IMAGE", "uvibe-durable-tests:local"
+    )
+    output = project.compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "-e",
+        "UVIBE_API_PASSWORD",
+        "-e",
+        "UVIBE_WORKER_PASSWORD",
+        "--entrypoint",
+        PYTHON,
+        "worker",
+        "-m",
+        "tests.fixtures.controlled_mp3_conversion",
+    )
+    print(output)
+    assert project.compose("logs", "--no-log-prefix", EXECUTOR).splitlines()[-3:] == [
+        "media inspect ok",
+        "media decode ok",
+        "media inspect invalid_media",
+    ]
 
 
 @pytest.mark.parametrize("pilot_handoff", [False, True], ids=["owned-import", "network-handoff"])

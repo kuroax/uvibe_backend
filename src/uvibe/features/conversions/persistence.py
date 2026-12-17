@@ -12,7 +12,6 @@ from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from uvibe.features.artifacts.application import (
-    ATTEMPT_BYTES,
     MAX_ARTIFACT_BYTES,
     Artifact,
     StorageSpace,
@@ -37,6 +36,7 @@ from uvibe.features.conversions.domain import (
     SealedMediaRequest,
     State,
     Workload,
+    YouTubeMediaRequest,
 )
 from uvibe.infrastructure.database.connections import translate_database_error
 from uvibe.infrastructure.queue import Queue
@@ -55,6 +55,8 @@ def as_workload(row: DictRow) -> Workload:
         return int(row["repetitions"])
     if row["acquisition_id"] is not None:
         return SealedMediaRequest(Operation(row["operation"]), row["acquisition_id"])
+    if row["youtube_video_id"] is not None:
+        return YouTubeMediaRequest(row["youtube_video_id"])
     return MediaRequest(Operation(row["operation"]), Fixture(row["fixture"]))
 
 
@@ -160,6 +162,7 @@ class PostgresJobs:
     max_reserved_bytes: int
     storage_headroom_bytes: int
     storage_space: Callable[[], StorageSpace]
+    max_artifact_bytes: int = MAX_ARTIFACT_BYTES
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[AsyncConnection[Any]]:
@@ -184,17 +187,18 @@ class PostgresJobs:
         if row is None:
             return False
         used, working = row["used"], row["working"]
-        reserved_bytes = working * ATTEMPT_BYTES + (used - working) * MAX_ARTIFACT_BYTES
+        attempt_bytes = 2 * self.max_artifact_bytes
+        reserved_bytes = working * attempt_bytes + (used - working) * self.max_artifact_bytes
         available_bytes = None
         if not row["consistent"]:
             outcome = "accounting_inconsistent"
-        elif used >= self.max_reserved or reserved_bytes + ATTEMPT_BYTES > self.max_reserved_bytes:
+        elif used >= self.max_reserved or reserved_bytes + attempt_bytes > self.max_reserved_bytes:
             outcome = "logical_capacity"
         else:
             try:
                 space = self.storage_space()
                 available_bytes = space.available_bytes
-                needed = self.storage_headroom_bytes + (working + 1) * ATTEMPT_BYTES
+                needed = self.storage_headroom_bytes + (working + 1) * attempt_bytes
                 outcome = (
                     "admitted"
                     if space.can_allocate(needed, 16 + (working + 1) * 4)
@@ -209,7 +213,7 @@ class PostgresJobs:
                 "outcome": outcome,
                 "reserved_attempts": used,
                 "reserved_bytes": reserved_bytes,
-                "requested_bytes": ATTEMPT_BYTES,
+                "requested_bytes": attempt_bytes,
                 "available_bytes": available_bytes,
             },
         )
@@ -242,9 +246,10 @@ class PostgresJobs:
                 conn,
                 """INSERT INTO uvibe.jobs
                     (id, idempotency_key, repetitions, operation, fixture, acquisition_id,
+                     youtube_video_id,
                      state, generation,
                      attempt_limit, next_check_at)
-                   VALUES (%s, %s, %s, %s, %s, %s, 'queued', 1, %s, clock_timestamp())
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, 'queued', 1, %s, clock_timestamp())
                    RETURNING *""",
                 job_id,
                 key,
@@ -252,6 +257,7 @@ class PostgresJobs:
                 None if isinstance(workload, int) else workload.operation.value,
                 workload.fixture.value if isinstance(workload, MediaRequest) else None,
                 workload.acquisition_id if isinstance(workload, SealedMediaRequest) else None,
+                workload.video_id if isinstance(workload, YouTubeMediaRequest) else None,
                 self.max_attempts,
             )
             if row is None:
@@ -437,6 +443,7 @@ class PostgresJobs:
                     AND has_column_privilege('uvibe.jobs', 'operation', 'SELECT,INSERT')
                     AND has_column_privilege('uvibe.jobs', 'fixture', 'SELECT,INSERT')
                     AND has_column_privilege('uvibe.jobs', 'acquisition_id', 'SELECT,INSERT')
+                    AND has_column_privilege('uvibe.jobs', 'youtube_video_id', 'SELECT,INSERT')
                     AND has_table_privilege('uvibe.attempts', 'INSERT')
                     AND has_table_privilege('uvibe.artifacts', 'SELECT')
                     AND has_table_privilege('uvibe.storage_accounting', 'SELECT')

@@ -114,7 +114,9 @@ class Request:
         return frame(fields)
 
     @classmethod
-    async def read(cls, reader: asyncio.StreamReader) -> Request:
+    async def read(
+        cls, reader: asyncio.StreamReader, *, mp3_validation_bytes: int | None = None
+    ) -> Request:
         data = await read_header(reader)
         base = {"v", "id", "action", "format", "size", "budget_ms"}
         try:
@@ -123,6 +125,10 @@ class Request:
                 raise ProtocolError
             action = Action(wire_string(data["action"]))
             container = Container(wire_string(data["format"]))
+            if mp3_validation_bytes is not None and (
+                container != Container.MP3 or action == Action.CONVERT
+            ):
+                raise ProtocolError
             if action == Action.CONVERT:
                 if set(data) != base | {"profile", "audio", "video"}:
                     raise ProtocolError
@@ -140,7 +146,7 @@ class Request:
                 identity,
                 action,
                 container,
-                bounded_int(data["size"], 1, MAX_INPUT_BYTES),
+                bounded_int(data["size"], 1, mp3_validation_bytes or MAX_INPUT_BYTES),
                 bounded_int(data["budget_ms"], 1, MAX_DEADLINE_MS),
                 profile,
             )

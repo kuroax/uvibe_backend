@@ -24,12 +24,14 @@ from uvibe.features.artifacts.application import (
 from uvibe.filesystem import OPEN_NEW, OPEN_READ, directory_fd
 
 
-def validate(stream: BinaryIO, artifact: Artifact, copy: BinaryIO | None = None) -> None:
+def validate(
+    stream: BinaryIO, artifact: Artifact, max_bytes: int, copy: BinaryIO | None = None
+) -> None:
     metadata = os.fstat(stream.fileno())
     if (
         not stat.S_ISREG(metadata.st_mode)
         or metadata.st_size != artifact.size
-        or not 0 < artifact.size <= MAX_ARTIFACT_BYTES
+        or not 0 < artifact.size <= max_bytes
     ):
         raise InvalidArtifact
     digest = hashlib.sha256()
@@ -48,6 +50,7 @@ def validate(stream: BinaryIO, artifact: Artifact, copy: BinaryIO | None = None)
 @dataclass(frozen=True)
 class PrivateStorage:
     root: Path
+    max_artifact_bytes: int = MAX_ARTIFACT_BYTES
 
     @property
     def staging(self) -> Path:
@@ -131,7 +134,7 @@ class PrivateStorage:
                 os.fdopen(os.open("output", OPEN_READ, dir_fd=stage), "rb") as source,
                 os.fdopen(os.open("verified", OPEN_NEW, 0o440, dir_fd=stage), "wb") as target,
             ):
-                validate(source, artifact, target)
+                validate(source, artifact, self.max_artifact_bytes, target)
                 target.flush()
                 os.fsync(target.fileno())
             os.fsync(stage)
@@ -162,7 +165,7 @@ class PrivateStorage:
                 reader = os.fdopen(os.open(artifact.id.hex, OPEN_READ, dir_fd=objects), "rb")
             try:
                 flock(reader.fileno(), LOCK_SH | LOCK_NB)
-                validate(reader, artifact)
+                validate(reader, artifact, self.max_artifact_bytes)
                 reader.seek(0)
             except BaseException:
                 reader.close()
@@ -235,10 +238,9 @@ class PrivateStorage:
             self.check_inventory_file(entry)
         return artifact_id
 
-    @staticmethod
-    def check_inventory_file(entry: os.DirEntry[str]) -> None:
+    def check_inventory_file(self, entry: os.DirEntry[str]) -> None:
         info = entry.stat(follow_symlinks=False)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_ARTIFACT_BYTES:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > self.max_artifact_bytes:
             raise InvalidArtifact
 
 

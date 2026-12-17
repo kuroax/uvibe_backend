@@ -131,3 +131,11 @@ The Fetch integration requires host Python 3.10 or later and Docker Linux with p
 The `yt-dlp-evaluation` target adds the pinned PyPI wheel for a test-only extractor. Use `--yt-dlp` to exercise synthetic extraction, redirect authorization, sealing and deadline enforcement for synchronous stalls. The image contains no JavaScript runtime or EJS package. Run the Fetch suites serially because they share fixed synthetic subnets. [yt-dlp evaluation ADR](docs/adr/0007-yt-dlp-extraction-evaluation.md).
 
 Run the container suite against a local Docker daemon. It creates and tears down a uniquely named project, credentials and volumes. Executor startup requires the Compose isolation settings, private cgroup v2 with the declared resource bounds, and bounded scratch and IPC tmpfs mounts. [Architecture](docs/architecture.md), [Isolated execution ADR](docs/adr/0004-isolated-media-execution.md), [Repository instructions](AGENTS.md).
+
+Run the controlled URL-to-MP3 integration with the API, executor, and verification images built above.
+
+```sh
+UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s tests/integration/test_durable_containers.py::test_controlled_youtube_url_to_mp3
+```
+
+The test uses a loopback converter with a generated 285-second MP3 at 192 kbps. It verifies the same durable job through download and covers provider failure, invalid media, digest mismatch, an off-origin download path, oversize streaming, deadline, and cancellation.

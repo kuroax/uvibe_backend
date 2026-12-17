@@ -37,7 +37,7 @@ def executor_main(fault):
             os.close(read_end)
             os.close(write_end)
 
-    async def tracked_request(reader, writer):
+    async def tracked_request(reader, writer, **kwargs):
         before = scratch_usage()
         eof = asyncio.Event()
         feed_eof = reader.feed_eof
@@ -71,7 +71,7 @@ def executor_main(fault):
 
         if fault in {"output", "truncated-output"}:
             executor.send_receipt = partial_reply
-        await serve_request(reader, writer)
+        await serve_request(reader, writer, **kwargs)
         assert before == scratch_usage()
 
     def scratch_usage():

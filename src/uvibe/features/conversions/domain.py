@@ -1,8 +1,9 @@
 """Business lifecycle and the authority carried by a claimed attempt."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from typing import ClassVar
 from uuid import UUID
 
 from uvibe.features.artifacts.application import Artifact
@@ -48,7 +49,13 @@ class SealedMediaRequest:
     acquisition_id: UUID
 
 
-type Workload = int | MediaRequest | SealedMediaRequest
+@dataclass(frozen=True)
+class YouTubeMediaRequest:
+    video_id: str = field(repr=False)
+    operation: ClassVar[Operation] = Operation.EXTRACT_MP3
+
+
+type Workload = int | MediaRequest | SealedMediaRequest | YouTubeMediaRequest
 
 
 @dataclass(frozen=True)

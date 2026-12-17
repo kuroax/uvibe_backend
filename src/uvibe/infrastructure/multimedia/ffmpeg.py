@@ -199,10 +199,16 @@ async def execute(
 
 class FFmpeg:
     async def probe(
-        self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
+        self,
+        fd: int,
+        container: Container,
+        checkpoint: Checkpoint,
+        deadline: float,
+        *,
+        max_input_bytes: int = MAX_INPUT_BYTES,
     ) -> bytes | None:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_INPUT_BYTES:
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= max_input_bytes:
             raise MediaInspectionError
         if container == Container.WEBM:
             require_webm_header(os.pread(fd, info.st_size, 0))

@@ -213,10 +213,13 @@ source_modules = ["uvibe.bootstrap", "uvibe.features.conversions", "uvibe.infras
 forbidden_modules = ["uvibe.infrastructure.fetch"]
 
 [[tool.importlinter.contracts]]
-name = "Application code cannot import the synthetic extractor fixtures"
+name = "Application code cannot import synthetic provider fixtures"
 type = "forbidden"
 source_modules = ["uvibe"]
-forbidden_modules = ["tests.fixtures.yt_dlp_evaluation", "tests.fixtures.yt_dlp_provider"]
+forbidden_modules = [
+    "tests.fixtures.yt_dlp_evaluation", "tests.fixtures.yt_dlp_provider",
+    "tests.fixtures.controlled_converter", "tests.fixtures.controlled_mp3_conversion",
+]
 
 [[tool.importlinter.contracts]]
 name = "Private owned import cannot use network acquisition or multimedia adapters"
