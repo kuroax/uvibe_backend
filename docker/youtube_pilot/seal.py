@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
+from uuid import UUID
 
 MAX_BYTES = 32 * 1024**2
 MAX_RECEIPT_BYTES = 4096
@@ -37,7 +38,7 @@ def read_receipt(path: Path, uid: int) -> dict[str, object]:
         return data
 
 
-def seal(root: Path) -> None:
+def seal(root: Path, *, report: bool = True) -> None:
     client = read_receipt(root / "acquired/receipt.json", 10005)
     proxy = read_receipt(root / "claim/proxy.json", 10006)
     agreed = {key: client[key] for key in ("video_id", "size", "sha256", "origin")}
@@ -70,7 +71,8 @@ def seal(root: Path) -> None:
         json.dump(client, receipt)
         os.fchown(receipt.fileno(), 10005, 10005)
         os.fchmod(receipt.fileno(), 0o400)
-    print(f"Admitted {size} verified bytes from the expected YouTube video.")
+    if report:
+        print(f"Admitted {size} verified bytes from the expected YouTube video.")
 
 
 def publish(source: BinaryIO, result: Path, uid: int, gid: int) -> None:
@@ -94,6 +96,30 @@ def publish(source: BinaryIO, result: Path, uid: int, gid: int) -> None:
         os.close(directory)
 
 
+def handoff(
+    root: Path, acquisition_id: str, conversion_token: str, boundary_id: str, output: BinaryIO
+) -> None:
+    for identity in (acquisition_id, conversion_token, boundary_id):
+        if str(UUID(identity)) != identity:
+            raise ValueError("invalid pilot handoff identity")
+    seal(root, report=False)
+    receipt = read_receipt(root / "admitted/receipt.json", 10005)
+    header = {
+        "acquisition_id": acquisition_id,
+        "conversion_token": conversion_token,
+        "boundary_id": boundary_id,
+        "video_id": receipt["video_id"],
+        "origin": f"https://{receipt['origin']}",
+        "duration": receipt["duration"],
+        "size": receipt["size"],
+        "sha256": receipt["sha256"],
+    }
+    with open_regular(root / "admitted/source.webm", 10005) as source:
+        output.write(json.dumps(header, allow_nan=False).encode("ascii") + b"\n")
+        shutil.copyfileobj(source, output, 65536)
+        output.flush()
+
+
 if __name__ == "__main__":
     os.umask(0o077)
     if len(sys.argv) == 2:
@@ -101,6 +127,12 @@ if __name__ == "__main__":
             seal(Path(sys.argv[1]))
         except KeyError, TypeError, ValueError, OSError:
             raise SystemExit("pilot input integrity check failed") from None
+    elif len(sys.argv) == 6 and sys.argv[1] == "handoff":
+        _, _, root, acquisition, attempt, boundary = sys.argv
+        try:
+            handoff(Path(root), acquisition, attempt, boundary, sys.stdout.buffer)
+        except KeyError, TypeError, ValueError, OSError:
+            raise SystemExit("pilot source handoff failed") from None
     elif len(sys.argv) == 6 and sys.argv[1] == "publish":
         _, _, root, result, uid, gid = sys.argv
         try:

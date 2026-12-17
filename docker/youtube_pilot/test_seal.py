@@ -1,7 +1,9 @@
 import hashlib
 import json
 import os
+from io import BytesIO
 from pathlib import Path
+from uuid import uuid4
 
 import media
 import pytest
@@ -42,6 +44,27 @@ def test_seal_binds_payload_to_both_receipts(handoff: tuple[Path, bytes]) -> Non
     target = root / "admitted/source.webm"
     assert target.read_bytes() == data
     assert target.stat().st_mode & 0o777 == 0o400
+
+
+def test_source_handoff_emits_attempt_binding_and_original_bytes(
+    handoff: tuple[Path, bytes],
+) -> None:
+    root, data = handoff
+    acquisition, claim, boundary = (str(uuid4()) for _ in range(3))
+    output = BytesIO()
+    seal.handoff(root, acquisition, claim, boundary, output)
+    header, payload = output.getvalue().split(b"\n", 1)
+    assert json.loads(header) == {
+        "acquisition_id": acquisition,
+        "conversion_token": claim,
+        "boundary_id": boundary,
+        "video_id": seal.VIDEO_ID,
+        "origin": "https://r1---sn-test.googlevideo.com",
+        "duration": 30,
+        "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+    assert payload == data
 
 
 def test_disagreeing_provenance_receipt_is_rejected(handoff: tuple[Path, bytes]) -> None:

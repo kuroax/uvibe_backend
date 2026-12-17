@@ -2,11 +2,27 @@
 set -eu
 umask 077
 
+authenticated=0
+if [ "${1:-}" = --session-stdin ]; then
+    test ! -t 0 || exit 64
+    authenticated=1
+    shift
+fi
+
+handoff=0
 case "$#" in
-    0) authenticated=0 ;;
-    1)
-        test "$1" = --session-stdin && test ! -t 0 || exit 64
-        authenticated=1 ;;
+    0) ;;
+    4)
+        test "$1" = --handoff || exit 64
+        handoff=1
+        shift
+        for identity do
+            test "${#identity}" -eq 36 &&
+                printf '%s\n' "$identity" |
+                    grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || exit 64
+        done
+        # Keep the handoff stream distinct from launcher diagnostics.
+        exec 3>&1 1>&2 ;;
     *) exit 64 ;;
 esac
 
@@ -14,7 +30,13 @@ test "$(hostname)" = uvibe-pilot
 test "$(uname -m)" = aarch64
 test -z "$(findmnt -rn -t vmhgfs,fuse.vmhgfs-fuse -o TARGET)"
 unset DOCKER_HOST DOCKER_CONTEXT
+if [ -z "${HOME:-}" ]; then
+    HOME=$(getent passwd "$(id -u)" | cut -d: -f6)
+    test -n "$HOME"
+    export HOME
+fi
 test "$(docker context show)" = default
+pilot_scripts=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 
 root=$(mktemp -d "$HOME/uvibe-pilot.XXXXXXXX")
 attempt=$(basename "$root")
@@ -55,6 +77,14 @@ cleanup() {
     for path in $mounted; do
         sudo umount "$path" || cleanup_failed=yes
     done
+    if [ "${handoff:-0}" = 1 ] && [ -z "$cleanup_failed" ]; then
+        for name in acquired claim admitted ca; do
+            if [ -d "$root/$name" ]; then
+                rmdir "$root/$name" || cleanup_failed=yes
+            fi
+        done
+        rmdir "$root" || cleanup_failed=yes
+    fi
     if [ -z "$cleanup_failed" ]; then
         printf '%s\n' 'Pilot containers exited and scratch mounts were removed.'
     else
@@ -75,7 +105,9 @@ scratch() {
 scratch acquired 34m 10005
 scratch claim 128k 10006
 scratch admitted 34m 10005
-scratch output 34m 10005
+if [ "$handoff" = 0 ]; then
+    scratch output 34m 10005
+fi
 scratch ca 512k "$(id -u)"
 
 openssl req -new -x509 -newkey rsa:3072 -noenc -days 1 -subj "/CN=Uvibe pilot $attempt" \
@@ -229,7 +261,12 @@ exit_container "$proxy_id"
 proxy_id=
 sudo cat "$root/claim/events"
 
-sudo python3 "$(pwd)/docker/youtube_pilot/seal.py" "$root"
+if [ "$handoff" = 1 ]; then
+    sudo python3 "$pilot_scripts/seal.py" handoff "$root" "$@" >&3 3>&-
+    exit
+fi
+
+sudo python3 "$pilot_scripts/seal.py" "$root"
 for mode in convert verify; do
     if [ "$mode" = convert ]; then
         output_mount="type=bind,source=$root/output,target=/output"
@@ -238,7 +275,7 @@ for mode in convert verify; do
     fi
     job_id=$(create --network none --user 10005:10005 \
         --mount "$output_mount" --mount "type=bind,source=$root/admitted,target=/admitted,readonly" \
-        --mount "type=bind,source=$(pwd)/docker/youtube_pilot/media.py,target=/pilot.py,readonly" \
+        --mount "type=bind,source=$pilot_scripts/media.py,target=/pilot.py,readonly" \
         --entrypoint /usr/local/bin/python uvibe-pilot-executor:local /pilot.py "$mode")
     run_job
 done

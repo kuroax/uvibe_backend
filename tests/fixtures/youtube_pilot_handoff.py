@@ -5,9 +5,10 @@ import hashlib
 import json
 import os
 import platform
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AbstractContextManager, asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+import sys
+from collections.abc import AsyncIterator
+from contextlib import AbstractContextManager, asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -20,7 +21,7 @@ from httpx2 import ASGITransport, AsyncClient, Response
 from tests.fixtures.youtube_conversion import URL, VIDEO, run_tool, settings
 from uvibe.bootstrap.api import create_app
 from uvibe.bootstrap.runtime import job_store
-from uvibe.bootstrap.youtube_pilot import GuestReceipt, PilotLimits, YouTubePilot
+from uvibe.bootstrap.youtube_pilot import GuestReceipt, PilotLimits, SubprocessGuest, YouTubePilot
 from uvibe.features.artifacts.storage import PrivateStorage
 from uvibe.features.conversions.application import Checkpoint, ExecuteConversion
 from uvibe.features.conversions.domain import Dispatch
@@ -39,85 +40,10 @@ from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
 from uvibe.infrastructure.database.connections import database
 from uvibe.infrastructure.multimedia.client import IsolatedMedia
 from uvibe.infrastructure.multimedia.protocol import MAX_INPUT_BYTES
-from uvibe.infrastructure.owned_input import reviewed_input
 from uvibe.infrastructure.quarantine import LocalQuarantine
 from uvibe.infrastructure.queue import QUEUE, Queue
 
 ORIGIN = "rr1---sn-test.googlevideo.com"
-DURATION = 1.75
-
-
-@dataclass(frozen=True, slots=True)
-class ProducerExit:
-    pid: int
-    status: int
-    file: Path
-
-
-@dataclass(frozen=True, slots=True)
-class ControlledGuest:
-    review_id: UUID
-    limits: PilotLimits
-    root: Path
-    on_exit: Callable[[UUID, ProducerExit], Awaitable[None]]
-    mismatched: bool
-    provider_method: str = "yt-dlp"
-    runtime: str = "dedicated-linux-arm64-guest"
-
-    @asynccontextmanager
-    async def download(
-        self, grant: PilotNetworkGrant, conversion_token: UUID, boundary_id: UUID
-    ) -> AsyncIterator[GuestReceipt]:
-        with TemporaryDirectory(dir=self.root, prefix="producer-") as directory:
-            path = Path(directory) / "source.webm"
-            producer = await asyncio.create_subprocess_exec(
-                "/usr/bin/ffmpeg",
-                "-nostdin",
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                f"sine=frequency=713:sample_rate=48000:duration={DURATION}",
-                "-c:a",
-                "libopus",
-                "-b:a",
-                "32k",
-                "-vbr",
-                "off",
-                "-threads",
-                "1",
-                "-f",
-                "webm",
-                str(path),
-                stderr=asyncio.subprocess.PIPE,
-            )
-            try:
-                _, errors = await producer.communicate()
-                # The controller obtains and reaps the producer's OS exit status.
-                status = await producer.wait()
-            finally:
-                if producer.returncode is None:
-                    with suppress(ProcessLookupError):
-                        producer.kill()
-                    await producer.wait()
-            assert status == 0, errors
-            await self.on_exit(conversion_token, ProducerExit(producer.pid, status, path))
-            size = path.stat().st_size
-            assert 0 < size <= self.limits.input_bytes
-            with reviewed_input(path.parent, path.name, size) as stream:
-                content = os.pread(stream.fileno(), size, 0)
-                assert len(content) == size
-                digest = hashlib.sha256(content).hexdigest()
-                yield GuestReceipt(
-                    boundary_id,
-                    grant.video,
-                    f"https://{ORIGIN}",
-                    DURATION,
-                    size,
-                    "0" * 64 if self.mismatched else digest,
-                    stream,
-                )
 
 
 def unexpected_fixture(_: object) -> AbstractContextManager[int]:
@@ -162,7 +88,9 @@ async def verify(root: Path) -> None:
         ledger = PostgresAcquisitions(pilot_pool, partial_retention_seconds=0)
         jobs: PostgresJobs = app.state.jobs
 
-        async def scenario(outcome: Literal["success", "cancelled", "mismatched"]) -> None:
+        async def scenario(
+            outcome: Literal["success", "cancelled", "mismatched", "failed-exit"],
+        ) -> None:
             now = datetime.now(UTC)
             grant = PilotNetworkGrant(
                 uuid4(),
@@ -177,22 +105,35 @@ async def verify(root: Path) -> None:
             await ledger.register_pilot(grant)
             assert await ledger.grant(grant.acquisition_id) is None
             assert await ledger.import_grant(grant.acquisition_id) is None
-            producer_exits: list[tuple[UUID, ProducerExit]] = []
             conversions_before = len(conversions)
+            workspace = root / grant.acquisition_id.hex
+            workspace.mkdir(mode=0o700)
+            scratch = workspace / "handoff"
+            scratch.mkdir(mode=0o700)
+            audit = workspace / "producer.json"
+            command = (
+                sys.executable,
+                str(Path(__file__).with_name("pilot_source_producer.py")),
+                str(workspace),
+                outcome,
+            )
 
-            async def on_exit(token: UUID, exit_receipt: ProducerExit) -> None:
-                producer_exits.append((token, exit_receipt))
-                assert (await client.get(location)).json()["state"] == "running"
-                if outcome == "cancelled":
-                    stopped = await client.post(f"{location}/cancel")
-                    assert stopped.json()["state"] == "cancelled"
+            class CancelAfterExit(SubprocessGuest):
+                @asynccontextmanager
+                async def download(
+                    self, grant: PilotNetworkGrant, conversion_token: UUID, boundary_id: UUID
+                ) -> AsyncIterator[GuestReceipt]:
+                    async with super().download(grant, conversion_token, boundary_id) as receipt:
+                        stopped = await client.post(f"{location}/cancel")
+                        assert stopped.json()["state"] == "cancelled"
+                        yield receipt
 
-            guest = ControlledGuest(
+            adapter = CancelAfterExit if outcome == "cancelled" else SubprocessGuest
+            guest = adapter(
                 grant.review_id,
                 PilotLimits("webm", "opus", MAX_INPUT_BYTES, 65536, MAX_MEDIA_SECONDS, 10),
-                root,
-                on_exit,
-                outcome == "mismatched",
+                command,
+                scratch,
             )
             pilot = YouTubePilot(ledger, quarantine, principal, guest, processor.prepare_media)
             key = uuid4().hex
@@ -207,10 +148,7 @@ async def verify(root: Path) -> None:
             if outcome == "success":
                 incompatible = replace(
                     pilot,
-                    guest=replace(
-                        guest,
-                        limits=PilotLimits("webm", "opus", 32 * 1024**2, 32 * 1024**2, 1800, 100),
-                    ),
+                    guest=SubprocessGuest.standalone(grant.review_id, command, scratch),
                 )
                 app.state.submit_youtube = partial(incompatible.submit, jobs, grant.acquisition_id)
                 assert (await submit(key)).status_code == 503
@@ -226,7 +164,7 @@ async def verify(root: Path) -> None:
             assert location == f"/conversions/{job_id}"
             assert (await submit(key)).json()["id"] == str(job_id)
             assert (await submit(uuid4().hex)).status_code == 409
-            assert not producer_exits
+            assert not audit.exists()
 
             async def execute(dispatch: Dispatch) -> None:
                 await conversion.run(dispatch)
@@ -252,11 +190,16 @@ async def verify(root: Path) -> None:
                     grant.acquisition_id,
                 )
             assert row and row["id"] == job_id and row["claim_first"]
-            ((producer_token, exit_receipt),) = producer_exits
-            assert producer_token == row["token"] == row["conversion_token"]
-            assert exit_receipt.status == 0 and not exit_receipt.file.parent.exists()
-            assert row["exit_before_finish"]
-            assert row["source_id"] == VIDEO.video_id and row["fetch_reserved_bytes"] == 0
+            exit_receipt = json.loads(audit.read_text())
+            assert exit_receipt["token"] == str(row["token"]) == str(row["conversion_token"])
+            assert exit_receipt["status"] == 0 and not Path(exit_receipt["scratch"]).exists()
+            assert list(scratch.iterdir()) == []
+            assert row["source_id"] == VIDEO.video_id
+            if outcome == "failed-exit":
+                assert row["exit_before_finish"] is None
+                assert row["fetch_reserved_bytes"] == grant.max_bytes
+            else:
+                assert row["exit_before_finish"] and row["fetch_reserved_bytes"] == 0
             status = (await client.get(location)).json()
             assert status["id"] == str(job_id)
             evidence = {
@@ -266,9 +209,9 @@ async def verify(root: Path) -> None:
                 "platform": f"linux/{platform.machine()}",
                 "claim_before_transfer": row["claim_first"],
                 "exit_before_finish": row["exit_before_finish"],
-                "producer_pid": exit_receipt.pid,
-                "producer_exit": exit_receipt.status,
-                "producer_scratch_removed": not exit_receipt.file.parent.exists(),
+                "producer_pid": exit_receipt["pid"],
+                "producer_exit": exit_receipt["status"],
+                "scratch_removed": True,
                 "admission_http": accepted.status_code,
                 "state": status["state"],
             }
@@ -349,7 +292,14 @@ async def verify(root: Path) -> None:
                 )
                 await ledger.revoke(grant.acquisition_id)
 
-            assert await AcquisitionCoordinator(ledger, quarantine).reconcile() == 1
+            coordinator = AcquisitionCoordinator(ledger, quarantine)
+            if outcome == "failed-exit":
+                assert await coordinator.reconcile() == 0
+                # The Worker must retain the reservation until the trusted guest operator
+                # independently confirms teardown. This test has no real guest to reconcile.
+                print(json.dumps(evidence | {"fetch_reservation_retained": True}))
+                return
+            assert await coordinator.reconcile() == 1
             assert not (quarantine.root / row["quarantine_token"].hex).exists()
             async with pilot_pool.connection() as conn:
                 cleaned = await one(
@@ -365,6 +315,7 @@ async def verify(root: Path) -> None:
         await scenario("success")
         await scenario("mismatched")
         await scenario("cancelled")
+        await scenario("failed-exit")
 
 
 if __name__ == "__main__":

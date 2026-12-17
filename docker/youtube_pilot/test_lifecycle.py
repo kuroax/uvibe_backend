@@ -119,6 +119,48 @@ def test_authenticated_stage_uses_stdin_and_suppresses_raw_output() -> None:
     assert "dummy-session" not in result.stdout + result.stderr
 
 
+def test_source_only_mode_exports_after_the_proxy_exit() -> None:
+    launcher = LAUNCHER.read_text()
+    start = launcher.index("proxy_running=")
+    stage = launcher[start : launcher.index("for mode in convert verify")]
+    stubs = """
+set -eu
+handoff=1
+proxy_id=stub-proxy
+root=/private-attempt
+pilot_scripts=/pilot-launcher
+exec 3>&1 1>&2
+docker() {
+    test "$1" = inspect
+    printf 'true\n'
+}
+exit_container() {
+    test "$1" = stub-proxy
+    printf 'proxy exit verified\n'
+}
+sudo() {
+    case "$1" in
+        cat) printf 'provider receipt\n' ;;
+        python3)
+            test "$1 $2 $3" = 'python3 /pilot-launcher/seal.py handoff'
+            test "$4 $5 $6 $7" = '/private-attempt acq claim boundary'
+            printf 'source frame\n' ;;
+        *) exit 99 ;;
+    esac
+}
+"""
+    result = subprocess.run(  # noqa: S603 - Fixed shell and local launcher with stubbed commands.
+        ["/bin/sh", "-c", stubs + stage + "exit 99", "pilot-test", "acq", "claim", "boundary"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+    assert result.returncode == 0
+    assert result.stdout == "source frame\n"
+    assert result.stderr == "proxy exit verified\nprovider receipt\n"
+
+
 PROXY_DOCKER = r"""#!/bin/sh
 set -eu
 case "$1" in

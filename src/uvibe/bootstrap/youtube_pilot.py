@@ -1,10 +1,13 @@
 """Explicit pilot composition. Standard API and Worker startup never import it."""
 
 import asyncio
+import json
 import re
 from collections.abc import AsyncIterator
-from contextlib import AbstractAsyncContextManager, AbstractContextManager
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
+from tempfile import TemporaryFile
 from typing import BinaryIO, Protocol
 from uuid import UUID, uuid4
 
@@ -24,7 +27,13 @@ from uvibe.features.media_sources.scoped import Principal
 from uvibe.features.media_sources.youtube import YouTubeVideo
 from uvibe.features.media_sources.youtube_pilot import PilotNetworkGrant
 from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
-from uvibe.infrastructure.multimedia.protocol import MAX_INPUT_BYTES
+from uvibe.infrastructure.multimedia.protocol import (
+    MAX_INPUT_BYTES,
+    ProtocolError,
+    reject_constant,
+    unique_fields,
+)
+from uvibe.infrastructure.processes import supervise_command
 from uvibe.infrastructure.quarantine import LocalInputs, LocalQuarantine
 
 
@@ -87,6 +96,122 @@ class ApprovedGuest(Protocol):
     ) -> AbstractAsyncContextManager[GuestReceipt]:
         """Yield an attested handoff only after verified exit. Join teardown on cancellation."""
         ...
+
+
+_HANDOFF_HEADER_BYTES = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class SubprocessGuest:
+    """Read the bounded source-only response from a trusted guest controller command."""
+
+    review_id: UUID
+    limits: PilotLimits
+    command: tuple[str, ...]
+    scratch: Path
+    provider_method: str = field(default="yt-dlp", init=False)
+    runtime: str = field(default="dedicated-linux-arm64-guest", init=False)
+
+    def __post_init__(self) -> None:
+        if (
+            not self.command
+            or not Path(self.command[0]).is_absolute()
+            or not self.scratch.is_absolute()
+        ):
+            raise ValueError("pilot controller and scratch paths must be absolute")
+
+    @classmethod
+    def standalone(
+        cls, review_id: UUID, command: tuple[str, ...], scratch: Path
+    ) -> SubprocessGuest:
+        """Bind the existing guest launcher's fixed ceilings to the controller configuration."""
+        return cls(
+            review_id,
+            PilotLimits("webm", "opus", 32 * 1024**2, 32 * 1024**2, 1800, 100),
+            command,
+            scratch,
+        )
+
+    @asynccontextmanager
+    async def download(
+        self, grant: PilotNetworkGrant, conversion_token: UUID, boundary_id: UUID
+    ) -> AsyncIterator[GuestReceipt]:
+        if self.review_id != grant.review_id or not self.limits.compatible(grant):
+            raise AcquisitionRejected("pilot_controller_scope_denied")
+
+        async def running() -> bool:
+            # The owning Worker cancels this task when its durable claim is lost.
+            return True
+
+        result = await supervise_command(
+            (
+                *self.command,
+                "--handoff",
+                str(grant.acquisition_id),
+                str(conversion_token),
+                str(boundary_id),
+            ),
+            (),
+            running,
+            self.limits.download_seconds,
+            stdout_limit=_HANDOFF_HEADER_BYTES + 1 + self.limits.input_bytes,
+            drop_identity=False,
+        )
+        if result.reason != "exit" or result.returncode or result.forced or result.stdout_truncated:
+            raise AcquisitionRejected("pilot_controller_exit_unconfirmed")
+
+        header, separator, payload = result.stdout.partition(b"\n")
+        if not separator or not 0 < len(header) <= _HANDOFF_HEADER_BYTES:
+            raise AcquisitionRejected("pilot_handoff_invalid")
+        try:
+            attestation = json.loads(
+                header.decode("ascii"),
+                object_pairs_hook=unique_fields,
+                parse_constant=reject_constant,
+            )
+        except ValueError, RecursionError, ProtocolError:
+            raise AcquisitionRejected("pilot_handoff_invalid") from None
+        if not isinstance(attestation, dict) or set(attestation) != {
+            "acquisition_id",
+            "conversion_token",
+            "boundary_id",
+            "video_id",
+            "origin",
+            "duration",
+            "size",
+            "sha256",
+        }:
+            raise AcquisitionRejected("pilot_handoff_invalid")
+        if (
+            attestation["acquisition_id"],
+            attestation["conversion_token"],
+            attestation["boundary_id"],
+            attestation["video_id"],
+        ) != (
+            str(grant.acquisition_id),
+            str(conversion_token),
+            str(boundary_id),
+            grant.video.video_id,
+        ):
+            raise AcquisitionRejected("pilot_handoff_identity_mismatch")
+        size, digest = attestation["size"], attestation["sha256"]
+        duration, origin = attestation["duration"], attestation["origin"]
+        if (
+            type(size) is not int
+            or not 0 < size == len(payload) <= self.limits.input_bytes
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or type(duration) not in (int, float)
+            or not 0 < duration <= self.limits.media_seconds
+            or not isinstance(origin, str)
+            or not grant.permits_origin(origin)
+        ):
+            raise AcquisitionRejected("pilot_handoff_invalid")
+        with TemporaryFile(mode="w+b", dir=self.scratch) as source:
+            if source.write(payload) != size:
+                raise OSError("incomplete pilot scratch write")
+            source.seek(0)
+            yield GuestReceipt(boundary_id, grant.video, origin, duration, size, digest, source)
 
 
 @dataclass(frozen=True, slots=True)
