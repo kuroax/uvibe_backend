@@ -1,0 +1,41 @@
+# Apply only to a fresh, disposable local project.
+services:
+  api:
+    command:
+      - /app/.venv/bin/uvicorn
+      - uvibe.bootstrap.samplecut:create_app
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --lifespan
+      - "on"
+      - --no-access-log
+      - --no-proxy-headers
+    environment:
+      UVIBE_MAX_RESERVED_BYTES: "67108864"
+  worker:
+    image: ${UVIBE_IMAGE:-uvibe-api:latest}
+    cap_add: !reset []
+    networks: [database, default]
+    command: [/app/.venv/bin/python, -m, uvibe.bootstrap.samplecut, worker]
+    environment:
+      UVIBE_MAX_RESERVED_BYTES: "67108864"
+    healthcheck:
+      disable: true
+  maintenance:
+    command: [/app/.venv/bin/python, -m, uvibe.bootstrap.samplecut, maintenance]
+    environment:
+      UVIBE_MAX_RESERVED_BYTES: "67108864"
+    healthcheck:
+      disable: true
+  media-executor:
+    command:
+      - /usr/local/bin/python
+      - -c
+      - >-
+        from uvibe.infrastructure.multimedia.executor import main;
+        main(mp3_validation_bytes=16 * 1024**2)
+    tmpfs: !override
+      - /scratch:size=17m,nr_inodes=64,mode=0700,uid=10003,gid=10001,nosuid,nodev,noexec

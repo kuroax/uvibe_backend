@@ -18,7 +18,15 @@ logger = logging.getLogger(__name__)
 HEALTH = Path("/tmp/uvibe-runtime-health")  # noqa: S108 - private container tmpfs
 
 
-def job_store(pool: AsyncConnectionPool, queue: Queue, settings: Settings) -> PostgresJobs:
+def job_store(
+    pool: AsyncConnectionPool,
+    queue: Queue,
+    settings: Settings,
+    storage: PrivateStorage | None = None,
+    *,
+    single_submission: bool = False,
+) -> PostgresJobs:
+    storage = storage or PrivateStorage(settings.storage_root)
     return PostgresJobs(
         pool,
         queue,
@@ -29,7 +37,9 @@ def job_store(pool: AsyncConnectionPool, queue: Queue, settings: Settings) -> Po
         settings.artifact_availability_seconds,
         settings.max_reserved_bytes,
         settings.storage_headroom_bytes,
-        PrivateStorage(settings.storage_root).space,
+        storage.space,
+        max_artifact_bytes=storage.max_artifact_bytes,
+        single_submission=single_submission,
     )
 
 

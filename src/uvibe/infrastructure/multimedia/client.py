@@ -14,7 +14,13 @@ from uvibe.features.conversions.application import (
     ProcessingFailed,
 )
 from uvibe.features.conversions.domain import Failure
-from uvibe.features.conversions.media import Container, Media, MediaInspectionError, MediaPlan
+from uvibe.features.conversions.media import (
+    MAX_MEDIA_SECONDS,
+    Container,
+    Media,
+    MediaInspectionError,
+    MediaPlan,
+)
 from uvibe.infrastructure.multimedia.inspection import parse_probe, parse_progress
 from uvibe.infrastructure.multimedia.protocol import (
     ADMITTED,
@@ -35,7 +41,7 @@ from uvibe.infrastructure.multimedia.protocol import (
     peer_identity,
     read_chunk,
 )
-from uvibe.infrastructure.processes import POLL_SECONDS, observe_checkpoint
+from uvibe.infrastructure.processes import observe_checkpoint, watch_authority
 
 TRANSPORT_ERRORS = (OSError, TimeoutError, ProtocolError, asyncio.IncompleteReadError)
 FAILURES = {
@@ -92,11 +98,6 @@ async def receive(
     if storage_error is not None:
         raise ProcessingFailed(Failure.STORAGE)
     return receipt, bytes(payload)
-
-
-async def watch_authority(checkpoint: Checkpoint) -> None:
-    while await observe_checkpoint(checkpoint):
-        await asyncio.sleep(POLL_SECONDS)
 
 
 async def exchange[T](
@@ -161,8 +162,14 @@ async def exchange[T](
 
 
 class IsolatedMedia:
-    def __init__(self, *, mp3_validation_bytes: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        mp3_validation_bytes: int | None = None,
+        mp3_validation_seconds: float = MAX_MEDIA_SECONDS,
+    ) -> None:
         self.mp3_validation_bytes = mp3_validation_bytes
+        self.mp3_validation_seconds = mp3_validation_seconds
 
     async def request[T](
         self,
@@ -246,11 +253,16 @@ class IsolatedMedia:
     async def decode(
         self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
     ) -> float | None:
+        limit = (
+            self.mp3_validation_seconds
+            if self.mp3_validation_bytes is not None and container == Container.MP3
+            else MAX_MEDIA_SECONDS
+        )
         return await self.request(
             Action.DECODE,
             fd,
             container,
             checkpoint,
             deadline,
-            lambda payload, _size: parse_progress(payload),
+            lambda payload, _size: parse_progress(payload, max_seconds=limit),
         )

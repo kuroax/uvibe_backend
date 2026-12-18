@@ -12,7 +12,7 @@ from httpx2 import AsyncClient, HTTPError, Response
 from uvibe.features.conversions.application import Checkpoint, ProcessingFailed
 from uvibe.features.conversions.domain import Failure
 from uvibe.features.media_sources.youtube import YouTubeVideo
-from uvibe.infrastructure.multimedia.client import watch_authority
+from uvibe.infrastructure.processes import watch_authority
 
 MAX_MP3_BYTES = 7 * 1024**2
 MAX_METADATA_BYTES = 4096

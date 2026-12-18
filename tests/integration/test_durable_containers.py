@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import socket
 import subprocess  # noqa: S404 - Only fixed Docker and local test commands are executed.
 import time
@@ -104,6 +105,20 @@ class Project:
         repetitions: int = 3,
         media: dict[str, str] | None = None,
     ) -> tuple[int, bytes]:
+        code, _, body = self.http_response(
+            path, method=method, key=key, repetitions=repetitions, media=media
+        )
+        return code, body
+
+    def http_response(
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        key: str | None = None,
+        repetitions: int = 3,
+        media: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
         body = (
             json.dumps(media if media is not None else {"repetitions": repetitions}).encode()
             if key
@@ -116,13 +131,17 @@ class Project:
             headers={"Idempotency-Key": key, "Content-Type": "application/json"} if key else {},
         )
         try:
-            with urlopen(req, timeout=5) as result:  # noqa: S310 - Fixed loopback test port.
-                return result.status, result.read()
+            with urlopen(req, timeout=15) as result:  # noqa: S310 - Fixed loopback test port.
+                return (
+                    result.status,
+                    {key.lower(): val for key, val in result.headers.items()},
+                    result.read(),
+                )
         except HTTPError as exc:
             with exc:
-                return exc.code, exc.read()
+                return exc.code, {key.lower(): val for key, val in exc.headers.items()}, exc.read()
         except OSError:
-            return 0, b""
+            return 0, {}, b""
 
     def submit(self, key: str, media: dict[str, str] | None = None) -> UUID:
         code, data = self.http("/conversions", method="POST", key=key, media=media)
@@ -158,7 +177,7 @@ class Project:
 
 
 @contextmanager
-def disposable_project(home: Path) -> Iterator[Project]:
+def disposable_project(home: Path, *, samplecut: bool = False) -> Iterator[Project]:
     with socket.socket() as port:
         port.bind(("127.0.0.1", 0))
         port_number = port.getsockname()[1]
@@ -182,6 +201,9 @@ def disposable_project(home: Path) -> Iterator[Project]:
         "UVIBE_RETENTION_SECONDS": "0",
     }
     env_file.write_text("\n".join(f"{key}={env[key]}" for key in keys) + "\n")
+    if samplecut:
+        env["COMPOSE_FILE"] = os.pathsep.join(("compose.yaml", "docker/compose.samplecut.yaml"))
+        env["UVIBE_LEASE_SECONDS"] = "8"
     sandbox = Project(f"uvibe-ci-{secrets.token_hex(5)}", env_file, port_number, env)
     try:
         sandbox.compose("up", "--no-build", "-d", "--wait", "db")
@@ -203,7 +225,10 @@ def disposable_project(home: Path) -> Iterator[Project]:
             "Applied business 009",
         ]
         eventually(lambda: sandbox.http("/health/ready")[0], lambda code: code == 200)
-        code, data = sandbox.http("/conversions", method="POST", key="pending-storage-audit")
+        media = {"url": CONTROLLED_MP3_URL, "operation": "extract-mp3"} if samplecut else None
+        code, data = sandbox.http(
+            "/conversions", method="POST", key="pending-storage-audit", media=media
+        )
         assert code == 503 and json.loads(data)["detail"] == "Local conversion capacity unavailable"
         sandbox.compose(
             "run",
@@ -212,8 +237,8 @@ def disposable_project(home: Path) -> Iterator[Project]:
             "maintenance",
             PYTHON,
             "-m",
-            "uvibe.bootstrap.maintenance",
-            "once",
+            "uvibe.bootstrap.samplecut" if samplecut else "uvibe.bootstrap.maintenance",
+            "maintenance" if samplecut else "once",
         )
         yield sandbox
     finally:
@@ -731,6 +756,229 @@ def test_trusted_multimedia_profiles(project: Project) -> None:
 EXECUTOR = "media-executor"
 EXECUTOR_PYTHON = "/usr/local/bin/python"
 SOCKET = "/run/uvibe-media/executor.sock"
+
+
+def submit_samplecut(project: Project) -> tuple[UUID, str]:
+    code, headers, data = project.http_response(
+        "/conversions",
+        method="POST",
+        key=secrets.token_hex(16),
+        media={"operation": "extract-mp3", "url": CONTROLLED_MP3_URL},
+    )
+    assert code == 202, data
+    job = json.loads(data)
+    job_id = UUID(job["id"])
+    assert headers["location"] == f"/conversions/{job_id}" and job["state"] == "queued"
+    return job_id, headers["location"]
+
+
+def samplecut_loopback(project: Project, tmp_path: Path, mp3: Path | None = None) -> None:
+    override = tmp_path / "samplecut-loopback.json"
+    fixture = ROOT / "tests/fixtures/samplecut_pending.py"
+    command = [PYTHON, "/samplecut-pending.py"]
+    volumes = [f"{fixture}:/samplecut-pending.py:ro"]
+    if mp3 is not None:
+        command.append("/samplecut-fixture.mp3")
+        volumes.append(f"{mp3}:/samplecut-fixture.mp3:ro")
+    override.write_text(
+        json.dumps({"services": {"worker": {"command": command, "volumes": volumes}}})
+    )
+    project.env["COMPOSE_FILE"] += os.pathsep + str(override)
+
+
+def test_samplecut_cancellation_while_waiting_for_response(tmp_path: Path) -> None:
+    with disposable_project(tmp_path, samplecut=True) as project:
+        samplecut_loopback(project, tmp_path)
+        job_id, location = submit_samplecut(project)
+        assert (
+            project.http(
+                "/conversions",
+                method="POST",
+                key=secrets.token_hex(16),
+                media={"operation": "extract-mp3", "url": CONTROLLED_MP3_URL},
+            )[0]
+            == 503
+        )
+        project.compose("up", "--no-build", "-d", "worker")
+        eventually(
+            lambda: project.compose("logs", "--no-log-prefix", "worker"),
+            lambda logs: "samplecut request pending" in logs,
+        )
+        renewed = f"""
+            SELECT clock_timestamp() > a.claimed_at + interval '8 seconds'
+                   AND j.next_check_at > clock_timestamp() AND j.state = 'running'
+            FROM uvibe.jobs j JOIN uvibe.attempts a
+              ON (a.job_id, a.generation) = (j.id, j.generation)
+            WHERE j.id = '{job_id}';
+        """
+        eventually(lambda: project.sql(renewed), lambda result: result == "t")
+        code, cancelled = project.http(f"{location}/cancel", method="POST")
+        assert code == 200 and json.loads(cancelled)["state"] == "cancelled"
+        assert project.docker("wait", project.identifier("worker")) == "0"
+        assert "samplecut request disconnected" in project.compose(
+            "logs", "--no-log-prefix", "worker"
+        )
+        assert project.http(f"{location}/result")[0] == 409
+        assert (
+            project.sql(f"SELECT count(*) FROM uvibe.artifacts WHERE job_id = '{job_id}';") == "0"
+        )
+        assert (
+            project.sql(
+                f"SELECT count(*) FROM uvibe.attempts WHERE job_id = '{job_id}' "
+                "AND outcome = 'cancelled' AND exited_at IS NOT NULL;"
+            )
+            == "1"
+        )
+        print(
+            json.dumps(
+                {"cancelled_job": str(job_id), "renewed_past_initial_lease": True, "artifacts": 0}
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "live",
+    [
+        pytest.param(False, id="controlled"),
+        pytest.param(
+            True,
+            id="live",
+            marks=pytest.mark.skipif(
+                os.getenv("UVIBE_SAMPLECUT_LIVE_TESTS") != "1",
+                reason="requires an explicitly authorized SampleCut request",
+            ),
+        ),
+    ],
+)
+def test_samplecut_download(tmp_path: Path, live: bool) -> None:
+    ffprobe = shutil.which("ffprobe")
+    ffmpeg = shutil.which("ffmpeg")
+    if ffprobe is None or ffmpeg is None:
+        if live:
+            pytest.fail("live acceptance requires FFprobe and FFmpeg")
+        pytest.skip("controlled download verification requires FFprobe and FFmpeg")
+    fixture = tmp_path / "samplecut-fixture.mp3"
+    if not live:
+        subprocess.run(  # noqa: S603 - Fixed FFmpeg command for a generated tone.
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=285",
+                "-b:a",
+                "320k",
+                str(fixture),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+    with disposable_project(tmp_path, samplecut=True) as project:
+        if not live:
+            samplecut_loopback(project, tmp_path, fixture)
+        job_id, location = submit_samplecut(project)
+        project.compose("up", "--no-build", "-d", "worker")
+        state = eventually(
+            lambda: project.state(job_id),
+            lambda state: state in {"succeeded", "failed", "cancelled"},
+            timeout=245,
+        )
+        if state != "succeeded":
+            evidence = tmp_path / "samplecut-worker.log"
+            evidence.write_text(project.compose("logs", "--no-log-prefix", "worker") + "\n")
+            pytest.fail(
+                f"Job {job_id} ended {state}: {project.http(location)}\n{evidence.read_text()}"
+            )
+        state_body = json.loads(project.http(location)[1])
+        assert state_body["id"] == str(job_id) and state_body["result_url"] == f"{location}/result"
+        status, headers, payload = project.http_response(state_body["result_url"])
+        assert status == 200 and headers["content-type"] == "audio/mpeg"
+        digest = hashlib.sha256(payload).hexdigest()
+        if not live:
+            assert digest == hashlib.sha256(fixture.read_bytes()).hexdigest()
+        assert int(headers["content-length"]) == len(payload)
+        assert (
+            project.sql(f"""
+            SELECT j.youtube_video_id, a.size, a.sha256, t.generation, t.outcome
+            FROM uvibe.jobs j JOIN uvibe.artifacts a ON j.artifact_id = a.id
+            JOIN uvibe.attempts t ON (t.job_id, t.generation) = (a.job_id, a.generation)
+            WHERE j.id = '{job_id}';
+        """)
+            == f"0qyR7CCOY_w|{len(payload)}|{digest}|1|succeeded"
+        )
+        path = tmp_path / "samplecut-uvibe.mp3"
+        path.write_bytes(payload)
+        probe = subprocess.run(  # noqa: S603 - FFprobe uses only the disposable local MP3.
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                "mp3",
+                "-show_entries",
+                "format=duration:stream=codec_name,codec_type",
+                "-of",
+                "json",
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        tracks = json.loads(probe.stdout)
+        assert tracks["streams"] == [{"codec_name": "mp3", "codec_type": "audio"}]
+        duration = float(tracks["format"]["duration"])
+        assert abs(duration - 285) <= 3
+        decode = subprocess.run(  # noqa: S603 - Decode the complete disposable local MP3.
+            [
+                ffmpeg,
+                "-nostdin",
+                "-v",
+                "error",
+                "-xerror",
+                "-err_detect",
+                "explode",
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                "mp3",
+                "-i",
+                str(path),
+                "-map",
+                "0:a:0",
+                "-f",
+                "null",
+                "-",
+            ],
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+        print(
+            json.dumps(
+                {
+                    "job_id": str(job_id),
+                    "live": live,
+                    "status": 202,
+                    "location": location,
+                    "state": state,
+                    "result_url": state_body["result_url"],
+                    "download_status": status,
+                    "content_type": headers["content-type"],
+                    "bytes": len(payload),
+                    "sha256": digest,
+                    "duration_seconds": duration,
+                    "decode_exit": decode.returncode,
+                    "download": str(path),
+                }
+            )
+        )
 
 
 def test_controlled_youtube_url_to_mp3(fault_project: Project, tmp_path: Path) -> None:

@@ -139,3 +139,25 @@ UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s tests/integration/test_durable
 ```
 
 The test uses a loopback converter with a generated 285-second MP3 at 192 kbps. It verifies the same durable job through download and covers provider failure, invalid media, digest mismatch, an off-origin download path, oversize streaming, deadline, and cancellation.
+
+### SampleCut pilot
+
+Use a fresh disposable Compose project for each approved attempt. The pilot accepts only
+`extract-mp3` for `0qyR7CCOY_w`. Its Worker makes one SampleCut POST for that attempt.
+The acquisition budget is 210 seconds and 16 MiB. Isolated validation gets its own
+`UVIBE_EXECUTION_SECONDS` budget after acquisition, which defaults to 15 seconds.
+
+Build the API and executor verification images listed above, then run the pending-response
+cancellation test. Add the live switch only for an approved provider request. The live test
+also requires FFprobe and FFmpeg on the host to verify the bytes served by Uvibe.
+
+```sh
+UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s \
+  tests/integration/test_durable_containers.py::test_samplecut_cancellation_while_waiting_for_response
+UVIBE_CONTAINER_TESTS=1 UVIBE_SAMPLECUT_LIVE_TESTS=1 uv run --locked pytest -s \
+  'tests/integration/test_durable_containers.py::test_samplecut_download[live]'
+```
+
+The tests apply `docker/compose.samplecut.yaml` to their disposable projects. The cancellation
+test uses a loopback server. The live test uses the fixed SampleCut HTTPS endpoint and records
+the Uvibe job ID and download digest before teardown.

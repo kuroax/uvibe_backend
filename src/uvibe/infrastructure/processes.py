@@ -81,6 +81,11 @@ async def observe_checkpoint(checkpoint: Callable[[], Awaitable[bool]]) -> bool:
             task.cancel()
 
 
+async def watch_authority(checkpoint: Callable[[], Awaitable[bool]]) -> None:
+    while await observe_checkpoint(checkpoint):
+        await asyncio.sleep(POLL_SECONDS)
+
+
 async def supervise(
     script: Path,
     arguments: tuple[str, ...],
