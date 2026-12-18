@@ -163,7 +163,6 @@ class PostgresJobs:
     storage_headroom_bytes: int
     storage_space: Callable[[], StorageSpace]
     max_artifact_bytes: int = MAX_ARTIFACT_BYTES
-    single_submission: bool = False
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[AsyncConnection[Any]]:
@@ -236,8 +235,6 @@ class PostgresJobs:
                 if as_workload(existing) != workload:
                     raise IdempotencyConflict
                 return as_job(existing)
-            if self.single_submission and await one(conn, "SELECT id FROM uvibe.jobs LIMIT 1"):
-                raise CapacityExceeded
             if isinstance(workload, SealedMediaRequest) and await one(
                 conn, "SELECT id FROM uvibe.jobs WHERE acquisition_id = %s", workload.acquisition_id
             ):

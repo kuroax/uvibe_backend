@@ -17,8 +17,9 @@ import h11
 
 from uvibe.features.conversions.application import Checkpoint, ProcessingFailed
 from uvibe.features.conversions.domain import Dispatch, Failure
-from uvibe.features.conversions.samplecut import MAX_MP3_BYTES, VIDEO_ID
+from uvibe.features.conversions.samplecut import MAX_MP3_BYTES
 from uvibe.features.media_sources.destinations import all_addresses_public_unicast
+from uvibe.features.media_sources.youtube import YouTubeVideo
 from uvibe.infrastructure.processes import watch_authority
 
 HOST = "api.samplecut.app"
@@ -32,10 +33,6 @@ HTTP_DATE = re.compile(
     r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), [0-9]{2} [A-Z][a-z]{2} [0-9]{4} "
     r"[0-9]{2}:[0-9]{2}:[0-9]{2} GMT"
 )
-PAYLOAD = json.dumps(
-    {"url": f"https://www.youtube.com/watch?v={VIDEO_ID}", "format": "mp3", "response": "file"},
-    separators=(",", ":"),
-).encode("ascii")
 type Streams = tuple[asyncio.StreamReader, asyncio.StreamWriter]
 logger = logging.getLogger(__name__)
 
@@ -83,10 +80,16 @@ class SampleCut:
     open_connection: Callable[[], Awaitable[Streams]] = connect
 
     async def acquire(
-        self, dispatch: Dispatch, output: BinaryIO, checkpoint: Checkpoint, deadline: float
+        self,
+        dispatch: Dispatch,
+        video_id: str,
+        output: BinaryIO,
+        checkpoint: Checkpoint,
+        deadline: float,
     ) -> tuple[int, str] | None:
+        video = YouTubeVideo(video_id)
         guard = asyncio.create_task(watch_authority(checkpoint))
-        transfer = asyncio.create_task(self.transfer(dispatch, output, deadline))
+        transfer = asyncio.create_task(self.transfer(dispatch, video, output, deadline))
         try:
             done, _ = await asyncio.wait({guard, transfer}, return_when=asyncio.FIRST_COMPLETED)
             return None if guard in done else transfer.result()
@@ -102,12 +105,12 @@ class SampleCut:
             await asyncio.gather(guard, transfer, return_exceptions=True)
 
     async def transfer(
-        self, dispatch: Dispatch, output: BinaryIO, deadline: float
+        self, dispatch: Dispatch, video: YouTubeVideo, output: BinaryIO, deadline: float
     ) -> tuple[int, str]:
         async with asyncio.timeout_at(deadline):
             reader, writer = await self.open_connection()
         try:
-            return await stream_mp3(reader, writer, output, dispatch, deadline)
+            return await stream_mp3(reader, writer, output, dispatch, video, deadline)
         finally:
             writer.transport.abort()
             with suppress(OSError, TimeoutError):
@@ -171,9 +174,14 @@ async def stream_mp3(
     writer: asyncio.StreamWriter,
     output: BinaryIO,
     dispatch: Dispatch,
+    video: YouTubeVideo,
     deadline: float,
 ) -> tuple[int, str]:
     connection = h11.Connection(h11.CLIENT, max_incomplete_event_size=HEADER_BYTES)
+    payload = json.dumps(
+        {"url": video.canonical_url, "format": "mp3", "response": "file"},
+        separators=(",", ":"),
+    ).encode("ascii")
     request = h11.Request(
         method=b"POST",
         target=TARGET,
@@ -181,7 +189,7 @@ async def stream_mp3(
             (b"Host", HOST.encode("ascii")),
             (b"Content-Type", b"application/json"),
             (b"X-Client-Name", b"Uvibe"),
-            (b"Content-Length", str(len(PAYLOAD)).encode("ascii")),
+            (b"Content-Length", str(len(payload)).encode("ascii")),
             (b"Accept", b"audio/mpeg"),
             (b"Accept-Encoding", b"identity"),
             (b"Connection", b"close"),
@@ -198,7 +206,7 @@ async def stream_mp3(
             connection.receive_data(await reader.read(CHUNK_BYTES))
 
     async with asyncio.timeout_at(deadline):
-        for outgoing in (request, h11.Data(data=PAYLOAD), h11.EndOfMessage()):
+        for outgoing in (request, h11.Data(data=payload), h11.EndOfMessage()):
             writer.write(connection.send(outgoing) or b"")
         await writer.drain()
         response = await receive()
@@ -260,5 +268,12 @@ async def stream_mp3(
             digest.update(event.data)
     if not isinstance(event, h11.EndOfMessage) or not size or connection.trailing_data[0]:
         raise ProcessingFailed(Failure.INTEGRITY)
-    logger.info("samplecut_body_received", extra={"artifact_bytes": size})
+    logger.info(
+        "samplecut_body_received",
+        extra={
+            "job_id": dispatch.job_id,
+            "generation": dispatch.generation,
+            "artifact_bytes": size,
+        },
+    )
     return size, digest.hexdigest()

@@ -23,8 +23,6 @@ def job_store(
     queue: Queue,
     settings: Settings,
     storage: PrivateStorage | None = None,
-    *,
-    single_submission: bool = False,
 ) -> PostgresJobs:
     storage = storage or PrivateStorage(settings.storage_root)
     return PostgresJobs(
@@ -39,7 +37,6 @@ def job_store(
         settings.storage_headroom_bytes,
         storage.space,
         max_artifact_bytes=storage.max_artifact_bytes,
-        single_submission=single_submission,
     )
 
 

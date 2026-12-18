@@ -1,6 +1,6 @@
 """Conversion policy for the scoped SampleCut pilot."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from time import monotonic
@@ -18,13 +18,12 @@ from uvibe.features.conversions.media import (
 )
 from uvibe.infrastructure.processes import observe_checkpoint
 
-VIDEO_ID = "0qyR7CCOY_w"
 MAX_MP3_BYTES = 16 * 1024**2
-MEDIA_SECONDS = 285
+MAX_EXPECTED_SECONDS = 285
 LENGTH_TOLERANCE = 3
 ACQUISITION_SECONDS = 210
 type AcquireMP3 = Callable[
-    [Dispatch, BinaryIO, Checkpoint, float], Awaitable[tuple[int, str] | None]
+    [Dispatch, str, BinaryIO, Checkpoint, float], Awaitable[tuple[int, str] | None]
 ]
 
 
@@ -33,12 +32,16 @@ class SampleCutProcessor:
     storage: ArtifactStorage
     acquire: AcquireMP3
     media: MediaEngine
+    sources: Mapping[str, int]
     validation_seconds: int
     storage_headroom_bytes: int
 
     async def prepare(self, attempt: Attempt, checkpoint: Checkpoint) -> PreparedResult | None:
         workload = attempt.workload
-        if not isinstance(workload, YouTubeMediaRequest) or workload.video_id != VIDEO_ID:
+        if not isinstance(workload, YouTubeMediaRequest):
+            raise ProcessingFailed(Failure.UNSUPPORTED)
+        duration = self.sources.get(workload.video_id)
+        if duration is None:
             raise ProcessingFailed(Failure.UNSUPPORTED)
         if not await observe_checkpoint(checkpoint):
             return None
@@ -48,7 +51,11 @@ class SampleCutProcessor:
             open(fd, "wb", closefd=False, buffering=0) as stream,
         ):
             received = await self.acquire(
-                attempt.dispatch, stream, checkpoint, monotonic() + ACQUISITION_SECONDS
+                attempt.dispatch,
+                workload.video_id,
+                stream,
+                checkpoint,
+                monotonic() + ACQUISITION_SECONDS,
             )
         if received is None or not await observe_checkpoint(checkpoint):
             return None
@@ -68,7 +75,7 @@ class SampleCutProcessor:
                 media.container != Container.MP3
                 or media.size != size
                 or media.duration is None
-                or abs(media.duration - MEDIA_SECONDS) > LENGTH_TOLERANCE
+                or abs(media.duration - duration) > LENGTH_TOLERANCE
                 or len(media.streams) != 1
                 or media.streams[0].kind != StreamType.AUDIO
                 or media.streams[0].codec != "mp3"

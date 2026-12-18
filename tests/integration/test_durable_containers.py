@@ -177,7 +177,9 @@ class Project:
 
 
 @contextmanager
-def disposable_project(home: Path, *, samplecut: bool = False) -> Iterator[Project]:
+def disposable_project(
+    home: Path, *, samplecut: bool = False, samplecut_sources: dict[str, int] | None = None
+) -> Iterator[Project]:
     with socket.socket() as port:
         port.bind(("127.0.0.1", 0))
         port_number = port.getsockname()[1]
@@ -204,6 +206,7 @@ def disposable_project(home: Path, *, samplecut: bool = False) -> Iterator[Proje
     if samplecut:
         env["COMPOSE_FILE"] = os.pathsep.join(("compose.yaml", "docker/compose.samplecut.yaml"))
         env["UVIBE_LEASE_SECONDS"] = "8"
+        env["UVIBE_SAMPLECUT_SOURCES"] = json.dumps(samplecut_sources or {"0qyR7CCOY_w": 285})
     sandbox = Project(f"uvibe-ci-{secrets.token_hex(5)}", env_file, port_number, env)
     try:
         sandbox.compose("up", "--no-build", "-d", "--wait", "db")
@@ -239,6 +242,7 @@ def disposable_project(home: Path, *, samplecut: bool = False) -> Iterator[Proje
             "-m",
             "uvibe.bootstrap.samplecut" if samplecut else "uvibe.bootstrap.maintenance",
             "maintenance" if samplecut else "once",
+            *(("once",) if samplecut else ()),
         )
         yield sandbox
     finally:
@@ -758,12 +762,12 @@ EXECUTOR_PYTHON = "/usr/local/bin/python"
 SOCKET = "/run/uvibe-media/executor.sock"
 
 
-def submit_samplecut(project: Project) -> tuple[UUID, str]:
+def submit_samplecut(project: Project, url: str = CONTROLLED_MP3_URL) -> tuple[UUID, str]:
     code, headers, data = project.http_response(
         "/conversions",
         method="POST",
         key=secrets.token_hex(16),
-        media={"operation": "extract-mp3", "url": CONTROLLED_MP3_URL},
+        media={"operation": "extract-mp3", "url": url},
     )
     assert code == 202, data
     job = json.loads(data)
@@ -773,7 +777,12 @@ def submit_samplecut(project: Project) -> tuple[UUID, str]:
 
 
 def samplecut_loopback(
-    project: Project, tmp_path: Path, mp3: Path | None = None, *, error: Path | None = None
+    project: Project,
+    tmp_path: Path,
+    mp3: Path | None = None,
+    *,
+    error: Path | None = None,
+    sequence: Path | None = None,
 ) -> None:
     override = tmp_path / "samplecut-loopback.json"
     fixture = ROOT / "tests/fixtures/samplecut_pending.py"
@@ -785,6 +794,9 @@ def samplecut_loopback(
     if error is not None:
         command.extend(("--error-response", "/samplecut-response.http"))
         volumes.append(f"{error}:/samplecut-response.http:ro")
+    if sequence is not None:
+        command.extend(("--sequence", "/samplecut-sequence"))
+        volumes.append(f"{sequence}:/samplecut-sequence:ro")
     override.write_text(
         json.dumps({"services": {"worker": {"command": command, "volumes": volumes}}})
     )
@@ -795,15 +807,6 @@ def test_samplecut_cancellation_while_waiting_for_response(tmp_path: Path) -> No
     with disposable_project(tmp_path, samplecut=True) as project:
         samplecut_loopback(project, tmp_path)
         job_id, location = submit_samplecut(project)
-        assert (
-            project.http(
-                "/conversions",
-                method="POST",
-                key=secrets.token_hex(16),
-                media={"operation": "extract-mp3", "url": CONTROLLED_MP3_URL},
-            )[0]
-            == 503
-        )
         project.compose("up", "--no-build", "-d", "worker")
         eventually(
             lambda: project.compose("logs", "--no-log-prefix", "worker"),
@@ -954,101 +957,251 @@ def test_samplecut_download(tmp_path: Path, live: bool) -> None:
             samplecut_loopback(project, tmp_path, fixture)
         job_id, location = submit_samplecut(project)
         project.compose("up", "--no-build", "-d", "worker")
-        state = eventually(
-            lambda: project.state(job_id),
-            lambda state: state in {"succeeded", "failed", "cancelled"},
-            timeout=245,
+        verify_samplecut_download(
+            project,
+            tmp_path,
+            job_id,
+            location,
+            "0qyR7CCOY_w",
+            285,
+            ffprobe,
+            ffmpeg,
+            fixture=None if live else fixture,
         )
-        if state != "succeeded":
-            evidence = tmp_path / "samplecut-worker.log"
-            evidence.write_text(project.compose("logs", "--no-log-prefix", "worker") + "\n")
-            pytest.fail(
-                f"Job {job_id} ended {state}: {project.http(location)}\n{evidence.read_text()}"
+
+
+def verify_samplecut_download(
+    project: Project,
+    tmp_path: Path,
+    job_id: UUID,
+    location: str,
+    video_id: str,
+    expected_seconds: int,
+    ffprobe: str,
+    ffmpeg: str,
+    *,
+    fixture: Path | None = None,
+) -> None:
+    state = eventually(
+        lambda: project.state(job_id),
+        lambda state: state in {"succeeded", "failed", "cancelled"},
+        timeout=245,
+    )
+    if state != "succeeded":
+        evidence = tmp_path / "samplecut-worker.log"
+        evidence.write_text(project.compose("logs", "--no-log-prefix", "worker") + "\n")
+        pytest.fail(f"Job {job_id} ended {state}: {project.http(location)}\n{evidence.read_text()}")
+    state_body = json.loads(project.http(location)[1])
+    assert state_body["id"] == str(job_id) and state_body["result_url"] == f"{location}/result"
+    status, headers, payload = project.http_response(state_body["result_url"])
+    assert status == 200 and headers["content-type"] == "audio/mpeg"
+    digest = hashlib.sha256(payload).hexdigest()
+    if fixture is not None:
+        assert digest == hashlib.sha256(fixture.read_bytes()).hexdigest()
+    assert int(headers["content-length"]) == len(payload)
+    assert (
+        project.sql(f"""
+        SELECT j.youtube_video_id, a.size, a.sha256, t.generation, t.outcome
+        FROM uvibe.jobs j JOIN uvibe.artifacts a ON j.artifact_id = a.id
+        JOIN uvibe.attempts t ON (t.job_id, t.generation) = (a.job_id, a.generation)
+        WHERE j.id = '{job_id}';
+    """)
+        == f"{video_id}|{len(payload)}|{digest}|1|succeeded"
+    )
+    path = tmp_path / f"samplecut-{job_id}.mp3"
+    path.write_bytes(payload)
+    probe = subprocess.run(  # noqa: S603 - FFprobe uses only the disposable local MP3.
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "mp3",
+            "-show_entries",
+            "format=duration:stream=codec_name,codec_type",
+            "-of",
+            "json",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    tracks = json.loads(probe.stdout)
+    assert tracks["streams"] == [{"codec_name": "mp3", "codec_type": "audio"}]
+    duration = float(tracks["format"]["duration"])
+    assert abs(duration - expected_seconds) <= 3
+    decode = subprocess.run(  # noqa: S603 - Decode the complete disposable local MP3.
+        [
+            ffmpeg,
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-err_detect",
+            "explode",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "mp3",
+            "-i",
+            str(path),
+            "-map",
+            "0:a:0",
+            "-f",
+            "null",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+    print(
+        json.dumps(
+            {
+                "job_id": str(job_id),
+                "live": fixture is None,
+                "video_id": video_id,
+                "status": 202,
+                "location": location,
+                "state": state,
+                "result_url": state_body["result_url"],
+                "download_status": status,
+                "content_type": headers["content-type"],
+                "bytes": len(payload),
+                "sha256": digest,
+                "duration_seconds": duration,
+                "decode_exit": decode.returncode,
+                "download": str(path),
+            }
+        )
+    )
+    assert (
+        project.sql(
+            f"SELECT count(*) FROM uvibe.attempts WHERE job_id = '{job_id}' "
+            "AND claimed_at IS NOT NULL;"
+        )
+        == "1"
+    )
+
+
+@pytest.mark.parametrize(
+    "live",
+    [
+        pytest.param(False, id="controlled"),
+        pytest.param(
+            True,
+            id="live",
+            marks=pytest.mark.skipif(
+                os.getenv("UVIBE_SAMPLECUT_LIVE_TESTS") != "1",
+                reason="requires an explicitly authorized SampleCut request for both sources",
+            ),
+        ),
+    ],
+)
+def test_samplecut_sequential(tmp_path: Path, live: bool) -> None:
+    ffprobe = shutil.which("ffprobe")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffprobe or not ffmpeg:
+        if live:
+            pytest.fail("live acceptance requires FFprobe and FFmpeg")
+        pytest.skip("controlled download verification requires FFprobe and FFmpeg")
+    first = "0qyR7CCOY_w"
+    unlisted = "UvibeDenied"
+    if live:
+        sources = json.loads(os.environ["UVIBE_SAMPLECUT_SOURCES"])
+        assert len(sources) == 2 and sources[first] == 285 and unlisted not in sources
+    else:
+        sources = {first: 285, "UvibeTest_2": 137}
+    order = [first, *(video for video in sources if video != first)]
+    fixtures = tmp_path / "provider"
+    if not live:
+        fixtures.mkdir()
+        for video in order:
+            subprocess.run(  # noqa: S603 - Fixed FFmpeg command for generated media.
+                [
+                    ffmpeg,
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"sine=duration={sources[video]}",
+                    "-b:a",
+                    "192k",
+                    str(fixtures / f"{video}.mp3"),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=30,
             )
-        state_body = json.loads(project.http(location)[1])
-        assert state_body["id"] == str(job_id) and state_body["result_url"] == f"{location}/result"
-        status, headers, payload = project.http_response(state_body["result_url"])
-        assert status == 200 and headers["content-type"] == "audio/mpeg"
-        digest = hashlib.sha256(payload).hexdigest()
+
+    with disposable_project(tmp_path, samplecut=True, samplecut_sources=sources) as project:
         if not live:
-            assert digest == hashlib.sha256(fixture.read_bytes()).hexdigest()
-        assert int(headers["content-length"]) == len(payload)
-        assert (
-            project.sql(f"""
-            SELECT j.youtube_video_id, a.size, a.sha256, t.generation, t.outcome
-            FROM uvibe.jobs j JOIN uvibe.artifacts a ON j.artifact_id = a.id
-            JOIN uvibe.attempts t ON (t.job_id, t.generation) = (a.job_id, a.generation)
-            WHERE j.id = '{job_id}';
-        """)
-            == f"0qyR7CCOY_w|{len(payload)}|{digest}|1|succeeded"
+            samplecut_loopback(project, tmp_path, sequence=fixtures)
+        project.compose("up", "--no-build", "-d", "--wait", "worker")
+        worker = project.identifier("worker")
+        code, body = project.http(
+            "/conversions",
+            method="POST",
+            key=secrets.token_hex(16),
+            media={
+                "url": f"https://www.youtube.com/watch?v={unlisted}",
+                "operation": "extract-mp3",
+            },
         )
-        path = tmp_path / "samplecut-uvibe.mp3"
-        path.write_bytes(payload)
-        probe = subprocess.run(  # noqa: S603 - FFprobe uses only the disposable local MP3.
-            [
+        assert (code, json.loads(body)) == (503, {"detail": "YouTube acquisition unavailable"})
+        assert project.sql("SELECT count(*) FROM uvibe.jobs") == "0"
+
+        jobs = []
+        for video in order:
+            url = (
+                CONTROLLED_MP3_URL if video == first else f"https://www.youtube.com/watch?v={video}"
+            )
+            job_id, location = submit_samplecut(project, url)
+            verify_samplecut_download(
+                project,
+                tmp_path,
+                job_id,
+                location,
+                video,
+                sources[video],
                 ffprobe,
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-f",
-                "mp3",
-                "-show_entries",
-                "format=duration:stream=codec_name,codec_type",
-                "-of",
-                "json",
-                str(path),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        tracks = json.loads(probe.stdout)
-        assert tracks["streams"] == [{"codec_name": "mp3", "codec_type": "audio"}]
-        duration = float(tracks["format"]["duration"])
-        assert abs(duration - 285) <= 3
-        decode = subprocess.run(  # noqa: S603 - Decode the complete disposable local MP3.
-            [
                 ffmpeg,
-                "-nostdin",
-                "-v",
-                "error",
-                "-xerror",
-                "-err_detect",
-                "explode",
-                "-protocol_whitelist",
-                "file",
-                "-f",
-                "mp3",
-                "-i",
-                str(path),
-                "-map",
-                "0:a:0",
-                "-f",
-                "null",
-                "-",
-            ],
-            check=True,
-            capture_output=True,
-            timeout=60,
-        )
+                fixture=None if live else fixtures / f"{video}.mp3",
+            )
+            jobs.append(str(job_id))
+
+        logs = project.compose("logs", "--no-log-prefix", "worker")
+        (tmp_path / "samplecut-worker.log").write_text(logs + "\n")
+        events = [json.loads(line) for line in logs.splitlines() if line.startswith("{")]
+        claims = [event for event in events if event["event"] == "attempt_claimed"]
+        receipts = [event for event in events if event["event"] == "samplecut_body_received"]
+        assert [(event["job_id"], event["generation"]) for event in claims] == [
+            (job_id, 1) for job_id in jobs
+        ]
+        assert [(event["job_id"], event["generation"]) for event in receipts] == [
+            (job_id, 1) for job_id in jobs
+        ]
+        assert sum(event["event"] == "worker_started" for event in events) == 1
+        assert project.identifier("worker") == worker
+        assert project.sql("SELECT count(*) FROM uvibe.artifacts") == "2"
+        if not live:
+            assert [
+                line for line in logs.splitlines() if line.startswith("samplecut fixture request ")
+            ] == [f"samplecut fixture request {video}" for video in order]
         print(
             json.dumps(
                 {
-                    "job_id": str(job_id),
+                    "project": project.name,
+                    "jobs": jobs,
+                    "provider_responses": len(receipts),
+                    "unlisted_http": code,
+                    "worker": worker,
                     "live": live,
-                    "status": 202,
-                    "location": location,
-                    "state": state,
-                    "result_url": state_body["result_url"],
-                    "download_status": status,
-                    "content_type": headers["content-type"],
-                    "bytes": len(payload),
-                    "sha256": digest,
-                    "duration_seconds": duration,
-                    "decode_exit": decode.returncode,
-                    "download": str(path),
                 }
             )
         )

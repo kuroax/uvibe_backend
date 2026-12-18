@@ -1,4 +1,8 @@
-# Apply only to a fresh, disposable local project.
+# Apply only to a dedicated local pilot project.
+x-samplecut: &samplecut
+  UVIBE_MAX_RESERVED_BYTES: "67108864"
+  UVIBE_SAMPLECUT_SOURCES:
+
 services:
   api:
     command:
@@ -13,23 +17,16 @@ services:
       - "on"
       - --no-access-log
       - --no-proxy-headers
-    environment:
-      UVIBE_MAX_RESERVED_BYTES: "67108864"
+    environment: *samplecut
   worker:
     image: ${UVIBE_IMAGE:-uvibe-api:latest}
     cap_add: !reset []
     networks: [database, default]
     command: [/app/.venv/bin/python, -m, uvibe.bootstrap.samplecut, worker]
-    environment:
-      UVIBE_MAX_RESERVED_BYTES: "67108864"
-    healthcheck:
-      disable: true
+    environment: *samplecut
   maintenance:
     command: [/app/.venv/bin/python, -m, uvibe.bootstrap.samplecut, maintenance]
-    environment:
-      UVIBE_MAX_RESERVED_BYTES: "67108864"
-    healthcheck:
-      disable: true
+    environment: *samplecut
   media-executor:
     command:
       - /usr/local/bin/python

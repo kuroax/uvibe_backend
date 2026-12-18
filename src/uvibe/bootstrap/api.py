@@ -48,7 +48,6 @@ def create_app(
                     Queue(),
                     settings,
                     app.state.storage,
-                    single_submission=youtube_admission is not None,
                 )
                 if youtube_admission is not None:
                     app.state.submit_youtube = partial(youtube_admission, app.state.jobs)

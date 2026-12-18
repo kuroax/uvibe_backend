@@ -142,22 +142,24 @@ The test uses a loopback converter with a generated 285-second MP3 at 192 kbps. 
 
 ### SampleCut pilot
 
-Use a fresh disposable Compose project for each approved attempt. The pilot accepts only
-`extract-mp3` for `0qyR7CCOY_w`. Its Worker makes one SampleCut POST for that attempt.
+Use a dedicated local Compose project with `docker/compose.samplecut.yaml`. Set
+`UVIBE_SAMPLECUT_SOURCES` to a JSON object mapping approved, case-sensitive YouTube video IDs
+to their expected durations in whole seconds, up to 285. It defaults to
+`{"0qyR7CCOY_w":285}`. Compose passes the same configuration to the API and Worker.
+The Worker processes jobs sequentially with one attempt and one SampleCut POST per job.
 The acquisition budget is 210 seconds and 16 MiB. Isolated validation gets its own
 `UVIBE_EXECUTION_SECONDS` budget after acquisition, which defaults to 15 seconds.
 
-Build the API and executor verification images listed above, then run the pending-response
-cancellation test. Add the live switch only for an approved provider request. The live test
-also requires FFprobe and FFmpeg on the host to verify the bytes served by Uvibe.
+Build the API and executor verification images listed above. The sequential test requires
+FFprobe and FFmpeg on the host. For the live test, configure exactly two approved IDs,
+including `0qyR7CCOY_w`, before enabling the live switch.
 
 ```sh
 UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s \
-  tests/integration/test_durable_containers.py::test_samplecut_cancellation_while_waiting_for_response
+  'tests/integration/test_durable_containers.py::test_samplecut_sequential[controlled]'
 UVIBE_CONTAINER_TESTS=1 UVIBE_SAMPLECUT_LIVE_TESTS=1 uv run --locked pytest -s \
-  'tests/integration/test_durable_containers.py::test_samplecut_download[live]'
+  'tests/integration/test_durable_containers.py::test_samplecut_sequential[live]'
 ```
 
-The tests apply `docker/compose.samplecut.yaml` to their disposable projects. The cancellation
-test uses a loopback server. The live test uses the fixed SampleCut HTTPS endpoint and records
-the Uvibe job ID and download digest before teardown.
+The controlled test serves two generated MP3s over loopback. Both variants record the job IDs,
+download digests, and full decode results before tearing down their disposable project.
