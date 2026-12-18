@@ -8,7 +8,7 @@ from typing import BinaryIO
 
 from uvibe.features.artifacts.application import Artifact, ArtifactStorage
 from uvibe.features.conversions.application import Checkpoint, PreparedResult, ProcessingFailed
-from uvibe.features.conversions.domain import Attempt, Failure, YouTubeMediaRequest
+from uvibe.features.conversions.domain import Attempt, Dispatch, Failure, YouTubeMediaRequest
 from uvibe.features.conversions.media import (
     DURATION_TOLERANCE,
     Container,
@@ -23,7 +23,9 @@ MAX_MP3_BYTES = 16 * 1024**2
 MEDIA_SECONDS = 285
 LENGTH_TOLERANCE = 3
 ACQUISITION_SECONDS = 210
-type AcquireMP3 = Callable[[BinaryIO, Checkpoint, float], Awaitable[tuple[int, str] | None]]
+type AcquireMP3 = Callable[
+    [Dispatch, BinaryIO, Checkpoint, float], Awaitable[tuple[int, str] | None]
+]
 
 
 @dataclass(frozen=True)
@@ -45,7 +47,9 @@ class SampleCutProcessor:
             self.storage.output(attempt.artifact_id) as fd,
             open(fd, "wb", closefd=False, buffering=0) as stream,
         ):
-            received = await self.acquire(stream, checkpoint, monotonic() + ACQUISITION_SECONDS)
+            received = await self.acquire(
+                attempt.dispatch, stream, checkpoint, monotonic() + ACQUISITION_SECONDS
+            )
         if received is None or not await observe_checkpoint(checkpoint):
             return None
         deadline = monotonic() + self.validation_seconds

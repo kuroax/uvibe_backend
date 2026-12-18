@@ -772,7 +772,9 @@ def submit_samplecut(project: Project) -> tuple[UUID, str]:
     return job_id, headers["location"]
 
 
-def samplecut_loopback(project: Project, tmp_path: Path, mp3: Path | None = None) -> None:
+def samplecut_loopback(
+    project: Project, tmp_path: Path, mp3: Path | None = None, *, error: Path | None = None
+) -> None:
     override = tmp_path / "samplecut-loopback.json"
     fixture = ROOT / "tests/fixtures/samplecut_pending.py"
     command = [PYTHON, "/samplecut-pending.py"]
@@ -780,6 +782,9 @@ def samplecut_loopback(project: Project, tmp_path: Path, mp3: Path | None = None
     if mp3 is not None:
         command.append("/samplecut-fixture.mp3")
         volumes.append(f"{mp3}:/samplecut-fixture.mp3:ro")
+    if error is not None:
+        command.extend(("--error-response", "/samplecut-response.http"))
+        volumes.append(f"{error}:/samplecut-response.http:ro")
     override.write_text(
         json.dumps({"services": {"worker": {"command": command, "volumes": volumes}}})
     )
@@ -833,6 +838,74 @@ def test_samplecut_cancellation_while_waiting_for_response(tmp_path: Path) -> No
             json.dumps(
                 {"cancelled_job": str(job_id), "renewed_past_initial_lease": True, "artifacts": 0}
             )
+        )
+
+
+@pytest.mark.parametrize(
+    ("error_code", "retryable", "retry_after"),
+    [("platform_blocked", True, "60"), ("api_disabled", False, None)],
+)
+def test_samplecut_rejection_diagnostics(
+    tmp_path: Path, error_code: str, retryable: bool, retry_after: str | None
+) -> None:
+    request_id = "b83f7174-ec93-4f04-b063-75188985a909"
+    error = {
+        "code": error_code,
+        "retryable": retryable,
+        "message": "private provider details",
+    }
+    expected = {
+        "logger": "uvibe.infrastructure.samplecut",
+        "level": "WARNING",
+        "event": "samplecut_rejected",
+        "generation": 1,
+        "provider_http_status": 503,
+        "provider_error_code": error_code,
+        "provider_retryable": retryable,
+        "provider_request_id": request_id,
+    }
+    headers = ["HTTP/1.1 503 Service Unavailable", "Content-Type: application/json"]
+    if retry_after is not None:
+        headers.append(f"Retry-After: {retry_after}")
+        error["request_id"] = request_id
+        expected["provider_retry_after"] = retry_after
+    else:
+        headers.append(f"X-Request-Id: {request_id}")
+    body = json.dumps({"error": error}).encode()
+    headers.append(f"Content-Length: {len(body)}")
+    headers.append("X-Private: private provider header")
+    response = tmp_path / "samplecut-response.http"
+    response.write_bytes("\r\n".join([*headers, "", ""]).encode() + body)
+
+    with disposable_project(tmp_path, samplecut=True) as project:
+        samplecut_loopback(project, tmp_path, error=response)
+        job_id, location = submit_samplecut(project)
+        project.compose("up", "--no-build", "-d", "worker")
+        assert project.docker("wait", project.identifier("worker")) == "0"
+        logs = project.compose("logs", "--no-log-prefix", "worker")
+        (rejection,) = [
+            json.loads(line) for line in logs.splitlines() if '"samplecut_rejected"' in line
+        ]
+        rejection.pop("timestamp")
+        assert rejection == expected | {"job_id": str(job_id)}
+        assert "private provider" not in logs
+        status, payload = project.http(location)
+        assert status == 200
+        job = json.loads(payload)
+        assert (job["state"], job["failure"], job["result_url"]) == (
+            "failed",
+            "process_failed",
+            None,
+        )
+        assert project.http(f"{location}/result")[0] == 409
+        assert (
+            project.sql(
+                f"SELECT generation, outcome FROM uvibe.attempts WHERE job_id = '{job_id}';"
+            )
+            == "1|failed"
+        )
+        assert (
+            project.sql(f"SELECT count(*) FROM uvibe.artifacts WHERE job_id = '{job_id}';") == "0"
         )
 
 

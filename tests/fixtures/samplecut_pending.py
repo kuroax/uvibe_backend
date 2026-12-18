@@ -15,21 +15,30 @@ from uvibe.features.conversions.samplecut import (
     SampleCutProcessor,
 )
 from uvibe.infrastructure.multimedia.client import IsolatedMedia
+from uvibe.infrastructure.observability.logging import configure_logging
 from uvibe.infrastructure.samplecut import PAYLOAD, SampleCut, Streams
 
 
-async def verify(mp3: Path | None) -> None:
+async def verify(mp3: Path | None, error: Path | None = None) -> None:
     settings = pilot_settings()
+    configure_logging(settings.log_level)
     storage = PrivateStorage(settings.storage_root, max_artifact_bytes=MAX_MP3_BYTES)
     disconnected = asyncio.Event()
+    requests = 0
 
     async def pending(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal requests
         try:
             headers = await reader.readuntil(b"\r\n\r\n")
             assert headers.startswith(b"POST /v1/downloads HTTP/1.1\r\n")
             assert b"\r\nHost: api.samplecut.app\r\n" in headers
             assert b"\r\nX-Client-Name: Uvibe\r\n" in headers
             assert await reader.readexactly(len(PAYLOAD)) == PAYLOAD
+            requests += 1
+            if error is not None:
+                writer.write(error.read_bytes())
+                await writer.drain()
+                return
             if mp3 is not None:
                 size = mp3.stat().st_size
                 writer.write(
@@ -66,11 +75,15 @@ async def verify(mp3: Path | None) -> None:
             settings.storage_headroom_bytes,
         )
         await run(settings, storage=storage, processor=processor, wait=False)
-        if mp3 is None:
+        assert requests == 1
+        if mp3 is None and error is None:
             async with asyncio.timeout(3):
                 await disconnected.wait()
             print("samplecut request disconnected", flush=True)
 
 
 if __name__ == "__main__":
-    asyncio.run(verify(Path(sys.argv[1]) if len(sys.argv) == 2 else None))
+    if sys.argv[1:2] == ["--error-response"]:
+        asyncio.run(verify(None, error=Path(sys.argv[2])))
+    else:
+        asyncio.run(verify(Path(sys.argv[1]) if len(sys.argv) == 2 else None))

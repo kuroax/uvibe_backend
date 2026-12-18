@@ -32,6 +32,11 @@ class JsonFormatter(logging.Formatter):
             "released_bytes",
             "cleanup_backlog",
             "storage_errno",
+            "provider_http_status",
+            "provider_error_code",
+            "provider_retryable",
+            "provider_retry_after",
+            "provider_request_id",
         ):
             value = getattr(record, field, None)
             if value is not None:
