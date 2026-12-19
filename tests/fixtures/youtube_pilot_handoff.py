@@ -6,8 +6,7 @@ import json
 import os
 import platform
 import sys
-from collections.abc import AsyncIterator
-from contextlib import AbstractContextManager, asynccontextmanager
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -21,7 +20,7 @@ from httpx2 import ASGITransport, AsyncClient, Response
 from tests.fixtures.youtube_conversion import URL, VIDEO, run_tool, settings
 from uvibe.bootstrap.api import create_app
 from uvibe.bootstrap.runtime import job_store
-from uvibe.bootstrap.youtube_pilot import GuestReceipt, PilotLimits, SubprocessGuest, YouTubePilot
+from uvibe.bootstrap.youtube_pilot import PilotLimits, SubprocessGuest, YouTubePilot
 from uvibe.features.artifacts.storage import PrivateStorage
 from uvibe.features.conversions.application import Checkpoint, ExecuteConversion
 from uvibe.features.conversions.domain import Dispatch
@@ -85,12 +84,21 @@ async def verify(root: Path) -> None:
         database(worker_settings, "uvibe_worker") as worker_pool,
         AsyncClient(transport=ASGITransport(app), base_url="http://uvibe.test") as client,
     ):
-        ledger = PostgresAcquisitions(pilot_pool, partial_retention_seconds=0)
         jobs: PostgresJobs = app.state.jobs
 
         async def scenario(
             outcome: Literal["success", "cancelled", "mismatched", "failed-exit"],
         ) -> None:
+            class CancelAfterExit(PostgresAcquisitions):
+                async def confirm_fetch_exit(self, fetch_boundary_id: UUID) -> bool:
+                    confirmed = await super().confirm_fetch_exit(fetch_boundary_id)
+                    if confirmed and outcome == "cancelled":
+                        # Cancel after the exit receipt commits and before the source is sealed.
+                        stopped = await client.post(f"{location}/cancel")
+                        assert stopped.json()["state"] == "cancelled"
+                    return confirmed
+
+            ledger = CancelAfterExit(pilot_pool, partial_retention_seconds=0)
             now = datetime.now(UTC)
             grant = PilotNetworkGrant(
                 uuid4(),
@@ -118,18 +126,7 @@ async def verify(root: Path) -> None:
                 outcome,
             )
 
-            class CancelAfterExit(SubprocessGuest):
-                @asynccontextmanager
-                async def download(
-                    self, grant: PilotNetworkGrant, conversion_token: UUID, boundary_id: UUID
-                ) -> AsyncIterator[GuestReceipt]:
-                    async with super().download(grant, conversion_token, boundary_id) as receipt:
-                        stopped = await client.post(f"{location}/cancel")
-                        assert stopped.json()["state"] == "cancelled"
-                        yield receipt
-
-            adapter = CancelAfterExit if outcome == "cancelled" else SubprocessGuest
-            guest = adapter(
+            guest = SubprocessGuest(
                 grant.review_id,
                 PilotLimits("webm", "opus", MAX_INPUT_BYTES, 65536, MAX_MEDIA_SECONDS, 10),
                 command,
@@ -213,6 +210,9 @@ async def verify(root: Path) -> None:
                 "producer_exit": exit_receipt["status"],
                 "scratch_removed": True,
                 "admission_http": accepted.status_code,
+                "location": location,
+                "acquisition_state": row["state"],
+                "fetch_reserved_bytes": row["fetch_reserved_bytes"],
                 "state": status["state"],
             }
             if outcome != "success":
@@ -240,7 +240,11 @@ async def verify(root: Path) -> None:
                 published = await jobs.get(job_id)
                 assert published is not None and published.artifact is not None
                 output_digest = hashlib.sha256(result.content).hexdigest()
-                assert output_digest == published.artifact.sha256
+                assert (len(result.content), output_digest) == (
+                    published.artifact.size,
+                    published.artifact.sha256,
+                )
+                assert result.headers["Content-Length"] == str(published.artifact.size)
                 path = root / "pilot-handoff.mp3"
                 path.write_bytes(result.content)
                 probe = json.loads(
@@ -278,12 +282,14 @@ async def verify(root: Path) -> None:
                 evidence.update(
                     input_bytes=size,
                     input_sha256=digest,
+                    input_origin=row["final_origin"],
                     input_container=plan.source,
                     input_codec=plan.audio.codec,
                     input_duration_seconds=plan.duration,
                     input_sample_rate=plan.audio.sample_rate,
                     input_channels=plan.audio.channels,
                     download_http=result.status_code,
+                    download_content_type=result.headers["Content-Type"],
                     download_bytes=len(result.content),
                     download_sha256=output_digest,
                     output_codec="mp3",

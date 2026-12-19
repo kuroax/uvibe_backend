@@ -140,26 +140,13 @@ UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s tests/integration/test_durable
 
 The test uses a loopback converter with a generated 285-second MP3 at 192 kbps. It verifies the same durable job through download and covers provider failure, invalid media, digest mismatch, an off-origin download path, oversize streaming, deadline, and cancellation.
 
-### SampleCut pilot
+### Controlled YouTube source handoff
 
-Use a dedicated local Compose project with `docker/compose.samplecut.yaml`. Set
-`UVIBE_SAMPLECUT_SOURCES` to a JSON object mapping approved, case-sensitive YouTube video IDs
-to their expected durations in whole seconds, up to 285. It defaults to
-`{"0qyR7CCOY_w":285}`. Compose passes the same configuration to the API and Worker.
-The Worker processes jobs sequentially with one attempt and one SampleCut POST per job.
-The acquisition budget is 210 seconds and 16 MiB. Isolated validation gets its own
-`UVIBE_EXECUTION_SECONDS` budget after acquisition, which defaults to 15 seconds.
-
-Build the API and executor verification images listed above. The sequential test requires
-FFprobe and FFmpeg on the host. For the live test, configure exactly two approved IDs,
-including `0qyR7CCOY_w`, before enabling the live switch.
+Build the API, Media Executor and verification images above. Run both controlled handoffs in disposable Docker/PostgreSQL projects.
 
 ```sh
 UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s \
-  'tests/integration/test_durable_containers.py::test_samplecut_sequential[controlled]'
-UVIBE_CONTAINER_TESTS=1 UVIBE_SAMPLECUT_LIVE_TESTS=1 uv run --locked pytest -s \
-  'tests/integration/test_durable_containers.py::test_samplecut_sequential[live]'
+  tests/integration/test_durable_containers.py::test_controlled_youtube_conversion
 ```
 
-The controlled test serves two generated MP3s over loopback. Both variants record the job IDs,
-download digests, and full decode results before tearing down their disposable project.
+The `owned-import` case uses a local file and synthetic review. The `network-handoff` case uses a local producer to generate WebM/Opus and exercise the guest handoff contract offline. Both cases check that the standard API rejects the YouTube URL before creating a job. The test composition claims the job, verifies source bytes in quarantine, converts them in the isolated Media Executor, and serves a verified MP3. The guest handoff case also exercises cancellation, a mismatched receipt, and reservation retention when producer exit cannot be confirmed.

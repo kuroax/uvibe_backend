@@ -1,7 +1,6 @@
 import pytest
 from pydantic import ValidationError
 
-from uvibe.bootstrap.samplecut import SampleCutSettings
 from uvibe.config import Settings
 
 
@@ -68,22 +67,3 @@ def test_invalid_trusted_jobs_setting_fails_closed(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("UVIBE_TRUSTED_JOBS", "allow-external")
     with pytest.raises(ValidationError, match="trusted_jobs"):
         Settings()
-
-
-def test_samplecut_sources_read_canonical_ids_and_durations(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("UVIBE_SAMPLECUT_SOURCES", '{"0qyR7CCOY_w":285,"UvibeTest_2":137}')
-    assert SampleCutSettings().samplecut_sources == {"0qyR7CCOY_w": 285, "UvibeTest_2": 137}
-
-
-@pytest.mark.parametrize(
-    "value",
-    ["{}", '{"https://youtu.be/0qyR7CCOY_w":285}', '{"0qyR7CCOY_w":286}'],
-)
-def test_samplecut_sources_reject_invalid_scope(
-    monkeypatch: pytest.MonkeyPatch, value: str
-) -> None:
-    monkeypatch.setenv("UVIBE_SAMPLECUT_SOURCES", value)
-    with pytest.raises(ValidationError, match="samplecut_sources"):
-        SampleCutSettings()

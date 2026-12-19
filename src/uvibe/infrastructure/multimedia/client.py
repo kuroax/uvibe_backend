@@ -15,7 +15,6 @@ from uvibe.features.conversions.application import (
 )
 from uvibe.features.conversions.domain import Failure
 from uvibe.features.conversions.media import (
-    MAX_MEDIA_SECONDS,
     Container,
     Media,
     MediaInspectionError,
@@ -162,14 +161,8 @@ async def exchange[T](
 
 
 class IsolatedMedia:
-    def __init__(
-        self,
-        *,
-        mp3_validation_bytes: int | None = None,
-        mp3_validation_seconds: float = MAX_MEDIA_SECONDS,
-    ) -> None:
+    def __init__(self, *, mp3_validation_bytes: int | None = None) -> None:
         self.mp3_validation_bytes = mp3_validation_bytes
-        self.mp3_validation_seconds = mp3_validation_seconds
 
     async def request[T](
         self,
@@ -253,16 +246,11 @@ class IsolatedMedia:
     async def decode(
         self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
     ) -> float | None:
-        limit = (
-            self.mp3_validation_seconds
-            if self.mp3_validation_bytes is not None and container == Container.MP3
-            else MAX_MEDIA_SECONDS
-        )
         return await self.request(
             Action.DECODE,
             fd,
             container,
             checkpoint,
             deadline,
-            lambda payload, _size: parse_progress(payload, max_seconds=limit),
+            lambda payload, _size: parse_progress(payload),
         )

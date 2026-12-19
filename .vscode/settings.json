@@ -1,6 +1,5 @@
 {
   "yaml.customTags": [
-    "!reset sequence",
     "!override sequence"
   ]
 }

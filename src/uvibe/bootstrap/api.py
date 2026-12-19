@@ -3,7 +3,6 @@
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from functools import partial
 from importlib.metadata import version
 from uuid import uuid4
 
@@ -15,10 +14,8 @@ from starlette.responses import JSONResponse
 from uvibe.bootstrap.runtime import job_store
 from uvibe.config import Settings
 from uvibe.features.artifacts.storage import PrivateStorage
-from uvibe.features.conversions.application import DatabaseUnavailable, JobStore
-from uvibe.features.conversions.domain import Job
+from uvibe.features.conversions.application import DatabaseUnavailable
 from uvibe.features.conversions.presentation import router
-from uvibe.features.media_sources.youtube import YouTubeVideo
 from uvibe.infrastructure.database.connections import database
 from uvibe.infrastructure.observability.logging import configure_logging
 from uvibe.infrastructure.queue import Queue
@@ -27,12 +24,7 @@ logger = logging.getLogger(__name__)
 MAX_REQUEST_BYTES = 1024
 
 
-def create_app(
-    settings: Settings | None = None,
-    *,
-    storage: PrivateStorage | None = None,
-    youtube_admission: Callable[[JobStore, str, YouTubeVideo], Awaitable[Job]] | None = None,
-) -> FastAPI:
+def create_app(settings: Settings | None = None) -> FastAPI:
     settings = Settings() if settings is None else settings
     local_docs = settings.environment == "local"
 
@@ -42,16 +34,13 @@ def create_app(
         async with AsyncExitStack() as stack:
             if settings.database_password is not None:
                 pool = await stack.enter_async_context(database(settings, "uvibe_api"))
-                app.state.storage = storage or PrivateStorage(settings.storage_root)
+                app.state.storage = PrivateStorage(settings.storage_root)
                 app.state.jobs = job_store(
                     pool,
                     Queue(),
                     settings,
                     app.state.storage,
                 )
-                if youtube_admission is not None:
-                    app.state.submit_youtube = partial(youtube_admission, app.state.jobs)
-                    app.state.youtube_only = True
             logger.info("api_started")
             app.state.ready = True
             try:
