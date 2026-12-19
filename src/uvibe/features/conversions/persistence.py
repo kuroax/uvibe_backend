@@ -270,7 +270,7 @@ class PostgresJobs:
     ) -> DictRow | None:
         return await one(
             conn,
-            """SELECT j.*, a.size, a.sha256, CASE WHEN a.id IS NULL THEN false
+            """SELECT j.*, a.size, a.sha256, a.expires_at, CASE WHEN a.id IS NULL THEN false
                       ELSE a.deletion_started_at IS NULL AND
                            (a.expires_at IS NULL OR a.expires_at > clock_timestamp())
                    END AS result_available FROM uvibe.jobs j
@@ -311,6 +311,7 @@ class PostgresJobs:
                     job.artifact,
                     opener(job.artifact),
                     None if isinstance(workload, int) else workload.operation,
+                    expires_at=row["expires_at"],
                 )
         except BaseException:
             if download is not None:

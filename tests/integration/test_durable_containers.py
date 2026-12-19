@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -362,10 +363,27 @@ def test_http_expiration_preserves_conversion_history(project: Project) -> None:
         eventually(lambda: project.state(job), lambda value: value in {"succeeded", "failed"})
         == "succeeded"
     )
-    code, output = project.http(f"{path}/result")
-    assert code == 200 and 0 < len(output) <= 65536
+    expires_at = datetime.fromisoformat(
+        project.sql(f"SELECT expires_at FROM uvibe.artifacts WHERE job_id = '{job}';")
+    )
+    result_url = f"http://127.0.0.1:{project.port}{path}/result"
+    with urlopen(result_url, timeout=5) as response:  # noqa: S310 - Fixed loopback test route.
+        assert response.status == 200
+        output = response.read()
+        assert 0 < len(output) <= 65536
+        header = response.headers["Uvibe-Result-Expires-At"]
+        assert header is not None and "T" in header and header.endswith("Z")
+        assert datetime.fromisoformat(header) == expires_at
     before = json.loads(project.http(path)[1])
     project.compose("stop", "worker", "maintenance")
+    project.sql(f"""
+        UPDATE uvibe.artifacts SET expires_at = NULL, delete_check_at = NULL
+        WHERE job_id = '{job}';
+    """)
+    with urlopen(result_url, timeout=5) as response:  # noqa: S310 - Fixed loopback test route.
+        assert response.status == 200
+        assert "Uvibe-Result-Expires-At" not in response.headers
+        assert response.read() == output
     project.sql(f"""
         UPDATE uvibe.artifacts SET published_at = clock_timestamp() - interval '2 hours',
             expires_at = clock_timestamp() - interval '1 hour',

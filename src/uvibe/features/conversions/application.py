@@ -3,6 +3,7 @@
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import BinaryIO, Protocol
 from uuid import UUID
 
@@ -53,6 +54,7 @@ class Download:
     artifact: Artifact
     stream: BinaryIO
     operation: Operation | None = None
+    expires_at: datetime | None = None
 
 
 @dataclass(frozen=True)

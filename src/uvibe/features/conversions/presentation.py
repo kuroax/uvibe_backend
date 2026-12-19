@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from asyncio import timeout
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -165,14 +165,14 @@ class ArtifactResponse(StreamingResponse):
                 media_type, extension = "video/mp4", "mp4"
             case None:
                 media_type, extension = "application/octet-stream", "txt"
-        super().__init__(
-            chunks(self.stream),
-            media_type=media_type,
-            headers={
-                "Content-Length": str(download.artifact.size),
-                "Content-Disposition": f'attachment; filename="conversion.{extension}"',
-            },
-        )
+        headers = {
+            "Content-Length": str(download.artifact.size),
+            "Content-Disposition": f'attachment; filename="conversion.{extension}"',
+        }
+        if download.expires_at is not None:
+            expires_at = download.expires_at.astimezone(UTC).isoformat()
+            headers["Uvibe-Result-Expires-At"] = expires_at.removesuffix("+00:00") + "Z"
+        super().__init__(chunks(self.stream), media_type=media_type, headers=headers)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
