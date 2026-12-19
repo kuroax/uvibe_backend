@@ -142,11 +142,11 @@ The test uses a loopback converter with a generated 285-second MP3 at 192 kbps. 
 
 ### Controlled YouTube source handoff
 
-Build the API, Media Executor and verification images above. Run both controlled handoffs in disposable Docker/PostgreSQL projects.
+Build the API, Media Executor and verification images above. Run the controlled handoffs in disposable Docker/PostgreSQL projects.
 
 ```sh
 UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s \
   tests/integration/test_durable_containers.py::test_controlled_youtube_conversion
 ```
 
-The `owned-import` case uses a local file and synthetic review. The `network-handoff` case uses a local producer to generate WebM/Opus and exercise the guest handoff contract offline. Both cases check that the standard API rejects the YouTube URL before creating a job. The test composition claims the job, verifies source bytes in quarantine, converts them in the isolated Media Executor, and serves a verified MP3. The guest handoff case also exercises cancellation, a mismatched receipt, and reservation retention when producer exit cannot be confirmed.
+The `owned-import` case uses a local file and synthetic review. The `network-handoff` case uses a local producer to generate WebM/Opus and exercises cancellation, a mismatched receipt, and reservation retention when producer exit cannot be confirmed. The `network-handoff-285s` case uses larger bounds in its disposable test composition, verifies a fully decodable 285-second MP3, and confirms that an independently probed over-duration source publishes no artifact. All cases check that the standard API rejects the YouTube URL before creating a job.

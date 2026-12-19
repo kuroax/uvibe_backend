@@ -11,14 +11,17 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from textwrap import indent
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import UUID
 
 import pytest
 
+from tests.fixtures import youtube_handoff_limits as long_media
 from tests.fixtures.controlled_converter import MAX_MP3_BYTES
 from tests.fixtures.controlled_mp3_conversion import URL as CONTROLLED_MP3_URL
+from tests.fixtures.pilot_source_producer import ORIGIN_HOST as SYNTHETIC_YOUTUBE_ORIGIN
 from tests.fixtures.youtube_conversion import URL as YOUTUBE_URL
 
 pytestmark = pytest.mark.skipif(
@@ -790,9 +793,13 @@ services:
     ]
 
 
-@pytest.mark.parametrize("pilot_handoff", [False, True], ids=["owned-import", "network-handoff"])
-def test_controlled_youtube_conversion(fault_project: Project, pilot_handoff: bool) -> None:
+@pytest.mark.parametrize("handoff", ["owned-import", "network-handoff", "network-handoff-285s"])
+def test_controlled_youtube_conversion(
+    fault_project: Project, tmp_path: Path, handoff: str
+) -> None:
     project = fault_project
+    pilot_handoff = handoff != "owned-import"
+    long_handoff = handoff == "network-handoff-285s"
     code, body = project.http(
         "/conversions",
         method="POST",
@@ -815,6 +822,35 @@ def test_controlled_youtube_conversion(fault_project: Project, pilot_handoff: bo
             "GRANT SELECT ON uvibe.jobs, uvibe.attempts TO uvibe_import_test;"
             "GRANT UPDATE (updated_at) ON uvibe.jobs TO uvibe_import_test;"
         )
+    if long_handoff:
+        # Change only the synthetic network grant ceiling in this disposable database.
+        project.sql(f"""
+            ALTER TABLE uvibe.acquisitions
+            DROP CONSTRAINT acquisitions_max_bytes_check,
+            ADD CONSTRAINT acquisitions_max_bytes_check CHECK (max_bytes BETWEEN 1 AND CASE
+                WHEN network_review_id IS NOT NULL
+                    AND destination_hosts = ARRAY['{SYNTHETIC_YOUTUBE_ORIGIN}']
+                THEN {long_media.INPUT_BYTES} ELSE 65536 END);
+        """)
+        override = tmp_path / "long-handoff.yaml"
+        executor_code = Path(long_media.__file__).read_text()
+        scratch = (
+            f"/scratch:size={long_media.SCRATCH_BYTES},nr_inodes=64,mode=0700,"
+            "uid=10003,gid=10001,nosuid,nodev,noexec"
+        )
+        override.write_text(f"""\
+services:
+  media-executor:
+    command:
+      - {EXECUTOR_PYTHON}
+      - -c
+      - |
+{indent(executor_code.rstrip(), "        ")}
+    tmpfs: !override
+      - {scratch}
+""")
+        project.env["COMPOSE_FILE"] = os.pathsep.join(map(str, (ROOT / "compose.yaml", override)))
+        project.compose("config", "--quiet")
     project.compose("up", "--no-build", "-d", "--wait", EXECUTOR)
     if pilot_handoff:
         assert (
@@ -865,14 +901,36 @@ def test_controlled_youtube_conversion(fault_project: Project, pilot_handoff: bo
             if pilot_handoff
             else "tests.fixtures.youtube_conversion"
         ),
+        *(("--long-handoff",) if long_handoff else ()),
     )
     print(output)
-    assert project.compose("logs", "--no-log-prefix", EXECUTOR).splitlines()[-4:] == [
+    logs = project.compose("logs", "--no-log-prefix", EXECUTOR).splitlines()
+    media_logs = [event for event in logs if event.startswith("media ")]
+    assert media_logs == [
+        "media executor ready",
         "media inspect ok",
         "media convert ok",
         "media inspect ok",
         "media decode ok",
+        *(["media inspect ok"] if long_handoff else []),
     ]
+    if long_handoff:
+        prefix = "verification scratch bytes "
+        usage = [int(event.removeprefix(prefix)) for event in logs if event.startswith(prefix)]
+        assert len(usage) == 5 and 1024**2 < max(usage) <= long_media.SCRATCH_BYTES
+        executor_peak = int(
+            project.compose("exec", "-T", EXECUTOR, "cat", "/sys/fs/cgroup/memory.peak")
+        )
+        assert project.compose("exec", "-T", EXECUTOR, "ls", "-A", "/scratch") == "ready"
+        print(
+            json.dumps(
+                {
+                    "executor_memory_peak_bytes": executor_peak,
+                    "executor_scratch_bytes_by_request": usage,
+                    "executor_scratch_limit_bytes": long_media.SCRATCH_BYTES,
+                }
+            )
+        )
 
 
 def test_executor_isolation_and_wire_limits(project: Project) -> None:
