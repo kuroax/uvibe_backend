@@ -779,7 +779,6 @@ def submit_samplecut(project: Project, url: str = CONTROLLED_MP3_URL) -> tuple[U
 def samplecut_loopback(
     project: Project,
     tmp_path: Path,
-    mp3: Path | None = None,
     *,
     error: Path | None = None,
     sequence: Path | None = None,
@@ -788,9 +787,6 @@ def samplecut_loopback(
     fixture = ROOT / "tests/fixtures/samplecut_pending.py"
     command = [PYTHON, "/samplecut-pending.py"]
     volumes = [f"{fixture}:/samplecut-pending.py:ro"]
-    if mp3 is not None:
-        command.append("/samplecut-fixture.mp3")
-        volumes.append(f"{mp3}:/samplecut-fixture.mp3:ro")
     if error is not None:
         command.extend(("--error-response", "/samplecut-response.http"))
         volumes.append(f"{error}:/samplecut-response.http:ro")
@@ -913,11 +909,10 @@ def test_samplecut_rejection_diagnostics(
 
 
 @pytest.mark.parametrize(
-    "live",
+    "video_id",
     [
-        pytest.param(False, id="controlled"),
         pytest.param(
-            True,
+            "0qyR7CCOY_w",
             id="live",
             marks=pytest.mark.skipif(
                 os.getenv("UVIBE_SAMPLECUT_LIVE_TESTS") != "1",
@@ -926,35 +921,12 @@ def test_samplecut_rejection_diagnostics(
         ),
     ],
 )
-def test_samplecut_download(tmp_path: Path, live: bool) -> None:
+def test_samplecut_download(tmp_path: Path, video_id: str) -> None:
     ffprobe = shutil.which("ffprobe")
     ffmpeg = shutil.which("ffmpeg")
     if ffprobe is None or ffmpeg is None:
-        if live:
-            pytest.fail("live acceptance requires FFprobe and FFmpeg")
-        pytest.skip("controlled download verification requires FFprobe and FFmpeg")
-    fixture = tmp_path / "samplecut-fixture.mp3"
-    if not live:
-        subprocess.run(  # noqa: S603 - Fixed FFmpeg command for a generated tone.
-            [
-                ffmpeg,
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=duration=285",
-                "-b:a",
-                "320k",
-                str(fixture),
-            ],
-            check=True,
-            capture_output=True,
-            timeout=30,
-        )
+        pytest.fail("live acceptance requires FFprobe and FFmpeg")
     with disposable_project(tmp_path, samplecut=True) as project:
-        if not live:
-            samplecut_loopback(project, tmp_path, fixture)
         job_id, location = submit_samplecut(project)
         project.compose("up", "--no-build", "-d", "worker")
         verify_samplecut_download(
@@ -962,11 +934,10 @@ def test_samplecut_download(tmp_path: Path, live: bool) -> None:
             tmp_path,
             job_id,
             location,
-            "0qyR7CCOY_w",
+            video_id,
             285,
             ffprobe,
             ffmpeg,
-            fixture=None if live else fixture,
         )
 
 
@@ -1131,7 +1102,7 @@ def test_samplecut_sequential(tmp_path: Path, live: bool) -> None:
                     "-i",
                     f"sine=duration={sources[video]}",
                     "-b:a",
-                    "192k",
+                    "320k" if video == first else "192k",
                     str(fixtures / f"{video}.mp3"),
                 ],
                 check=True,
@@ -1142,6 +1113,7 @@ def test_samplecut_sequential(tmp_path: Path, live: bool) -> None:
     with disposable_project(tmp_path, samplecut=True, samplecut_sources=sources) as project:
         if not live:
             samplecut_loopback(project, tmp_path, sequence=fixtures)
+        first_job, first_location = submit_samplecut(project)
         project.compose("up", "--no-build", "-d", "--wait", "worker")
         worker = project.identifier("worker")
         code, body = project.http(
@@ -1154,14 +1126,15 @@ def test_samplecut_sequential(tmp_path: Path, live: bool) -> None:
             },
         )
         assert (code, json.loads(body)) == (503, {"detail": "YouTube acquisition unavailable"})
-        assert project.sql("SELECT count(*) FROM uvibe.jobs") == "0"
+        assert project.sql("SELECT id FROM uvibe.jobs") == str(first_job)
 
         jobs = []
         for video in order:
-            url = (
-                CONTROLLED_MP3_URL if video == first else f"https://www.youtube.com/watch?v={video}"
+            job_id, location = (
+                (first_job, first_location)
+                if video == first
+                else submit_samplecut(project, f"https://www.youtube.com/watch?v={video}")
             )
-            job_id, location = submit_samplecut(project, url)
             verify_samplecut_download(
                 project,
                 tmp_path,

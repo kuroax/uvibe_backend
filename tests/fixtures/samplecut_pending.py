@@ -15,7 +15,7 @@ from uvibe.infrastructure.observability.logging import configure_logging
 from uvibe.infrastructure.samplecut import SampleCut, Streams
 
 
-async def verify(mp3: Path | None, error: Path | None = None, sequence: Path | None = None) -> None:
+async def verify(*, error: Path | None = None, sequence: Path | None = None) -> None:
     settings = pilot_settings()
     configure_logging(settings.log_level)
     storage = PrivateStorage(settings.storage_root, max_artifact_bytes=MAX_MP3_BYTES)
@@ -45,8 +45,8 @@ async def verify(mp3: Path | None, error: Path | None = None, sequence: Path | N
                 writer.write(error.read_bytes())
                 await writer.drain()
                 return
-            media = sequence / f"{video.video_id}.mp3" if sequence is not None else mp3
-            if media is not None:
+            if sequence is not None:
+                media = sequence / f"{video.video_id}.mp3"
                 size = media.stat().st_size
                 writer.write(
                     f"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n"
@@ -79,7 +79,7 @@ async def verify(mp3: Path | None, error: Path | None = None, sequence: Path | N
         )
         if sequence is None:
             assert requests == 1
-        if mp3 is None and error is None and sequence is None:
+        if error is None and sequence is None:
             async with asyncio.timeout(3):
                 await disconnected.wait()
             print("samplecut request disconnected", flush=True)
@@ -87,8 +87,8 @@ async def verify(mp3: Path | None, error: Path | None = None, sequence: Path | N
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--error-response"]:
-        asyncio.run(verify(None, error=Path(sys.argv[2])))
+        asyncio.run(verify(error=Path(sys.argv[2])))
     elif sys.argv[1:2] == ["--sequence"]:
-        asyncio.run(verify(None, sequence=Path(sys.argv[2])))
+        asyncio.run(verify(sequence=Path(sys.argv[2])))
     else:
-        asyncio.run(verify(Path(sys.argv[1]) if len(sys.argv) == 2 else None))
+        asyncio.run(verify())
