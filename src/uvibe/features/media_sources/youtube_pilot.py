@@ -7,8 +7,10 @@ from uuid import UUID
 from uvibe.features.media_sources.scoped import MAX_INPUT_BYTES, Principal
 from uvibe.features.media_sources.urls import normalize_hostname
 from uvibe.features.media_sources.youtube import YouTubeVideo
+from uvibe.pilot_media import PilotProcessingProfile
 
 PILOT_VIDEO = YouTubeVideo("mwC_neW0v-c")
+SYNTHETIC_PILOT_HOST = "rr1---sn-test.googlevideo.com"
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,11 +23,20 @@ class PilotNetworkGrant:
     max_bytes: int
     valid_from: datetime
     valid_until: datetime
+    processing_profile: PilotProcessingProfile | None = None
 
     def __post_init__(self) -> None:
+        input_limit = MAX_INPUT_BYTES
+        if self.processing_profile is not None:
+            if (
+                self.processing_profile is not PilotProcessingProfile.SYNTHETIC_WEBM_285S
+                or self.destination_hosts != (SYNTHETIC_PILOT_HOST,)
+            ):
+                raise ValueError("invalid YouTube pilot processing profile")
+            input_limit = self.processing_profile.limits.input_bytes
         if (
             self.video != PILOT_VIDEO
-            or not 0 < self.max_bytes <= MAX_INPUT_BYTES
+            or not 0 < self.max_bytes <= input_limit
             or not 1 <= len(self.destination_hosts) <= 4
             or len(set(self.destination_hosts)) != len(self.destination_hosts)
             or any(

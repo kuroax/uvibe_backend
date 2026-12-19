@@ -11,6 +11,7 @@ from uuid import UUID
 from uvibe.features.artifacts.application import MAX_ARTIFACT_BYTES
 from uvibe.features.conversions.domain import Operation
 from uvibe.features.conversions.media import INPUT_FORMAT, Container, MediaPlan
+from uvibe.pilot_media import PilotProcessingProfile
 
 SOCKET_PATH = "/run/uvibe-media/executor.sock"
 WORKER_PEER = (0, 10001)
@@ -89,6 +90,29 @@ def bounded_int(value: object, low: int, high: int) -> int:
     return value
 
 
+def input_limit(
+    action: Action,
+    container: Container,
+    *,
+    processing_profile: PilotProcessingProfile | None,
+    mp3_validation_bytes: int | None,
+) -> int:
+    if processing_profile is not None:
+        if mp3_validation_bytes is not None:
+            raise ProtocolError
+        limits = processing_profile.limits
+        if container == Container.WEBM and action in {Action.INSPECT, Action.CONVERT}:
+            return limits.input_bytes
+        if container == Container.MP3 and action in {Action.INSPECT, Action.DECODE}:
+            return limits.output_bytes
+        raise ProtocolError
+    if mp3_validation_bytes is not None:
+        if container != Container.MP3 or action == Action.CONVERT:
+            raise ProtocolError
+        return mp3_validation_bytes
+    return MAX_INPUT_BYTES
+
+
 @dataclass(frozen=True)
 class Request:
     identity: str
@@ -97,6 +121,13 @@ class Request:
     size: int
     budget_ms: int
     profile: Profile | None = None
+    processing_profile: PilotProcessingProfile | None = None
+
+    @property
+    def output_limit(self) -> int:
+        if self.processing_profile is not None:
+            return self.processing_profile.limits.output_bytes
+        return MAX_ARTIFACT_BYTES
 
     def header(self) -> bytes:
         fields: dict[str, object] = {
@@ -111,11 +142,17 @@ class Request:
             fields.update(
                 profile=self.profile.operation, audio=self.profile.audio, video=self.profile.video
             )
+        if self.processing_profile is not None:
+            fields["processing_profile"] = self.processing_profile.value
         return frame(fields)
 
     @classmethod
     async def read(
-        cls, reader: asyncio.StreamReader, *, mp3_validation_bytes: int | None = None
+        cls,
+        reader: asyncio.StreamReader,
+        *,
+        mp3_validation_bytes: int | None = None,
+        processing_profile: PilotProcessingProfile | None = None,
     ) -> Request:
         data = await read_header(reader)
         base = {"v", "id", "action", "format", "size", "budget_ms"}
@@ -125,10 +162,16 @@ class Request:
                 raise ProtocolError
             action = Action(wire_string(data["action"]))
             container = Container(wire_string(data["format"]))
-            if mp3_validation_bytes is not None and (
-                container != Container.MP3 or action == Action.CONVERT
-            ):
-                raise ProtocolError
+            if processing_profile is not None:
+                base.add("processing_profile")
+                if data.get("processing_profile") != processing_profile.value:
+                    raise ProtocolError
+            size_limit = input_limit(
+                action,
+                container,
+                processing_profile=processing_profile,
+                mp3_validation_bytes=mp3_validation_bytes,
+            )
             if action == Action.CONVERT:
                 if set(data) != base | {"profile", "audio", "video"}:
                     raise ProtocolError
@@ -146,9 +189,10 @@ class Request:
                 identity,
                 action,
                 container,
-                bounded_int(data["size"], 1, mp3_validation_bytes or MAX_INPUT_BYTES),
+                bounded_int(data["size"], 1, size_limit),
                 bounded_int(data["budget_ms"], 1, MAX_DEADLINE_MS),
                 profile,
+                processing_profile,
             )
         except KeyError, ValueError:
             raise ProtocolError from None
@@ -182,7 +226,7 @@ class Receipt:
         ):
             raise ProtocolError
         if status == Status.OK:
-            limit = MAX_ARTIFACT_BYTES if request.action == Action.CONVERT else PROBE_OUTPUT_BYTES
+            limit = request.output_limit if request.action == Action.CONVERT else PROBE_OUTPUT_BYTES
             size = bounded_int(data["size"], 1, limit)
         else:
             size = bounded_int(data["size"], 0, 0)

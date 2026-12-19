@@ -15,6 +15,7 @@ from uvibe.features.conversions.application import (
 )
 from uvibe.features.conversions.domain import Failure
 from uvibe.features.conversions.media import (
+    MAX_MEDIA_SECONDS,
     Container,
     Media,
     MediaInspectionError,
@@ -27,7 +28,6 @@ from uvibe.infrastructure.multimedia.protocol import (
     EXECUTOR_PEER,
     IO_SECONDS,
     MAX_DEADLINE_MS,
-    MAX_INPUT_BYTES,
     RECEIPT_SECONDS,
     SOCKET_PATH,
     UPLOADED,
@@ -37,10 +37,12 @@ from uvibe.infrastructure.multimedia.protocol import (
     Receipt,
     Request,
     Status,
+    input_limit,
     peer_identity,
     read_chunk,
 )
 from uvibe.infrastructure.processes import observe_checkpoint, watch_authority
+from uvibe.pilot_media import PilotProcessingProfile
 
 TRANSPORT_ERRORS = (OSError, TimeoutError, ProtocolError, asyncio.IncompleteReadError)
 FAILURES = {
@@ -161,8 +163,16 @@ async def exchange[T](
 
 
 class IsolatedMedia:
-    def __init__(self, *, mp3_validation_bytes: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        mp3_validation_bytes: int | None = None,
+        processing_profile: PilotProcessingProfile | None = None,
+    ) -> None:
+        if mp3_validation_bytes is not None and processing_profile is not None:
+            raise ValueError("media execution modes are mutually exclusive")
         self.mp3_validation_bytes = mp3_validation_bytes
+        self.processing_profile = processing_profile
 
     async def request[T](
         self,
@@ -179,11 +189,15 @@ class IsolatedMedia:
         if not await observe_checkpoint(checkpoint):
             return None
         info = os.fstat(source)
-        limit = MAX_INPUT_BYTES
-        if self.mp3_validation_bytes is not None:
-            if container != Container.MP3 or action == Action.CONVERT:
-                raise MediaInspectionError
-            limit = self.mp3_validation_bytes
+        try:
+            limit = input_limit(
+                action,
+                container,
+                processing_profile=self.processing_profile,
+                mp3_validation_bytes=self.mp3_validation_bytes,
+            )
+        except ProtocolError:
+            raise MediaInspectionError from None
         if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
             raise MediaInspectionError
         writer = None
@@ -204,7 +218,15 @@ class IsolatedMedia:
             budget = min(MAX_DEADLINE_MS, int((deadline - monotonic()) * 1000))
             if budget <= 0:
                 raise ProcessingFailed(Failure.DEADLINE)
-            request = Request(uuid4().hex, action, container, info.st_size, budget, profile)
+            request = Request(
+                uuid4().hex,
+                action,
+                container,
+                info.st_size,
+                budget,
+                profile,
+                self.processing_profile,
+            )
             return await exchange(
                 reader, writer, request, source, target, checkpoint, deadline, parse_payload
             )
@@ -246,11 +268,16 @@ class IsolatedMedia:
     async def decode(
         self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
     ) -> float | None:
+        max_seconds = (
+            self.processing_profile.limits.media_seconds
+            if self.processing_profile is not None
+            else MAX_MEDIA_SECONDS
+        )
         return await self.request(
             Action.DECODE,
             fd,
             container,
             checkpoint,
             deadline,
-            lambda payload, _size: parse_progress(payload),
+            lambda payload, _size: parse_progress(payload, max_seconds=max_seconds),
         )

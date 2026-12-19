@@ -6,15 +6,14 @@ import json
 import os
 import platform
 import sys
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic
 from typing import Literal
-from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from httpx2 import ASGITransport, AsyncClient, Response
@@ -22,37 +21,36 @@ from httpx2 import ASGITransport, AsyncClient, Response
 from tests.fixtures import youtube_handoff_limits as long_media
 from tests.fixtures.pilot_source_producer import ORIGIN_HOST
 from tests.fixtures.youtube_conversion import URL, VIDEO, run_tool, settings
-from uvibe.bootstrap import youtube_pilot
 from uvibe.bootstrap.api import create_app
 from uvibe.bootstrap.runtime import job_store
 from uvibe.bootstrap.youtube_pilot import PilotLimits, SubprocessGuest, YouTubePilot
 from uvibe.features.artifacts.application import MAX_ARTIFACT_BYTES
 from uvibe.features.artifacts.storage import PrivateStorage
-from uvibe.features.conversions import media, processing
-from uvibe.features.conversions.application import Checkpoint, ExecuteConversion
-from uvibe.features.conversions.domain import Dispatch
+from uvibe.features.conversions.application import Checkpoint, ExecuteConversion, ProcessingFailed
+from uvibe.features.conversions.domain import Dispatch, Failure, Operation
 from uvibe.features.conversions.media import (
     DURATION_TOLERANCE,
     MAX_MEDIA_SECONDS,
     Container,
-    Media,
     MediaPlan,
 )
 from uvibe.features.conversions.persistence import PostgresJobs, one
 from uvibe.features.conversions.processing import TrustedProcessor
-from uvibe.features.media_sources import youtube_pilot as pilot_grants
 from uvibe.features.media_sources.coordinator import AcquisitionCoordinator
 from uvibe.features.media_sources.scoped import Principal
 from uvibe.features.media_sources.youtube_pilot import PilotNetworkGrant
-from uvibe.infrastructure import quarantine as quarantine_adapter
-from uvibe.infrastructure.database import acquisitions
 from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
 from uvibe.infrastructure.database.connections import database
-from uvibe.infrastructure.multimedia import client as media_client
-from uvibe.infrastructure.multimedia import protocol
 from uvibe.infrastructure.multimedia.client import IsolatedMedia
-from uvibe.infrastructure.multimedia.inspection import parse_progress
-from uvibe.infrastructure.multimedia.protocol import MAX_INPUT_BYTES
+from uvibe.infrastructure.multimedia.protocol import (
+    ADMITTED,
+    MAX_INPUT_BYTES,
+    SOCKET_PATH,
+    VERSION,
+    Action,
+    Profile,
+    frame,
+)
 from uvibe.infrastructure.quarantine import LocalQuarantine
 from uvibe.infrastructure.queue import QUEUE, Queue
 
@@ -61,33 +59,63 @@ def unexpected_fixture(_: object) -> AbstractContextManager[int]:
     raise AssertionError("pilot workload requested a packaged fixture")
 
 
+async def verify_wire_rejection() -> None:
+    profile = long_media.PROFILE
+    expected = {"processing_profile": profile.value}
+    for fields in (
+        {},  # A standard client cannot use this executor.
+        {"processing_profile": "unknown-profile"},
+        expected | {"format": "mp4"},
+        expected | {"size": profile.limits.input_bytes + 1},
+        expected | {"format": "mp3", "size": profile.limits.output_bytes + 1},
+    ):
+        async with asyncio.timeout(2):
+            reader, writer = await asyncio.open_unix_connection(SOCKET_PATH)
+            try:
+                assert await reader.readexactly(1) == ADMITTED
+                writer.write(
+                    frame(
+                        {
+                            "v": VERSION,
+                            "id": uuid4().hex,
+                            "action": "inspect",
+                            "format": "webm",
+                            "size": 1,
+                            "budget_ms": 1000,
+                        }
+                        | fields
+                    )
+                )
+                await writer.drain()
+                assert await reader.read(1) == b""
+            finally:
+                writer.close()
+                await writer.wait_closed()
+    print(
+        "Executor rejected absent and unsupported profiles, a foreign format, and oversized inputs"
+    )
+
+
 async def verify(root: Path, *, long_handoff: bool) -> None:
     assert all(
         row.split()[1] != "00000000" for row in Path("/proc/net/route").read_text().splitlines()[1:]
     )
-    input_bytes = long_media.INPUT_BYTES if long_handoff else MAX_INPUT_BYTES
-    output_bytes = long_media.OUTPUT_BYTES if long_handoff else MAX_ARTIFACT_BYTES
-    media_seconds = long_media.MEDIA_SECONDS if long_handoff else MAX_MEDIA_SECONDS
+    processing_profile = long_media.PROFILE if long_handoff else None
+    limits = processing_profile.limits if processing_profile is not None else None
+    input_bytes = limits.input_bytes if limits is not None else MAX_INPUT_BYTES
+    output_bytes = limits.output_bytes if limits is not None else MAX_ARTIFACT_BYTES
+    media_seconds = limits.media_seconds if limits is not None else MAX_MEDIA_SECONDS
     duration = long_media.DURATION if long_handoff else 1.75
     app = create_app(settings("API"))
     worker_settings = settings("WORKER")
     storage = PrivateStorage(worker_settings.storage_root, max_artifact_bytes=output_bytes)
     storage.initialize()
-    quarantine = LocalQuarantine(root / "quarantine")
+    quarantine = LocalQuarantine(root / "quarantine", processing_profile=processing_profile)
     quarantine.provision()
     principal = Principal(uuid4())
     conversions: list[tuple[MediaPlan, int, str]] = []
-    source_probes: list[Media] = []
 
     class RecordingMedia(IsolatedMedia):
-        async def inspect(
-            self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
-        ) -> Media | None:
-            inspection = await super().inspect(fd, container, checkpoint, deadline)
-            if container == Container.WEBM and inspection is not None:
-                source_probes.append(inspection)
-            return inspection
-
         async def convert(
             self, source: int, target: int, plan: MediaPlan, checkpoint: Checkpoint, deadline: float
         ) -> bool:
@@ -96,11 +124,12 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
             conversions.append((plan, size, digest))
             return await super().convert(source, target, plan, checkpoint, deadline)
 
+    media_engine = RecordingMedia(processing_profile=processing_profile)
     processor = TrustedProcessor(
         storage,
         worker_settings.execution_seconds,
         worker_settings.storage_headroom_bytes,
-        RecordingMedia(),
+        media_engine,
         unexpected_fixture,
     )
     async with (
@@ -138,12 +167,12 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                 input_bytes,
                 now,
                 now + timedelta(minutes=5),
+                processing_profile=processing_profile,
             )
             await ledger.register_pilot(grant)
             assert await ledger.grant(grant.acquisition_id) is None
             assert await ledger.import_grant(grant.acquisition_id) is None
             conversions_before = len(conversions)
-            probes_before = len(source_probes)
             workspace = root / grant.acquisition_id.hex
             workspace.mkdir(mode=0o700)
             scratch = workspace / "handoff"
@@ -164,7 +193,14 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                 command,
                 scratch,
             )
-            pilot = YouTubePilot(ledger, quarantine, principal, guest, processor.prepare_media)
+            pilot = YouTubePilot(
+                ledger,
+                quarantine,
+                principal,
+                guest,
+                processor.prepare_media,
+                processing_profile=processing_profile,
+            )
             key = uuid4().hex
 
             async def submit(idempotency_key: str) -> Response:
@@ -184,6 +220,13 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                 unreviewed = replace(pilot, guest=replace(guest, review_id=uuid4()))
                 app.state.submit_youtube = partial(unreviewed.submit, jobs, grant.acquisition_id)
                 assert (await submit(key)).status_code == 503
+                if long_handoff:
+                    mismatched = replace(pilot, processing_profile=None)
+                    app.state.submit_youtube = partial(
+                        mismatched.submit, jobs, grant.acquisition_id
+                    )
+                    assert (await submit(key)).status_code == 503
+                    print("Pilot rejected a grant for a different processing profile")
 
             app.state.submit_youtube = partial(pilot.submit, jobs, grant.acquisition_id)
             started = monotonic()
@@ -210,6 +253,7 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                 row = await one(
                     conn,
                     """SELECT a.state, a.conversion_token, a.source_id, a.final_origin,
+                              a.processing_profile,
                               a.received_bytes, a.sha256, a.fetch_reserved_bytes,
                               a.token AS quarantine_token,
                               a.fetch_exited_at <= a.finished_at AS exit_before_finish,
@@ -220,6 +264,7 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                     grant.acquisition_id,
                 )
             assert row and row["id"] == job_id and row["claim_first"]
+            assert row["processing_profile"] == processing_profile
             exit_receipt = json.loads(audit.read_text())
             assert exit_receipt["token"] == str(row["token"]) == str(row["conversion_token"])
             assert exit_receipt["status"] == 0 and not Path(exit_receipt["scratch"]).exists()
@@ -247,6 +292,7 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                 "admission_http": accepted.status_code,
                 "location": location,
                 "acquisition_state": row["state"],
+                "processing_profile": row["processing_profile"],
                 "fetch_reserved_bytes": row["fetch_reserved_bytes"],
                 "state": status["state"],
             }
@@ -254,23 +300,58 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                 assert status["state"] == ("cancelled" if outcome == "cancelled" else "failed")
                 assert status["result_url"] is None and len(conversions) == conversions_before
                 assert published.artifact is None
+                async with jobs.transaction() as conn:
+                    artifacts = await one(
+                        conn,
+                        "SELECT count(*) AS count FROM uvibe.artifacts WHERE job_id = %s",
+                        job_id,
+                    )
+                assert artifacts == {"count": 0}
                 if outcome == "over-duration":
-                    (inspection,) = source_probes[probes_before:]
-                    assert inspection.duration is not None and inspection.duration > media_seconds
+                    assert exit_receipt["duration"] > media_seconds
                     assert status["failure"] == "unsupported_media" and row["state"] == "sealed"
                     assert (row["received_bytes"], row["sha256"]) == (
-                        inspection.size,
+                        exit_receipt["bytes"],
                         exit_receipt["sha256"],
                     )
+
+                    # Call conversion directly as well, without the Worker's inspection gate.
+                    async def connected() -> bool:
+                        return True
+
+                    with quarantine.access() as files, TemporaryFile(dir=root) as target:
+                        sealed = await ledger.reference(
+                            grant.acquisition_id, principal, files.boundary_id
+                        )
+                        assert sealed is not None
+                        with files.open_verified(sealed) as source:
+                            try:
+                                await media_engine.request(
+                                    Action.CONVERT,
+                                    source,
+                                    Container.WEBM,
+                                    connected,
+                                    monotonic() + 10,
+                                    lambda _payload, _size: True,
+                                    target=target.fileno(),
+                                    profile=Profile(Operation.EXTRACT_MP3, 0, None),
+                                )
+                            except ProcessingFailed as exc:
+                                assert exc.failure == Failure.PROCESS
+                            else:
+                                raise AssertionError("executor accepted over-duration conversion")
+                        assert os.fstat(target.fileno()).st_size == 0
                     evidence.update(
-                        input_bytes=inspection.size, input_duration_seconds=inspection.duration
+                        input_bytes=exit_receipt["bytes"],
+                        input_duration_seconds=exit_receipt["duration"],
+                        executor_conversion_denied=True,
                     )
                     await ledger.revoke(grant.acquisition_id)
                 else:
                     assert row["state"] == "stopped" and row["sha256"] is None
                 denied = await client.get(f"{location}/result")
                 assert denied.status_code == 409
-                evidence.update(download_http=denied.status_code, receipt=outcome)
+                evidence.update(download_http=denied.status_code, receipt=outcome, artifacts=0)
             else:
                 assert status["state"] == "succeeded" and row["state"] == "sealed"
                 ((plan, size, digest),) = conversions[conversions_before:]
@@ -395,38 +476,7 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
 
 if __name__ == "__main__":
     long_handoff = sys.argv[1:] == ["--long-handoff"]
-    with TemporaryDirectory() as directory, ExitStack() as limits:
-        if long_handoff:
-            for module, attributes in (
-                (pilot_grants, {"MAX_INPUT_BYTES": long_media.INPUT_BYTES}),
-                (quarantine_adapter, {"MAX_INPUT_BYTES": long_media.INPUT_BYTES}),
-                (acquisitions, {"_MAX_RESERVED_BYTES": 3 * long_media.INPUT_BYTES}),
-                (media, {"MAX_MEDIA_SECONDS": long_media.MEDIA_SECONDS}),
-                (
-                    youtube_pilot,
-                    {
-                        "MAX_INPUT_BYTES": long_media.INPUT_BYTES,
-                        "MAX_ARTIFACT_BYTES": long_media.OUTPUT_BYTES,
-                        "MAX_MEDIA_SECONDS": long_media.MEDIA_SECONDS,
-                    },
-                ),
-                (
-                    processing,
-                    {
-                        "ATTEMPT_BYTES": 2 * long_media.OUTPUT_BYTES,
-                        "MAX_ARTIFACT_BYTES": long_media.OUTPUT_BYTES,
-                    },
-                ),
-                (
-                    media_client,
-                    {
-                        "MAX_INPUT_BYTES": long_media.INPUT_BYTES,
-                        "parse_progress": partial(
-                            parse_progress, max_seconds=long_media.MEDIA_SECONDS
-                        ),
-                    },
-                ),
-                (protocol, {"MAX_ARTIFACT_BYTES": long_media.OUTPUT_BYTES}),
-            ):
-                limits.enter_context(patch.multiple(module, **attributes))
+    if long_handoff:
+        asyncio.run(verify_wire_rejection())
+    with TemporaryDirectory() as directory:
         asyncio.run(verify(Path(directory), long_handoff=long_handoff))

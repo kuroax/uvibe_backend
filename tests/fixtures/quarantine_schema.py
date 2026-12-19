@@ -16,6 +16,7 @@ with psycopg.connect(os.environ["UVIBE_SCOPED_ADMIN_DSN"]) as conn:
         "006_owned_import.sql",
         "007_sealed_conversion_input.sql",
         "008_youtube_pilot_handoff.sql",
+        "010_pilot_processing_profile.sql",
     ):
         conn.execute(files("uvibe.infrastructure.database").joinpath(migration).read_text())
     conn.execute(

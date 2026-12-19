@@ -109,11 +109,11 @@ def plan_media(request: MediaRequest, source: Media) -> MediaPlan:
     return plan_operation(request.operation, source)
 
 
-def plan_pilot_webm(source: Media) -> MediaPlan:
+def plan_pilot_webm(source: Media, *, max_seconds: int = MAX_MEDIA_SECONDS) -> MediaPlan:
     if (
         source.container != Container.WEBM
         or source.duration is None
-        or not 0 < source.duration <= MAX_MEDIA_SECONDS
+        or not 0 < source.duration <= max_seconds
         or len(source.streams) != 1
     ):
         raise ProcessingFailed(Failure.UNSUPPORTED)
@@ -123,7 +123,7 @@ def plan_pilot_webm(source: Media) -> MediaPlan:
         "opus",
         48000,
         1,
-    ) or (audio.duration is not None and not 0 < audio.duration <= MAX_MEDIA_SECONDS):
+    ) or (audio.duration is not None and not 0 < audio.duration <= max_seconds):
         raise ProcessingFailed(Failure.UNSUPPORTED)
     return MediaPlan(Operation.EXTRACT_MP3, Container.WEBM, Container.MP3, source.duration, audio)
 

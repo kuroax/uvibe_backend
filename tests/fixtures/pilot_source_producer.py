@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-ORIGIN_HOST = "rr1---sn-test.googlevideo.com"
+from uvibe.features.media_sources.youtube_pilot import SYNTHETIC_PILOT_HOST as ORIGIN_HOST
 
 
 def produce(
@@ -66,6 +66,7 @@ def produce(
                     "status": status,
                     "scratch": temporary,
                     "bytes": len(payload),
+                    "duration": duration,
                     "sha256": digest,
                 }
             )

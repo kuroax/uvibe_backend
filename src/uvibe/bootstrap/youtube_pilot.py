@@ -35,6 +35,7 @@ from uvibe.infrastructure.multimedia.protocol import (
 )
 from uvibe.infrastructure.processes import supervise_command
 from uvibe.infrastructure.quarantine import LocalInputs, LocalQuarantine
+from uvibe.pilot_media import PilotProcessingProfile
 
 
 class PrepareMedia(Protocol):
@@ -46,6 +47,7 @@ class PrepareMedia(Protocol):
         checkpoint: Checkpoint,
         *,
         pilot_webm: bool = False,
+        processing_profile: PilotProcessingProfile | None = None,
     ) -> PreparedResult | None: ...
 
 
@@ -59,6 +61,15 @@ class PilotLimits:
     download_seconds: int
 
     def compatible(self, grant: PilotNetworkGrant) -> bool:
+        if grant.processing_profile is not None:
+            limits = grant.processing_profile.limits
+            return (
+                (self.container, self.codec) == ("webm", "opus")
+                and self.input_bytes == limits.input_bytes == grant.max_bytes
+                and self.output_bytes == limits.output_bytes
+                and self.media_seconds == limits.media_seconds
+                and 0 < self.download_seconds < 20
+            )
         return (
             (self.container, self.codec) in {("mp4", "aac"), ("webm", "opus")}
             and 0 < self.input_bytes <= min(grant.max_bytes, MAX_INPUT_BYTES)
@@ -221,6 +232,7 @@ class YouTubePilot:
     principal: Principal
     guest: ApprovedGuest
     prepare_media: PrepareMedia
+    processing_profile: PilotProcessingProfile | None = None
 
     async def submit(
         self, jobs: JobStore, acquisition_id: UUID, key: str, video: YouTubeVideo
@@ -239,6 +251,8 @@ class YouTubePilot:
             self.guest.provider_method == "yt-dlp"
             and self.guest.runtime == "dedicated-linux-arm64-guest"
             and self.guest.review_id == grant.review_id
+            and grant.processing_profile is self.processing_profile
+            and self.quarantine.processing_profile is self.processing_profile
             and self.guest.limits.compatible(grant)
         )
 
@@ -300,6 +314,7 @@ class YouTubePilot:
                 files.open_verified(sealed),
                 checkpoint,
                 pilot_webm=self.guest.limits.container == "webm",
+                processing_profile=self.processing_profile,
             )
             if result is not None and result.metadata.size > self.guest.limits.output_bytes:
                 raise ProcessingFailed(Failure.RESOURCE)

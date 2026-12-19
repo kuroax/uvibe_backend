@@ -61,6 +61,7 @@ CMD ["/app/.venv/bin/python", "-m", "uvibe.bootstrap.worker"]
 FROM multimedia-native AS executor
 RUN install -d -m 0711 -o 10003 -g 10001 /run/uvibe-media
 ENV PYTHONPATH=/app/src
+COPY src/uvibe/pilot_media.py /app/src/uvibe/
 COPY src/uvibe/infrastructure/processes.py /app/src/uvibe/infrastructure/
 COPY src/uvibe/infrastructure/multimedia/executor.py src/uvibe/infrastructure/multimedia/ffmpeg.py src/uvibe/infrastructure/multimedia/inspection.py src/uvibe/infrastructure/multimedia/launcher.py src/uvibe/infrastructure/multimedia/protocol.py /app/src/uvibe/infrastructure/multimedia/
 COPY src/uvibe/features/artifacts/application.py /app/src/uvibe/features/artifacts/

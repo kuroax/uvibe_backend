@@ -1,5 +1,6 @@
 """Single-request media execution inside the dedicated Linux container."""
 
+import argparse
 import asyncio
 import ctypes
 import fcntl
@@ -14,7 +15,6 @@ from tempfile import TemporaryFile
 from time import monotonic
 from typing import BinaryIO
 
-from uvibe.features.artifacts.application import MAX_ARTIFACT_BYTES
 from uvibe.features.conversions.application import ProcessingFailed
 from uvibe.features.conversions.domain import Failure
 from uvibe.features.conversions.media import MediaInspectionError
@@ -37,6 +37,7 @@ from uvibe.infrastructure.multimedia.protocol import (
     read_chunk,
 )
 from uvibe.infrastructure.processes import abort_boundary
+from uvibe.pilot_media import PilotProcessingProfile
 
 SCRATCH = Path("/scratch")
 CGROUP = Path("/sys/fs/cgroup")
@@ -94,7 +95,7 @@ async def execute_request(
     async def connected() -> bool:
         return not control.done()
 
-    native = FFmpeg()
+    native = FFmpeg(request.processing_profile)
     try:
         match request.action:
             case Action.CONVERT:
@@ -111,7 +112,7 @@ async def execute_request(
                 if not completed:
                     return Receipt(Status.STOPPED), b""
                 size = os.fstat(output.fileno()).st_size
-                status = Status.OK if 0 < size <= MAX_ARTIFACT_BYTES else Status.INVALID_OUTPUT
+                status = Status.OK if 0 < size <= request.output_limit else Status.INVALID_OUTPUT
                 return Receipt(status, size if status == Status.OK else 0), b""
             case Action.INSPECT:
                 payload = await native.probe(
@@ -138,12 +139,17 @@ async def serve_request(
     writer: asyncio.StreamWriter,
     *,
     mp3_validation_bytes: int | None = None,
+    processing_profile: PilotProcessingProfile | None = None,
 ) -> None:
     try:
         async with asyncio.timeout(IO_SECONDS):
             writer.write(ADMITTED)
             await writer.drain()
-            request = await Request.read(reader, mp3_validation_bytes=mp3_validation_bytes)
+            request = await Request.read(
+                reader,
+                mp3_validation_bytes=mp3_validation_bytes,
+                processing_profile=processing_profile,
+            )
         deadline = monotonic() + request.budget_ms / 1000
         with TemporaryFile(dir=SCRATCH, buffering=0) as incoming:
             try:
@@ -179,6 +185,13 @@ async def serve_request(
                         raise ProtocolError
                     receipt, payload = Receipt(Status.STOPPED), b""
                 logger.info("media %s %s", request.action, receipt.status)
+                if processing_profile is not None:
+                    # Both scratch descriptors still exist at this point.
+                    space = os.statvfs(SCRATCH)
+                    logger.info(
+                        "pilot executor scratch bytes %d",
+                        (space.f_blocks - space.f_bfree) * space.f_frsize,
+                    )
                 await send_receipt(
                     writer,
                     request,
@@ -196,12 +209,21 @@ async def serve_request(
         return
 
 
-async def serve(*, mp3_validation_bytes: int | None = None) -> None:
+async def serve(
+    *,
+    mp3_validation_bytes: int | None = None,
+    processing_profile: PilotProcessingProfile | None = None,
+) -> None:
     active: asyncio.Task[None] | None = None
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            await serve_request(reader, writer, mp3_validation_bytes=mp3_validation_bytes)
+            await serve_request(
+                reader,
+                writer,
+                mp3_validation_bytes=mp3_validation_bytes,
+                processing_profile=processing_profile,
+            )
         except Exception:
             abort_boundary()
         finally:
@@ -317,19 +339,34 @@ def require_container(*, scratch_bytes: int = 1024**2) -> None:
         raise RuntimeError("cannot protect media executor descriptors")
 
 
-def main(*, mp3_validation_bytes: int | None = None) -> None:
+def main(
+    *,
+    mp3_validation_bytes: int | None = None,
+    processing_profile: PilotProcessingProfile | None = None,
+) -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:
-        require_container(scratch_bytes=(mp3_validation_bytes or 0) + 1024**2)
+        if mp3_validation_bytes is not None and processing_profile is not None:
+            raise RuntimeError("media execution modes are mutually exclusive")
+        scratch_limit = (
+            processing_profile.limits.executor_scratch_bytes
+            if processing_profile is not None
+            else (mp3_validation_bytes or 0) + 1024**2
+        )
+        require_container(scratch_bytes=scratch_limit)
     except RuntimeError as exc:
         logger.error("media executor startup rejected: %s", exc)
         raise SystemExit(1) from None
     try:
-        asyncio.run(serve(mp3_validation_bytes=mp3_validation_bytes))
+        asyncio.run(
+            serve(mp3_validation_bytes=mp3_validation_bytes, processing_profile=processing_profile)
+        )
     except Exception as exc:
         logger.error("media executor failed: %s", type(exc).__name__)
         raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--processing-profile", type=PilotProcessingProfile)
+    main(processing_profile=parser.parse_args().processing_profile)

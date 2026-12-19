@@ -15,6 +15,7 @@ from uvibe.features.media_sources.acquisition import ReceivedBytes
 from uvibe.features.media_sources.coordinator import InvalidQuarantineInput, QuarantineBusy
 from uvibe.features.media_sources.scoped import MAX_INPUT_BYTES, SealedInput
 from uvibe.filesystem import OPEN_NEW, OPEN_READ, directory_fd
+from uvibe.pilot_media import PilotProcessingProfile
 
 _INPUT = "input"
 _BOUNDARY = "boundary"
@@ -41,6 +42,7 @@ def _copy_verified(
 @dataclass(frozen=True, slots=True)
 class LocalQuarantine:
     root: Path
+    processing_profile: PilotProcessingProfile | None = None
 
     def provision(self) -> None:
         """Create a new boundary at a trusted, pre-existing parent directory."""
@@ -68,7 +70,12 @@ class LocalQuarantine:
                 if info.st_size != 16 or stat.S_IMODE(info.st_mode) != 0o400:
                     raise InvalidQuarantineInput
                 boundary_id = UUID(bytes=marker.read(16))
-            yield LocalInputs(root, boundary_id)
+            input_limit = (
+                self.processing_profile.limits.input_bytes
+                if self.processing_profile is not None
+                else MAX_INPUT_BYTES
+            )
+            yield LocalInputs(root, boundary_id, input_limit)
 
     @staticmethod
     def _private_directory(fd: int) -> None:
@@ -81,6 +88,7 @@ class LocalQuarantine:
 class LocalInputs:
     root: int
     boundary_id: UUID
+    input_limit: int = MAX_INPUT_BYTES
 
     @contextmanager
     def _directory(self, object_id: UUID) -> Iterator[int]:
@@ -104,7 +112,7 @@ class LocalInputs:
     async def protect_import(
         self, object_id: UUID, chunks: AsyncIterator[bytes], size: int, sha256: str
     ) -> tuple[int, str]:
-        if not 0 < size <= MAX_INPUT_BYTES:
+        if not 0 < size <= self.input_limit:
             raise InvalidQuarantineInput
         digest = hashlib.sha256()
         total = 0
@@ -145,7 +153,7 @@ class LocalInputs:
             self._file(info)
             if (
                 stat.S_IMODE(info.st_mode) != 0o400
-                or not 0 < info.st_size == sealed.size <= MAX_INPUT_BYTES
+                or not 0 < info.st_size == sealed.size <= self.input_limit
             ):
                 raise InvalidQuarantineInput
             _copy_verified(source, sealed.size, sealed.sha256)

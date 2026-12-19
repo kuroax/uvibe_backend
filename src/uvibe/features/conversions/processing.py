@@ -33,6 +33,7 @@ from uvibe.features.conversions.domain import (
 from uvibe.features.conversions.media import (
     DURATION_TOLERANCE,
     INPUT_FORMAT,
+    MAX_MEDIA_SECONDS,
     Container,
     MediaEngine,
     MediaInspectionError,
@@ -43,6 +44,7 @@ from uvibe.features.conversions.media import (
 )
 from uvibe.features.conversions.trusted_operation import BLOCK, OUTPUT_ERROR
 from uvibe.infrastructure.processes import observe_checkpoint, supervise
+from uvibe.pilot_media import PilotProcessingProfile
 
 logger = logging.getLogger(__name__)
 OpenFixture = Callable[[Fixture], AbstractContextManager[int]]
@@ -114,12 +116,18 @@ class TrustedProcessor:
         checkpoint: Checkpoint,
         *,
         pilot_webm: bool = False,
+        processing_profile: PilotProcessingProfile | None = None,
     ) -> PreparedResult | None:
+        if processing_profile is not None and not pilot_webm:
+            raise ProcessingFailed(Failure.UNSUPPORTED)
         if pilot_webm and (
             operation != Operation.EXTRACT_MP3
             or not isinstance(attempt.workload, SealedMediaRequest)
         ):
             raise ProcessingFailed(Failure.UNSUPPORTED)
+        limits = processing_profile.limits if processing_profile is not None else None
+        output_limit = limits.output_bytes if limits is not None else MAX_ARTIFACT_BYTES
+        duration_limit = limits.media_seconds if limits is not None else MAX_MEDIA_SECONDS
         started = monotonic()
         deadline = started + self.deadline_seconds
         artifact_id = attempt.artifact_id
@@ -130,11 +138,11 @@ class TrustedProcessor:
                 if inspection is None:
                     return None
                 plan = (
-                    plan_pilot_webm(inspection)
+                    plan_pilot_webm(inspection, max_seconds=duration_limit)
                     if pilot_webm
                     else plan_operation(operation, inspection)
                 )
-                self.storage.require_space(ATTEMPT_BYTES, 4, self.storage_headroom_bytes)
+                self.storage.require_space(2 * output_limit, 4, self.storage_headroom_bytes)
                 with self.storage.output(artifact_id) as output:
                     if not await self.media.convert(source, output, plan, checkpoint, deadline):
                         return None
@@ -146,7 +154,7 @@ class TrustedProcessor:
 
         with self.storage.candidate(artifact_id) as reader:
             size = reader.seek(0, 2)
-            if size > MAX_ARTIFACT_BYTES:
+            if size > output_limit:
                 raise ProcessingFailed(Failure.RESOURCE)
             if size <= 0:
                 raise ProcessingFailed(Failure.INTEGRITY)

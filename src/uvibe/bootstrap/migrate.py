@@ -113,6 +113,13 @@ def migration_scripts() -> tuple[tuple[str, str, str], ...]:
             .joinpath("009_youtube_conversion_input.sql")
             .read_text(),
         ),
+        (
+            "business",
+            "010",
+            files("uvibe.infrastructure.database")
+            .joinpath("010_pilot_processing_profile.sql")
+            .read_text(),
+        ),
     )
 
 

@@ -11,7 +11,6 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from textwrap import indent
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import UUID
@@ -21,7 +20,6 @@ import pytest
 from tests.fixtures import youtube_handoff_limits as long_media
 from tests.fixtures.controlled_converter import MAX_MP3_BYTES
 from tests.fixtures.controlled_mp3_conversion import URL as CONTROLLED_MP3_URL
-from tests.fixtures.pilot_source_producer import ORIGIN_HOST as SYNTHETIC_YOUTUBE_ORIGIN
 from tests.fixtures.youtube_conversion import URL as YOUTUBE_URL
 
 pytestmark = pytest.mark.skipif(
@@ -204,6 +202,7 @@ def disposable_project(home: Path) -> Iterator[Project]:
             "Applied business 007",
             "Applied business 008",
             "Applied business 009",
+            "Applied business 010",
         ]
         eventually(lambda: sandbox.http("/health/ready")[0], lambda code: code == 200)
         code, data = sandbox.http("/conversions", method="POST", key="pending-storage-audit")
@@ -426,6 +425,7 @@ def test_existing_schema_upgrade_preserves_retained_artifacts(project: Project) 
         "Applied business 007",
         "Applied business 008",
         "Applied business 009",
+        "Applied business 010",
     ]
     assert not project.compose(*command)
     assert project.sql(r"""
@@ -823,19 +823,10 @@ def test_controlled_youtube_conversion(
             "GRANT UPDATE (updated_at) ON uvibe.jobs TO uvibe_import_test;"
         )
     if long_handoff:
-        # Change only the synthetic network grant ceiling in this disposable database.
-        project.sql(f"""
-            ALTER TABLE uvibe.acquisitions
-            DROP CONSTRAINT acquisitions_max_bytes_check,
-            ADD CONSTRAINT acquisitions_max_bytes_check CHECK (max_bytes BETWEEN 1 AND CASE
-                WHEN network_review_id IS NOT NULL
-                    AND destination_hosts = ARRAY['{SYNTHETIC_YOUTUBE_ORIGIN}']
-                THEN {long_media.INPUT_BYTES} ELSE 65536 END);
-        """)
         override = tmp_path / "long-handoff.yaml"
-        executor_code = Path(long_media.__file__).read_text()
+        scratch_limit = long_media.PROFILE.limits.executor_scratch_bytes
         scratch = (
-            f"/scratch:size={long_media.SCRATCH_BYTES},nr_inodes=64,mode=0700,"
+            f"/scratch:size={scratch_limit},nr_inodes=64,mode=0700,"
             "uid=10003,gid=10001,nosuid,nodev,noexec"
         )
         override.write_text(f"""\
@@ -843,9 +834,10 @@ services:
   media-executor:
     command:
       - {EXECUTOR_PYTHON}
-      - -c
-      - |
-{indent(executor_code.rstrip(), "        ")}
+      - -m
+      - uvibe.infrastructure.multimedia.executor
+      - --processing-profile
+      - {long_media.PROFILE.value}
     tmpfs: !override
       - {scratch}
 """)
@@ -912,12 +904,12 @@ services:
         "media convert ok",
         "media inspect ok",
         "media decode ok",
-        *(["media inspect ok"] if long_handoff else []),
+        *(["media inspect invalid_media", "media convert process"] if long_handoff else []),
     ]
     if long_handoff:
-        prefix = "verification scratch bytes "
+        prefix = "pilot executor scratch bytes "
         usage = [int(event.removeprefix(prefix)) for event in logs if event.startswith(prefix)]
-        assert len(usage) == 5 and 1024**2 < max(usage) <= long_media.SCRATCH_BYTES
+        assert len(usage) == 6 and 1024**2 < max(usage) <= scratch_limit
         executor_peak = int(
             project.compose("exec", "-T", EXECUTOR, "cat", "/sys/fs/cgroup/memory.peak")
         )
@@ -927,7 +919,7 @@ services:
                 {
                     "executor_memory_peak_bytes": executor_peak,
                     "executor_scratch_bytes_by_request": usage,
-                    "executor_scratch_limit_bytes": long_media.SCRATCH_BYTES,
+                    "executor_scratch_limit_bytes": scratch_limit,
                 }
             )
         )
