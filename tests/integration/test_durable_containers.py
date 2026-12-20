@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import secrets
-import shutil
 import socket
 import subprocess  # noqa: S404 - Only fixed Docker and local test commands are executed.
 import time
@@ -56,7 +55,12 @@ class Project:
     env: dict[str, str] = field(repr=False)
 
     def docker(
-        self, *args: str, stdin: str | None = None, check: bool = True, merge_output: bool = False
+        self,
+        *args: str,
+        stdin: str | None = None,
+        check: bool = True,
+        merge_output: bool = False,
+        timeout: int = 120,
     ) -> str:
         result = subprocess.run(  # noqa: S603 - Executable and arguments belong to this test suite.
             ["docker", *args],
@@ -66,7 +70,7 @@ class Project:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if merge_output else subprocess.PIPE,
             text=True,
-            timeout=120,
+            timeout=timeout,
             check=False,
         )
         if check and result.returncode:
@@ -801,14 +805,43 @@ def submit_samplecut(project: Project, url: str) -> UUID:
     return job_id
 
 
-def samplecut_tools() -> tuple[str, str]:
-    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
-    assert ffmpeg and ffprobe, "SampleCut download verification requires FFmpeg and FFprobe"
-    return ffmpeg, ffprobe
+SAMPLECUT_MEDIA_PATH = "/samplecut.mp3"
+
+
+def run_samplecut_tool(
+    project: Project, tool: str, media: Path, *args: str, timeout: int, writable: bool = False
+) -> str:
+    image = os.getenv("UVIBE_VERIFICATION_IMAGE", "uvibe-durable-tests:local")
+    mount = f"type=bind,source={media.resolve()},target={SAMPLECUT_MEDIA_PATH}"
+    if not writable:
+        mount += ",readonly"
+    name = f"{project.name}-samplecut-{tool}"
+    try:
+        return project.docker(
+            "run",
+            "--rm",
+            "--name",
+            name,
+            "--pull=never",
+            "--network=none",
+            "--read-only",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "--mount",
+            mount,
+            "--entrypoint",
+            f"/usr/bin/{tool}",
+            image,
+            *args,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired, KeyboardInterrupt:
+        project.docker("stop", "--time", "1", name, check=False)
+        raise
 
 
 def verify_samplecut_download(
-    project: Project, job: UUID, expected_seconds: int, home: Path, ffmpeg: str, ffprobe: str
+    project: Project, job: UUID, expected_seconds: int, home: Path
 ) -> bytes:
     path = f"/conversions/{job}"
     state = eventually(lambda: project.state(job), lambda s: s in {"succeeded", "failed"}, 245)
@@ -836,52 +869,48 @@ def verify_samplecut_download(
 
     download = home / "download.mp3"
     download.write_bytes(media)
-    probe = subprocess.run(  # noqa: S603 - Fixed probe for the disposable download.
-        [
-            ffprobe,
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-f",
-            "mp3",
-            "-show_entries",
-            "format=duration:stream=codec_name,codec_type",
-            "-of",
-            "json",
-            str(download),
-        ],
-        check=True,
-        capture_output=True,
+    probe = run_samplecut_tool(
+        project,
+        "ffprobe",
+        download,
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        "mp3",
+        "-show_entries",
+        "format=duration:stream=codec_name,codec_type",
+        "-of",
+        "json",
+        SAMPLECUT_MEDIA_PATH,
         timeout=30,
     )
-    metadata = json.loads(probe.stdout)
+    metadata = json.loads(probe)
     duration = float(metadata["format"]["duration"])
     assert metadata["streams"] == [{"codec_name": "mp3", "codec_type": "audio"}]
     assert abs(duration - expected_seconds) <= 3
-    decode = subprocess.run(  # noqa: S603 - Fully decode the disposable download.
-        [
-            ffmpeg,
-            "-nostdin",
-            "-v",
-            "error",
-            "-xerror",
-            "-err_detect",
-            "explode",
-            "-protocol_whitelist",
-            "file",
-            "-f",
-            "mp3",
-            "-i",
-            str(download),
-            "-map",
-            "0:a:0",
-            "-f",
-            "null",
-            "-",
-        ],
-        check=True,
-        capture_output=True,
+    run_samplecut_tool(
+        project,
+        "ffmpeg",
+        download,
+        "-nostdin",
+        "-v",
+        "error",
+        "-xerror",
+        "-err_detect",
+        "explode",
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        "mp3",
+        "-i",
+        SAMPLECUT_MEDIA_PATH,
+        "-map",
+        "0:a:0",
+        "-f",
+        "null",
+        "-",
         timeout=60,
     )
     print(
@@ -897,7 +926,7 @@ def verify_samplecut_download(
                 "bytes": len(media),
                 "sha256": digest,
                 "duration_seconds": duration,
-                "full_decode_exit": decode.returncode,
+                "full_decode_exit": 0,
             }
         )
     )
@@ -916,26 +945,27 @@ def test_controlled_samplecut_download(fault_project: Project, tmp_path: Path) -
         assert project.sql("SELECT count(*) FROM uvibe.jobs") == "0"
 
     assert_unavailable(fault_project, CONTROLLED_MP3_URL)
-    ffmpeg, ffprobe = samplecut_tools()
     assets = tmp_path / "provider"
     assets.mkdir()
     fixture = assets / f"{CONTROLLED_MP3_VIDEO.video_id}.mp3"
-    subprocess.run(  # noqa: S603 - Fixed FFmpeg command for generated media.
-        [
-            ffmpeg,
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            f"sine=duration={CONTROLLED_MP3_SECONDS}",
-            "-b:a",
-            "320k",
-            str(fixture),
-        ],
-        check=True,
-        capture_output=True,
+    fixture.touch()
+    run_samplecut_tool(
+        fault_project,
+        "ffmpeg",
+        fixture,
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        f"sine=duration={CONTROLLED_MP3_SECONDS}",
+        "-b:a",
+        "320k",
+        SAMPLECUT_MEDIA_PATH,
         timeout=30,
+        writable=True,
     )
     rejected = YouTubeVideo("UvibeTest_2")
     response = assets / "rejection.http"
@@ -973,9 +1003,7 @@ services:
         job = submit_samplecut(project, CONTROLLED_MP3_URL)
         project.compose("up", "--no-build", "-d", "--wait", "worker", "maintenance")
         assert (
-            verify_samplecut_download(
-                project, job, CONTROLLED_MP3_SECONDS, pilot_home, ffmpeg, ffprobe
-            )
+            verify_samplecut_download(project, job, CONTROLLED_MP3_SECONDS, pilot_home)
             == fixture.read_bytes()
         )
 
@@ -1024,7 +1052,6 @@ services:
     reason="requires explicit authorization of the SampleCut mechanism, video, and audio use",
 )
 def test_live_samplecut_download(tmp_path: Path) -> None:
-    ffmpeg, ffprobe = samplecut_tools()
     video = YouTubeVideo(os.getenv("UVIBE_SAMPLECUT_LIVE_VIDEO_ID", ""))
     sources = json.loads(os.getenv("UVIBE_SAMPLECUT_SOURCES", "{}"))
     duration = sources.get(video.video_id) if isinstance(sources, dict) else None
@@ -1033,7 +1060,7 @@ def test_live_samplecut_download(tmp_path: Path) -> None:
     with disposable_project(tmp_path, samplecut_sources={video.video_id: duration}) as project:
         job = submit_samplecut(project, video.canonical_url)
         project.compose("up", "--no-build", "-d", "--wait", "worker", "maintenance")
-        verify_samplecut_download(project, job, duration, tmp_path, ffmpeg, ffprobe)
+        verify_samplecut_download(project, job, duration, tmp_path)
 
 
 def test_controlled_youtube_url_to_mp3(fault_project: Project, tmp_path: Path) -> None:
