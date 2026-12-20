@@ -18,10 +18,12 @@ from uvibe.infrastructure.queue import Queue
 logger = logging.getLogger(__name__)
 
 
-async def run(settings: Settings, action: str, boundary: UUID | None) -> None:
+async def run(
+    settings: Settings, action: str, boundary: UUID | None, *, storage: PrivateStorage | None = None
+) -> None:
     if not settings.trusted_jobs:
         raise ValueError("maintenance requires explicit local workload enablement")
-    storage = PrivateStorage(settings.storage_root)
+    storage = storage or PrivateStorage(settings.storage_root)
     storage.initialize()
     queue = Queue()
     async with database(settings, "uvibe_maintenance") as pool, queue.app.open_async(pool=pool):

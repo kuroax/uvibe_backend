@@ -11,7 +11,7 @@ from uuid import uuid4
 from uvibe.bootstrap.runtime import HEALTH, healthcheck, job_store, worker_health
 from uvibe.config import Settings
 from uvibe.features.artifacts.storage import PrivateStorage
-from uvibe.features.conversions.application import ExecuteConversion
+from uvibe.features.conversions.application import ExecuteConversion, Processor
 from uvibe.features.conversions.domain import Dispatch
 from uvibe.features.conversions.processing import TrustedProcessor
 from uvibe.infrastructure.database.connections import database
@@ -23,7 +23,13 @@ from uvibe.infrastructure.queue import QUEUE, Queue
 logger = logging.getLogger(__name__)
 
 
-async def run(settings: Settings) -> None:
+async def run(
+    settings: Settings,
+    *,
+    storage: PrivateStorage | None = None,
+    processor: Processor | None = None,
+    wait: bool = True,
+) -> None:
     if not settings.trusted_jobs:
         raise ValueError("the worker requires explicit local workload enablement")
     if (
@@ -34,7 +40,7 @@ async def run(settings: Settings) -> None:
     ):
         raise ValueError("the worker must be the main child of init in a dedicated container")
     HEALTH.unlink(missing_ok=True)
-    storage = PrivateStorage(settings.storage_root)
+    storage = storage or PrivateStorage(settings.storage_root)
     storage.initialize()
     boundary = uuid4()
 
@@ -57,7 +63,8 @@ async def run(settings: Settings) -> None:
         await pool.wait(timeout=5)
         conversion = ExecuteConversion(
             job_store(pool, queue, settings, storage),
-            TrustedProcessor(
+            processor
+            or TrustedProcessor(
                 storage,
                 settings.execution_seconds,
                 settings.storage_headroom_bytes,
@@ -72,7 +79,7 @@ async def run(settings: Settings) -> None:
             await queue.app.run_worker_async(
                 queues=[QUEUE],
                 concurrency=1,
-                wait=True,
+                wait=wait,
                 fetch_job_polling_interval=1,
                 update_heartbeat_interval=5,
                 stalled_worker_timeout=30,

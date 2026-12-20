@@ -167,11 +167,13 @@ class IsolatedMedia:
         self,
         *,
         mp3_validation_bytes: int | None = None,
+        mp3_validation_seconds: float = MAX_MEDIA_SECONDS,
         processing_profile: PilotProcessingProfile | None = None,
     ) -> None:
         if mp3_validation_bytes is not None and processing_profile is not None:
             raise ValueError("media execution modes are mutually exclusive")
         self.mp3_validation_bytes = mp3_validation_bytes
+        self.mp3_validation_seconds = mp3_validation_seconds
         self.processing_profile = processing_profile
 
     async def request[T](
@@ -268,11 +270,11 @@ class IsolatedMedia:
     async def decode(
         self, fd: int, container: Container, checkpoint: Checkpoint, deadline: float
     ) -> float | None:
-        max_seconds = (
-            self.processing_profile.limits.media_seconds
-            if self.processing_profile is not None
-            else MAX_MEDIA_SECONDS
-        )
+        max_seconds: float = MAX_MEDIA_SECONDS
+        if self.processing_profile is not None:
+            max_seconds = self.processing_profile.limits.media_seconds
+        elif self.mp3_validation_bytes is not None and container == Container.MP3:
+            max_seconds = self.mp3_validation_seconds
         return await self.request(
             Action.DECODE,
             fd,
