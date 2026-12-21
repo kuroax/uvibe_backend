@@ -79,15 +79,6 @@ source = ["uvibe"]
 root_packages = ["uvibe", "tests.fixtures"]
 
 [[tool.importlinter.contracts]]
-name = "Standard runtimes cannot activate SampleCut or provide another entry to its transport"
-type = "forbidden"
-source_modules = [
-    "uvibe.bootstrap.api", "uvibe.bootstrap.worker", "uvibe.bootstrap.maintenance",
-    "uvibe.bootstrap.runtime", "uvibe.infrastructure.multimedia",
-]
-forbidden_modules = ["uvibe.bootstrap.samplecut", "uvibe.infrastructure.samplecut"]
-
-[[tool.importlinter.contracts]]
 name = "Bootstrap is the outer boundary and configuration is independent"
 type = "layers"
 layers = ["uvibe.bootstrap", "uvibe.infrastructure : uvibe.features", "uvibe.config"]
@@ -196,9 +187,12 @@ ignore_imports = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "Standard composition roots cannot activate the YouTube pilot"
+name = "Standard runtimes cannot activate the YouTube pilot"
 type = "forbidden"
-source_modules = ["uvibe.bootstrap.api", "uvibe.bootstrap.worker", "uvibe.bootstrap.runtime"]
+source_modules = [
+    "uvibe.bootstrap.api", "uvibe.bootstrap.worker", "uvibe.bootstrap.maintenance",
+    "uvibe.bootstrap.runtime", "uvibe.infrastructure.multimedia",
+]
 forbidden_modules = ["uvibe.bootstrap.youtube_pilot"]
 
 

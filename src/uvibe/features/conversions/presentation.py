@@ -118,8 +118,6 @@ async def submit(
                 raise YouTubeUnavailable
             job = await submit_youtube(key, validate_youtube_source(body.url))
         else:
-            if getattr(request.app.state, "youtube_only", False):
-                raise HTTPException(status_code=422, detail="YouTube URL required")
             workload = (
                 body.repetitions
                 if isinstance(body, SubmitConversion)

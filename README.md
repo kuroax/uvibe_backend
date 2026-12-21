@@ -140,26 +140,6 @@ UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s tests/integration/test_durable
 
 The test uses a loopback converter with a generated 285-second MP3 at 192 kbps. It verifies the same durable job through download and covers provider failure, invalid media, digest mismatch, an off-origin download path, oversize streaming, deadline, and cancellation.
 
-### Local SampleCut pilot
-
-Use a dedicated local Compose project with `-f compose.yaml -f docker/compose.samplecut.yaml`.
-Set `UVIBE_SAMPLECUT_SOURCES` from the approved JSON map of case-sensitive YouTube IDs to expected
-whole-second durations up to 285. The API and Worker share this map. Each job gets one attempt and
-one keyless provider request with a 16 MiB and 210-second acquisition budget. Isolated MP3 inspection
-and full decode use the separate `UVIBE_EXECUTION_SECONDS` budget, which defaults to 15 seconds.
-
-The controlled test requires host FFmpeg and FFprobe. It uses a loopback provider and generated media.
-
-```sh
-UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s \
-  tests/integration/test_durable_containers.py::test_controlled_samplecut_download
-```
-
-After verifying authorization for the exact upload, the SampleCut mechanism, and the intended audio
-use, set `UVIBE_SAMPLECUT_LIVE_VIDEO_ID` to the approved ID from `UVIBE_SAMPLECUT_SOURCES` and enable
-`UVIBE_SAMPLECUT_LIVE_TESTS=1`. Select only `test_live_samplecut_download` for a single live request.
-[SampleCut API documentation](https://samplecut.app/developers).
-
 ### Controlled YouTube source handoff
 
 Build the API, Media Executor and verification images above. Run the controlled handoffs in disposable Docker/PostgreSQL projects.

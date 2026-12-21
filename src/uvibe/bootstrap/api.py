@@ -51,7 +51,6 @@ def create_app(
                 )
                 if youtube_admission is not None:
                     app.state.submit_youtube = partial(youtube_admission, app.state.jobs)
-                    app.state.youtube_only = True
             logger.info("api_started")
             app.state.ready = True
             try:

@@ -20,11 +20,8 @@ import pytest
 
 from tests.fixtures import youtube_handoff_limits as long_media
 from tests.fixtures.controlled_converter import MAX_MP3_BYTES
-from tests.fixtures.controlled_mp3_conversion import DURATION as CONTROLLED_MP3_SECONDS
 from tests.fixtures.controlled_mp3_conversion import URL as CONTROLLED_MP3_URL
-from tests.fixtures.controlled_mp3_conversion import VIDEO as CONTROLLED_MP3_VIDEO
 from tests.fixtures.youtube_conversion import URL as YOUTUBE_URL
-from uvibe.features.media_sources.youtube import YouTubeVideo
 
 pytestmark = pytest.mark.skipif(
     os.getenv("UVIBE_CONTAINER_TESTS") != "1",
@@ -186,9 +183,7 @@ class Project:
 
 
 @contextmanager
-def disposable_project(
-    home: Path, *, samplecut_sources: dict[str, int] | None = None
-) -> Iterator[Project]:
+def disposable_project(home: Path) -> Iterator[Project]:
     with socket.socket() as port:
         port.bind(("127.0.0.1", 0))
         port_number = port.getsockname()[1]
@@ -212,14 +207,6 @@ def disposable_project(
         "UVIBE_RETENTION_SECONDS": "0",
     }
     env_file.write_text("\n".join(f"{key}={env[key]}" for key in keys) + "\n")
-    maintenance = ("uvibe.bootstrap.maintenance", "once")
-    audit_media = None
-    if samplecut_sources is not None:
-        env["COMPOSE_FILE"] = os.pathsep.join(("compose.yaml", "docker/compose.samplecut.yaml"))
-        env["UVIBE_SAMPLECUT_SOURCES"] = json.dumps(samplecut_sources)
-        audit_url = YouTubeVideo(next(iter(samplecut_sources))).canonical_url
-        audit_media = {"url": audit_url, "operation": "extract-mp3"}
-        maintenance = ("uvibe.bootstrap.samplecut", "maintenance", "once")
     sandbox = Project(f"uvibe-ci-{secrets.token_hex(5)}", env_file, port_number, env)
     try:
         sandbox.compose("up", "--no-build", "-d", "--wait", "db")
@@ -242,9 +229,7 @@ def disposable_project(
             "Applied business 010",
         ]
         eventually(lambda: sandbox.http("/health/ready")[0], lambda code: code == 200)
-        code, data = sandbox.http(
-            "/conversions", method="POST", key="pending-storage-audit", media=audit_media
-        )
+        code, data = sandbox.http("/conversions", method="POST", key="pending-storage-audit")
         assert code == 503 and json.loads(data)["detail"] == "Local conversion capacity unavailable"
         sandbox.compose(
             "run",
@@ -253,7 +238,8 @@ def disposable_project(
             "maintenance",
             PYTHON,
             "-m",
-            *maintenance,
+            "uvibe.bootstrap.maintenance",
+            "once",
         )
         yield sandbox
     finally:
@@ -789,278 +775,6 @@ def test_trusted_multimedia_profiles(project: Project) -> None:
 EXECUTOR = "media-executor"
 EXECUTOR_PYTHON = "/usr/local/bin/python"
 SOCKET = "/run/uvibe-media/executor.sock"
-
-
-def submit_samplecut(project: Project, url: str) -> UUID:
-    code, headers, payload = project.http_response(
-        "/conversions",
-        method="POST",
-        key=secrets.token_hex(16),
-        media={"operation": "extract-mp3", "url": url},
-    )
-    assert code == 202, payload
-    job = json.loads(payload)
-    job_id = UUID(job["id"])
-    assert job["state"] == "queued" and headers["location"] == f"/conversions/{job_id}"
-    return job_id
-
-
-SAMPLECUT_MEDIA_PATH = "/samplecut.mp3"
-
-
-def run_samplecut_tool(
-    project: Project, tool: str, media: Path, *args: str, timeout: int, writable: bool = False
-) -> str:
-    image = os.getenv("UVIBE_VERIFICATION_IMAGE", "uvibe-durable-tests:local")
-    mount = f"type=bind,source={media.resolve()},target={SAMPLECUT_MEDIA_PATH}"
-    if not writable:
-        mount += ",readonly"
-    name = f"{project.name}-samplecut-{tool}"
-    try:
-        return project.docker(
-            "run",
-            "--rm",
-            "--name",
-            name,
-            "--pull=never",
-            "--network=none",
-            "--read-only",
-            "--user",
-            f"{os.getuid()}:{os.getgid()}",
-            "--mount",
-            mount,
-            "--entrypoint",
-            f"/usr/bin/{tool}",
-            image,
-            *args,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired, KeyboardInterrupt:
-        project.docker("stop", "--time", "1", name, check=False)
-        raise
-
-
-def verify_samplecut_download(
-    project: Project, job: UUID, expected_seconds: int, home: Path
-) -> bytes:
-    path = f"/conversions/{job}"
-    state = eventually(lambda: project.state(job), lambda s: s in {"succeeded", "failed"}, 245)
-    if state != "succeeded":
-        logs = project.compose("logs", "--no-log-prefix", "worker")
-        diagnostics = [line for line in logs.splitlines() if '"samplecut_rejected"' in line]
-        pytest.fail(f"SampleCut job {job} ended {state}. Provider diagnostics: {diagnostics}")
-    assert json.loads(project.http(path)[1])["result_url"] == f"{path}/result"
-    code, headers, media = project.http_response(f"{path}/result")
-    assert code == 200 and headers["content-type"] == "audio/mpeg"
-    digest = hashlib.sha256(media).hexdigest()
-    artifact_id, size, sha256, expires_at, generation, claimed = project.sql(f"""
-        SELECT a.id, a.size, a.sha256, a.expires_at, t.generation, t.claimed_at IS NOT NULL
-        FROM uvibe.artifacts a JOIN uvibe.attempts t ON t.artifact_id = a.id
-        WHERE a.job_id = '{job}';
-    """).split("|")
-    assert generation == "1" and claimed == "t"
-    assert int(headers["content-length"]) == int(size) == len(media) and digest == sha256
-    expires_header = headers["uvibe-result-expires-at"]
-    assert expires_header.endswith("Z")
-    assert datetime.fromisoformat(expires_header) == datetime.fromisoformat(expires_at)
-    stored = f"/state/objects/{UUID(artifact_id).hex}"
-    assert project.compose("exec", "-T", "api", "stat", "-c", "%s", stored) == size
-    assert project.compose("exec", "-T", "api", "sha256sum", stored).split()[0] == digest
-
-    download = home / "download.mp3"
-    download.write_bytes(media)
-    probe = run_samplecut_tool(
-        project,
-        "ffprobe",
-        download,
-        "-v",
-        "error",
-        "-protocol_whitelist",
-        "file",
-        "-f",
-        "mp3",
-        "-show_entries",
-        "format=duration:stream=codec_name,codec_type",
-        "-of",
-        "json",
-        SAMPLECUT_MEDIA_PATH,
-        timeout=30,
-    )
-    metadata = json.loads(probe)
-    duration = float(metadata["format"]["duration"])
-    assert metadata["streams"] == [{"codec_name": "mp3", "codec_type": "audio"}]
-    assert abs(duration - expected_seconds) <= 3
-    run_samplecut_tool(
-        project,
-        "ffmpeg",
-        download,
-        "-nostdin",
-        "-v",
-        "error",
-        "-xerror",
-        "-err_detect",
-        "explode",
-        "-protocol_whitelist",
-        "file",
-        "-f",
-        "mp3",
-        "-i",
-        SAMPLECUT_MEDIA_PATH,
-        "-map",
-        "0:a:0",
-        "-f",
-        "null",
-        "-",
-        timeout=60,
-    )
-    print(
-        json.dumps(
-            {
-                "project": project.name,
-                "job_id": str(job),
-                "submission_http": 202,
-                "location": path,
-                "download_http": code,
-                "content_type": headers["content-type"],
-                "expires_at": expires_header,
-                "bytes": len(media),
-                "sha256": digest,
-                "duration_seconds": duration,
-                "full_decode_exit": 0,
-            }
-        )
-    )
-    return media
-
-
-def test_controlled_samplecut_download(fault_project: Project, tmp_path: Path) -> None:
-    def assert_unavailable(project: Project, url: str) -> None:
-        code, body = project.http(
-            "/conversions",
-            method="POST",
-            key=secrets.token_hex(16),
-            media={"operation": "extract-mp3", "url": url},
-        )
-        assert (code, json.loads(body)) == (503, {"detail": "YouTube acquisition unavailable"})
-        assert project.sql("SELECT count(*) FROM uvibe.jobs") == "0"
-
-    assert_unavailable(fault_project, CONTROLLED_MP3_URL)
-    assets = tmp_path / "provider"
-    assets.mkdir()
-    fixture = assets / f"{CONTROLLED_MP3_VIDEO.video_id}.mp3"
-    fixture.touch()
-    run_samplecut_tool(
-        fault_project,
-        "ffmpeg",
-        fixture,
-        "-nostdin",
-        "-y",
-        "-v",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        f"sine=duration={CONTROLLED_MP3_SECONDS}",
-        "-b:a",
-        "320k",
-        SAMPLECUT_MEDIA_PATH,
-        timeout=30,
-        writable=True,
-    )
-    rejected = YouTubeVideo("UvibeTest_2")
-    response = assets / "rejection.http"
-    error = b'{"error":{"code":"platform_blocked","retryable":true,"message":"private details"}}'
-    response.write_bytes(
-        b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
-        b"Retry-After: 60\r\nContent-Length: " + str(len(error)).encode() + b"\r\n\r\n" + error
-    )
-    sources = {CONTROLLED_MP3_VIDEO.video_id: CONTROLLED_MP3_SECONDS, rejected.video_id: 137}
-    pilot_home = tmp_path / "samplecut"
-    pilot_home.mkdir()
-    with disposable_project(pilot_home, samplecut_sources=sources) as project:
-        assert_unavailable(project, YouTubeVideo("UvibeDenied").canonical_url)
-        override = pilot_home / "loopback.yaml"
-        worker = [
-            PYTHON,
-            "/samplecut-pending.py",
-            "--sequence",
-            "/provider",
-            "--error-response",
-            "/provider/rejection.http",
-        ]
-        volumes = [
-            f"{ROOT / 'tests/fixtures/samplecut_pending.py'}:/samplecut-pending.py:ro",
-            f"{assets}:/provider:ro",
-        ]
-        override.write_text(f"""\
-services:
-  worker:
-    command: {json.dumps(worker)}
-    volumes: {json.dumps(volumes)}
-    networks: !override [database]
-""")
-        project.env["COMPOSE_FILE"] += os.pathsep + str(override)
-        job = submit_samplecut(project, CONTROLLED_MP3_URL)
-        project.compose("up", "--no-build", "-d", "--wait", "worker", "maintenance")
-        assert (
-            verify_samplecut_download(project, job, CONTROLLED_MP3_SECONDS, pilot_home)
-            == fixture.read_bytes()
-        )
-
-        failed = submit_samplecut(project, rejected.canonical_url)
-        assert (
-            eventually(lambda: project.state(failed), lambda state: state == "failed") == "failed"
-        )
-        path = f"/conversions/{failed}"
-        assert json.loads(project.http(path)[1])["failure"] == "process_failed"
-        assert project.http(f"{path}/result")[0] == 409
-        assert project.sql(f"SELECT count(*) FROM uvibe.artifacts WHERE job_id = '{failed}'") == "0"
-        assert (
-            project.sql(f"SELECT generation FROM uvibe.attempts WHERE job_id = '{failed}'") == "1"
-        )
-        logs = project.compose("logs", "--no-log-prefix", "worker")
-        assert [
-            line for line in logs.splitlines() if line.startswith("samplecut fixture request")
-        ] == [
-            f"samplecut fixture request {job} 1",
-            f"samplecut fixture request {failed} 1",
-        ]
-        (rejection,) = [
-            json.loads(line) for line in logs.splitlines() if '"samplecut_rejected"' in line
-        ]
-        assert rejection["job_id"] == str(failed)
-        assert rejection["provider_http_status"] == 503
-        assert rejection["provider_error_code"] == "platform_blocked"
-        assert rejection["provider_retry_after"] == "60"
-        assert "private details" not in logs
-        print(
-            json.dumps(
-                {
-                    "standard_http": 503,
-                    "unlisted_http": 503,
-                    "jobs_after_each_denial": 0,
-                    "claimed_before_requests": 2,
-                    "provider_rejection": rejection,
-                    "rejected_job_artifacts": 0,
-                }
-            )
-        )
-
-
-@pytest.mark.skipif(
-    os.getenv("UVIBE_SAMPLECUT_LIVE_TESTS") != "1",
-    reason="requires explicit authorization of the SampleCut mechanism, video, and audio use",
-)
-def test_live_samplecut_download(tmp_path: Path) -> None:
-    video = YouTubeVideo(os.getenv("UVIBE_SAMPLECUT_LIVE_VIDEO_ID", ""))
-    sources = json.loads(os.getenv("UVIBE_SAMPLECUT_SOURCES", "{}"))
-    duration = sources.get(video.video_id) if isinstance(sources, dict) else None
-    if type(duration) is not int or duration <= 0:
-        pytest.fail("The selected live video needs an explicit approved duration")
-    with disposable_project(tmp_path, samplecut_sources={video.video_id: duration}) as project:
-        job = submit_samplecut(project, video.canonical_url)
-        project.compose("up", "--no-build", "-d", "--wait", "worker", "maintenance")
-        verify_samplecut_download(project, job, duration, tmp_path)
 
 
 def test_controlled_youtube_url_to_mp3(fault_project: Project, tmp_path: Path) -> None:
