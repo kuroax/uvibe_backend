@@ -1,0 +1,323 @@
+"""Explicit localhost composition for the controlled YouTube acquisition pilot."""
+
+import asyncio
+import fcntl
+import hashlib
+import logging
+import re
+import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from pathlib import Path
+from uuid import UUID
+
+from fastapi import FastAPI
+from psycopg_pool import AsyncConnectionPool
+from pydantic import Field, model_validator
+from pydantic_settings import SettingsConfigDict
+
+from uvibe.bootstrap import api, worker
+from uvibe.bootstrap.runtime import healthcheck
+from uvibe.bootstrap.youtube_pilot import GuestReceipt, GuestStopped, PilotLimits, YouTubePilot
+from uvibe.config import Settings
+from uvibe.features.artifacts.storage import PrivateStorage
+from uvibe.features.conversions.application import (
+    Checkpoint,
+    DatabaseUnavailable,
+    JobStore,
+    PreparedResult,
+    ProcessingFailed,
+    YouTubeUnavailable,
+)
+from uvibe.features.conversions.domain import Attempt, Failure, Job, SealedMediaRequest
+from uvibe.features.conversions.persistence import PostgresJobs
+from uvibe.features.conversions.processing import TrustedProcessor
+from uvibe.features.media_sources.acquisition import AcquisitionRejected
+from uvibe.features.media_sources.coordinator import AcquisitionCoordinator
+from uvibe.features.media_sources.pilot_attempt import (
+    DOWNLOAD_SECONDS,
+    HEADER_BYTES,
+    RECEIPT_SECONDS,
+    SOCKET,
+    AttemptGrant,
+    Outcome,
+    read_frame,
+)
+from uvibe.features.media_sources.scoped import Principal
+from uvibe.features.media_sources.youtube import YouTubeVideo
+from uvibe.features.media_sources.youtube_pilot import SYNTHETIC_PILOT_HOST, PilotNetworkGrant
+from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
+from uvibe.infrastructure.database.connections import database, translate_database_error
+from uvibe.infrastructure.multimedia.client import IsolatedMedia
+from uvibe.infrastructure.multimedia.fixtures import open_fixture
+from uvibe.infrastructure.quarantine import LocalQuarantine
+from uvibe.pilot_media import PilotProcessingProfile
+
+logger = logging.getLogger(__name__)
+PROFILE = PilotProcessingProfile.LOCAL_WEBM_4S
+QUARANTINE = Path("/quarantine/inputs")
+
+
+class LocalSettings(Settings):
+    model_config = SettingsConfigDict(env_ignore_empty=True)
+
+    youtube_principal: UUID | None = None
+    youtube_grants: dict[str, UUID] = Field(default_factory=dict)
+    youtube_controlled: bool = False
+
+    @model_validator(mode="after")
+    def validate_youtube(self) -> LocalSettings:
+        if not self.trusted_jobs or self.environment != "local" or self.youtube_principal is None:
+            raise ValueError("YouTube composition requires local workloads")
+        if self.youtube_grants and not self.youtube_controlled:
+            raise ValueError("local YouTube grants require controlled verification mode")
+        for identity in self.youtube_grants:
+            YouTubeVideo(identity)
+        return self
+
+
+@dataclass(frozen=True, slots=True)
+class LocalGuest:
+    review_id: UUID
+    socket: str = SOCKET
+
+    provider_method = "yt-dlp"
+    runtime = "network-none-local"
+    limits = PilotLimits(
+        "webm",
+        "opus",
+        PROFILE.limits.input_bytes,
+        PROFILE.limits.output_bytes,
+        PROFILE.limits.media_seconds,
+        DOWNLOAD_SECONDS,
+    )
+
+    @asynccontextmanager
+    async def connection(self, request: bytes) -> AsyncIterator[asyncio.StreamReader]:
+        reader, writer = await asyncio.open_unix_connection(self.socket, limit=HEADER_BYTES)
+        try:
+            writer.write(request)
+            await writer.drain()
+            yield reader
+        finally:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+    async def barrier(self) -> None:
+        async with asyncio.timeout(RECEIPT_SECONDS), self.connection(b"barrier\n") as reader:
+            if read_frame(await reader.readline()) != {"outcome": Outcome.OK}:
+                raise ValueError("invalid producer barrier")
+
+    @asynccontextmanager
+    async def download(
+        self, grant: PilotNetworkGrant, conversion_token: UUID, boundary_id: UUID, *, job_id: UUID
+    ) -> AsyncIterator[GuestReceipt]:
+        if grant.destination_hosts != (SYNTHETIC_PILOT_HOST,) or grant.review_id != self.review_id:
+            raise AcquisitionRejected("unapproved local producer scope")
+        request = AttemptGrant(
+            str(grant.acquisition_id),
+            str(grant.principal_id),
+            str(grant.review_id),
+            str(job_id),
+            str(conversion_token),
+            str(boundary_id),
+            grant.video.video_id,
+            grant.destination_hosts,
+            grant.max_bytes,
+            self.limits.media_seconds,
+        )
+        try:
+            async with self.connection(request.encode()) as reader:
+                receipt = read_frame(await reader.readline())
+                if receipt.get("boundary_id") != str(boundary_id):
+                    raise AcquisitionRejected("producer receipt identity mismatch")
+                outcome = Outcome(receipt["outcome"])
+                if outcome != Outcome.OK:
+                    raise GuestStopped(outcome)
+                size, duration = receipt["size"], receipt["duration"]
+                digest, origin = receipt["sha256"], receipt["origin"]
+                if (
+                    type(size) is not int
+                    or not 0 < size <= grant.max_bytes
+                    or type(duration) not in (int, float)
+                    or not 0 < duration <= self.limits.media_seconds
+                    or not isinstance(digest, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or not isinstance(origin, str)
+                    or not grant.permits_origin(origin)
+                ):
+                    raise AcquisitionRejected("invalid producer receipt")
+                payload = await reader.readexactly(size)
+                if hashlib.sha256(payload).hexdigest() != digest:
+                    raise AcquisitionRejected("producer digest mismatch")
+        except AcquisitionRejected:
+            raise
+        except ValueError, KeyError, TypeError, asyncio.IncompleteReadError, RecursionError:
+            raise AcquisitionRejected("invalid producer response") from None
+        with BytesIO(payload) as source:
+            yield GuestReceipt(boundary_id, grant.video, origin, duration, size, digest, source)
+
+
+@dataclass
+class LocalPilot:
+    ledger: PostgresAcquisitions
+    quarantine: LocalQuarantine
+    settings: LocalSettings
+    standard: TrustedProcessor
+    media: TrustedProcessor
+    gate: asyncio.Lock
+
+    def pilot(self, grant: PilotNetworkGrant) -> YouTubePilot:
+        if self.settings.youtube_principal is None:
+            raise ValueError("a local principal is required")
+        return YouTubePilot(
+            self.ledger,
+            self.quarantine,
+            Principal(self.settings.youtube_principal),
+            LocalGuest(grant.review_id),
+            self.media.prepare_media,
+            PROFILE,
+        )
+
+    def configured(self, grant: PilotNetworkGrant) -> bool:
+        return (
+            self.settings.youtube_controlled
+            and self.settings.youtube_grants.get(grant.video.video_id) == grant.acquisition_id
+            and grant.destination_hosts == (SYNTHETIC_PILOT_HOST,)
+        )
+
+    async def submit(self, jobs: JobStore, key: str, video: YouTubeVideo) -> Job:
+        acquisition_id = self.settings.youtube_grants.get(video.video_id)
+        if acquisition_id is not None:
+            async with translate_database_error():
+                grant = await self.ledger.pilot_grant(acquisition_id)
+                if grant is not None and self.configured(grant):
+                    return await self.pilot(grant).submit(jobs, acquisition_id, key, video)
+        raise YouTubeUnavailable
+
+    async def prepare(self, attempt: Attempt, checkpoint: Checkpoint) -> PreparedResult | None:
+        if not isinstance(attempt.workload, SealedMediaRequest):
+            return await self.standard.prepare(attempt, checkpoint)
+        async with self.gate, translate_database_error():
+            grant = await self.ledger.pilot_grant(attempt.workload.acquisition_id)
+            if grant is None or not self.configured(grant):
+                raise ProcessingFailed(Failure.UNSUPPORTED)
+            return await self.pilot(grant).prepare(attempt, checkpoint)
+
+    async def reconcile(self) -> None:
+        while True:
+            async with self.gate:
+                try:
+                    # One Worker owns this volume. The barrier joins any child left by
+                    # its previous connection before cleanup can release reservations.
+                    await LocalGuest(UUID(int=0)).barrier()
+                    async with translate_database_error():
+                        with self.quarantine.access() as files:
+                            await self.ledger.confirm_local_producer_idle(files.boundary_id)
+                        await AcquisitionCoordinator(self.ledger, self.quarantine).reconcile()
+                except DatabaseUnavailable, OSError, TimeoutError, ValueError:
+                    logger.warning("local_producer_reconciliation_deferred")
+            await asyncio.sleep(2)
+
+
+def compose(
+    settings: LocalSettings, pool: AsyncConnectionPool, storage: PrivateStorage
+) -> LocalPilot:
+    return LocalPilot(
+        PostgresAcquisitions(pool, partial_retention_seconds=0),
+        LocalQuarantine(QUARANTINE, PROFILE),
+        settings,
+        TrustedProcessor(
+            storage,
+            settings.execution_seconds,
+            settings.storage_headroom_bytes,
+            IsolatedMedia(),
+            open_fixture,
+        ),
+        TrustedProcessor(
+            storage,
+            settings.execution_seconds,
+            settings.storage_headroom_bytes,
+            IsolatedMedia(processing_profile=PROFILE),
+            open_fixture,
+        ),
+        asyncio.Lock(),
+    )
+
+
+def create_app() -> FastAPI:
+    settings = LocalSettings()
+
+    async def submit(jobs: JobStore, key: str, video: YouTubeVideo) -> Job:
+        if not isinstance(jobs, PostgresJobs):
+            raise YouTubeUnavailable
+        return await compose(settings, jobs.pool, PrivateStorage(settings.storage_root)).submit(
+            jobs, key, video
+        )
+
+    return api.create_app(settings, youtube_admission=submit)
+
+
+@asynccontextmanager
+async def local_processor(
+    settings: Settings, pool: AsyncConnectionPool, storage: PrivateStorage
+) -> AsyncIterator[LocalPilot]:
+    if not isinstance(settings, LocalSettings):
+        raise TypeError("local worker settings required")
+    with (QUARANTINE.parent / "worker.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        pilot = compose(settings, pool, storage)
+        if not QUARANTINE.exists():
+            pilot.quarantine.provision()
+        task = asyncio.create_task(pilot.reconcile())
+        try:
+            yield pilot
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+
+async def authorize(settings: LocalSettings, video: str, review: UUID) -> None:
+    identity = YouTubeVideo(video)
+    acquisition = settings.youtube_grants[identity.video_id]
+    if not settings.youtube_controlled or settings.youtube_principal is None:
+        raise ValueError("controlled grants require explicit enablement")
+    now = datetime.now(UTC)
+    grant = PilotNetworkGrant(
+        acquisition,
+        settings.youtube_principal,
+        identity,
+        review,
+        (SYNTHETIC_PILOT_HOST,),
+        PROFILE.limits.input_bytes,
+        now,
+        now + timedelta(minutes=10),
+        PROFILE,
+    )
+    async with database(settings, "uvibe_migrator") as pool:
+        async with pool.connection() as conn:
+            await conn.execute("GRANT SELECT ON uvibe.acquisitions TO uvibe_api")
+            await conn.execute("GRANT SELECT, UPDATE ON uvibe.acquisitions TO uvibe_worker")
+        await PostgresAcquisitions(pool).register_pilot(grant)
+
+
+def main() -> None:
+    if sys.argv[1:] == ["health"]:
+        healthcheck()
+        return
+    settings = LocalSettings()
+    if len(sys.argv) == 4 and sys.argv[1] == "authorize":
+        asyncio.run(authorize(settings, sys.argv[2], UUID(sys.argv[3])))
+    elif sys.argv[1:] == ["worker"]:
+        asyncio.run(worker.run(settings, processor_factory=local_processor))
+    else:
+        raise SystemExit("expected worker, health or authorize")
+
+
+if __name__ == "__main__":
+    main()

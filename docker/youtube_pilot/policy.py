@@ -7,10 +7,9 @@ from enum import StrEnum
 from typing import Any, Never
 from urllib.parse import parse_qsl
 
+from uvibe.features.media_sources.pilot_attempt import AttemptGrant
 from uvibe.features.media_sources.urls import InvalidSourceURL, validate_source_url
-from uvibe.features.media_sources.youtube import YouTubeVideo
 
-VIDEO = YouTubeVideo("mwC_neW0v-c")
 WEB_HOST = "www.youtube.com"
 MAX_AUDIO_BYTES = 32 * 1024**2
 MAX_METADATA_BYTES = 4 * 1024**2
@@ -118,7 +117,7 @@ class AudioResource:
         return int(first) <= (int(last) if last else self.byte_count - 1) < self.byte_count
 
 
-def _resource(entry: dict[str, Any]) -> AudioResource:
+def _resource(entry: dict[str, Any], grant: AttemptGrant) -> AudioResource:
     url = entry.get("url")
     signature = None
     if url is None:
@@ -151,14 +150,15 @@ def _resource(entry: dict[str, Any]) -> AudioResource:
         or not re.fullmatch(r"[0-9]{1,9}", itag)
         or fields.get("itag") != itag
         or fields.get("clen") != str(size)
-        or not 0 < size <= MAX_AUDIO_BYTES
+        or not 0 < size <= grant.max_bytes
+        or candidate.hostname not in grant.hosts
         or (signature and signature in fields)
     ):
         raise Denied("invalid audio resource")
     return AudioResource(candidate.hostname, size, fields, signature)
 
 
-def _validated_resources(body: bytes) -> tuple[AudioResource, ...]:
+def _validated_resources(body: bytes, grant: AttemptGrant) -> tuple[AudioResource, ...]:
     if len(body) > MAX_METADATA_BYTES:
         raise PlayerResponseDenied(PlayerResponseCode.RESPONSE_LIMIT)
     try:
@@ -185,7 +185,7 @@ def _validated_resources(body: bytes) -> tuple[AudioResource, ...]:
     details = response.get("videoDetails")
     if (
         not isinstance(details, dict)
-        or details.get("videoId") != VIDEO.video_id
+        or details.get("videoId") != grant.video_id
         or details.get("isLiveContent") is not False
     ):
         raise PlayerResponseDenied(PlayerResponseCode.INVALID_VIDEO)
@@ -200,14 +200,15 @@ def _validated_resources(body: bytes) -> tuple[AudioResource, ...]:
             raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS)
         if mime_type == 'audio/webm; codecs="opus"':
             try:
-                resources.append(_resource(entry))
+                resources.append(_resource(entry, grant))
             except KeyError, TypeError, ValueError:
                 raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS) from None
     return tuple(resources)
 
 
 class PilotPolicy:
-    def __init__(self) -> None:
+    def __init__(self, grant: AttemptGrant) -> None:
+        self.grant = grant
         self.resources: tuple[AudioResource, ...] = ()
         self.selected: tuple[str, dict[str, str]] | None = None
         self.requests = 0
@@ -242,7 +243,7 @@ class PilotPolicy:
             if method == "GET" and not body:
                 if (
                     candidate.path == "/watch"
-                    and fields.get("v") == VIDEO.video_id
+                    and fields.get("v") == self.grant.video_id
                     and (fields.keys() <= {"v", "bpctr", "has_verified", "pp"})
                 ):
                     return None
@@ -256,7 +257,7 @@ class PilotPolicy:
                 and candidate.path == "/youtubei/v1/player"
                 and fields.keys() <= {"key", "prettyPrint"}
                 and 0 < len(body) <= 16 * 1024
-                and _json(body).get("videoId") == VIDEO.video_id
+                and _json(body).get("videoId") == self.grant.video_id
             ):
                 return None
         if method == "GET" and candidate.path == "/videoplayback" and not body:
@@ -274,7 +275,7 @@ class PilotPolicy:
         if self.closed:
             raise PlayerResponseDenied(PlayerResponseCode.CLOSED)
         try:
-            resources = _validated_resources(body)
+            resources = _validated_resources(body, self.grant)
         except PlayerResponseDenied:
             self.close()
             raise

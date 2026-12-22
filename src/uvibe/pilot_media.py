@@ -9,6 +9,9 @@ class ProcessingLimits:
     input_bytes: int
     output_bytes: int
     media_seconds: int
+    sample_rate: int = 16000
+    channels: int = 1
+    bitrate: int = 32000
 
     @property
     def acquisition_reservation_bytes(self) -> int:
@@ -21,6 +24,7 @@ class ProcessingLimits:
 
 
 class PilotProcessingProfile(StrEnum):
+    LOCAL_WEBM_4S = "local-webm-4s"
     SYNTHETIC_WEBM_285S = "synthetic-webm-285s"
 
     @property
@@ -29,5 +33,6 @@ class PilotProcessingProfile(StrEnum):
 
 
 _LIMITS = {
-    PilotProcessingProfile.SYNTHETIC_WEBM_285S: ProcessingLimits(1280 * 1024, 1152 * 1024, 286)
+    PilotProcessingProfile.LOCAL_WEBM_4S: ProcessingLimits(64 * 1024, 64 * 1024, 4),
+    PilotProcessingProfile.SYNTHETIC_WEBM_285S: ProcessingLimits(1280 * 1024, 1152 * 1024, 286),
 }

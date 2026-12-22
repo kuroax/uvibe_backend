@@ -208,6 +208,17 @@ class PostgresAcquisitions:
             PilotProcessingProfile(row[7]) if row[7] is not None else None,
         )
 
+    async def confirm_local_producer_idle(self, boundary_id: UUID) -> None:
+        """The exclusive local Worker has joined the producer's idle barrier."""
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                """UPDATE uvibe.acquisitions
+                   SET fetch_exited_at = clock_timestamp(), fetch_reserved_bytes = 0
+                   WHERE boundary_id = %s AND processing_profile = 'local-webm-4s'
+                     AND fetch_reserved_bytes > 0 AND fetch_exited_at IS NULL""",
+                (boundary_id,),
+            )
+
     async def admit(
         self,
         grant: Grant,
@@ -232,7 +243,7 @@ class PostgresAcquisitions:
         profile = grant.processing_profile if isinstance(grant, PilotNetworkGrant) else None
         reservation_limit = (
             profile.limits.acquisition_reservation_bytes
-            if profile is not None
+            if profile == PilotProcessingProfile.SYNTHETIC_WEBM_285S
             else _MAX_RESERVED_BYTES
         )
         attempt_authorized = (

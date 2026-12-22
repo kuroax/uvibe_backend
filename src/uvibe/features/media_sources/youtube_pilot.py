@@ -1,4 +1,4 @@
-"""Authority for one reviewed network acquisition of the pilot video."""
+"""Authority for one reviewed network acquisition of a YouTube video."""
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -28,15 +28,17 @@ class PilotNetworkGrant:
     def __post_init__(self) -> None:
         input_limit = MAX_INPUT_BYTES
         if self.processing_profile is not None:
-            if (
-                self.processing_profile is not PilotProcessingProfile.SYNTHETIC_WEBM_285S
-                or self.destination_hosts != (SYNTHETIC_PILOT_HOST,)
+            if self.processing_profile == PilotProcessingProfile.SYNTHETIC_WEBM_285S and (
+                self.video != PILOT_VIDEO or self.destination_hosts != (SYNTHETIC_PILOT_HOST,)
             ):
                 raise ValueError("invalid YouTube pilot processing profile")
             input_limit = self.processing_profile.limits.input_bytes
         if (
-            self.video != PILOT_VIDEO
-            or not 0 < self.max_bytes <= input_limit
+            not 0 < self.max_bytes <= input_limit
+            or (
+                self.processing_profile == PilotProcessingProfile.LOCAL_WEBM_4S
+                and self.max_bytes != input_limit
+            )
             or not 1 <= len(self.destination_hosts) <= 4
             or len(set(self.destination_hosts)) != len(self.destination_hosts)
             or any(

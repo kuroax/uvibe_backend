@@ -1,10 +1,10 @@
 import json
 from urllib.parse import urlencode
+from uuid import uuid4
 
 import pytest
 from policy import (
     MAX_FORMATS,
-    VIDEO,
     WEB_HOST,
     Denied,
     PilotPolicy,
@@ -12,9 +12,18 @@ from policy import (
     PlayerResponseDenied,
 )
 
+from uvibe.features.media_sources.pilot_attempt import AttemptGrant
+from uvibe.features.media_sources.youtube import YouTubeVideo
+
+VIDEO = YouTubeVideo("ControlledA")
 CDN = "rr2---sn-example.googlevideo.com"
 PLAYER = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
 FIELDS = {"id": "opaque", "itag": "251", "clen": "120", "sparams": "id,itag,clen", "n": "short"}
+
+
+def attempt_grant(*hosts: str) -> AttemptGrant:
+    identities = tuple(str(uuid4()) for _ in range(6))
+    return AttemptGrant(*identities, VIDEO.video_id, hosts or (CDN,), 65536, 4)
 
 
 def address(host: str = CDN, **changes: str) -> str:
@@ -40,7 +49,7 @@ def player(**changes: object) -> bytes:
 
 
 def test_only_expected_video_may_request_player_metadata() -> None:
-    policy = PilotPolicy()
+    policy = PilotPolicy(attempt_grant())
     policy.authorize("POST", PLAYER, json.dumps({"videoId": VIDEO.video_id}).encode())
     with pytest.raises(Denied):
         policy.authorize("POST", PLAYER, b'{"videoId":"other"}')
@@ -51,7 +60,7 @@ def test_only_expected_video_may_request_player_metadata() -> None:
 
 
 def test_cdn_request_requires_matching_provider_resource_and_range() -> None:
-    policy = PilotPolicy()
+    policy = PilotPolicy(attempt_grant())
     with pytest.raises(Denied):
         policy.authorize("GET", address(n="solved", sig="signature"), b"")
     policy.observe_player(player())
@@ -108,7 +117,7 @@ def test_cdn_request_requires_matching_provider_resource_and_range() -> None:
 def test_rejected_player_response_revokes_existing_grants(
     body: bytes, code: PlayerResponseCode
 ) -> None:
-    policy = PilotPolicy()
+    policy = PilotPolicy(attempt_grant())
     policy.observe_player(player())
     resource_url = address(n="solved", sig="signature")
     assert policy.authorize("GET", resource_url, b"") is not None
@@ -129,7 +138,7 @@ def test_rejected_player_response_revokes_existing_grants(
 
 @pytest.mark.parametrize("invalid_entry", (None, audio_format(contentLength=-1), {"mimeType": 7}))
 def test_partly_invalid_format_list_publishes_no_grants(invalid_entry: object) -> None:
-    policy = PilotPolicy()
+    policy = PilotPolicy(attempt_grant())
     body = player(streamingData={"adaptiveFormats": [audio_format(), invalid_entry]})
     with pytest.raises(PlayerResponseDenied, match="invalid_player_formats"):
         policy.observe_player(body)
@@ -139,7 +148,7 @@ def test_partly_invalid_format_list_publishes_no_grants(invalid_entry: object) -
 
 
 def test_oversized_format_list_is_rejected_instead_of_truncated() -> None:
-    policy = PilotPolicy()
+    policy = PilotPolicy(attempt_grant())
     formats = [audio_format()] * MAX_FORMATS + [None]
     with pytest.raises(PlayerResponseDenied, match="invalid_player_formats"):
         policy.observe_player(player(streamingData={"adaptiveFormats": formats}))
@@ -149,7 +158,7 @@ def test_oversized_format_list_is_rejected_instead_of_truncated() -> None:
 def test_completely_valid_player_response_publishes_all_eligible_grants() -> None:
     alternative = "rr2---sn-alternative.googlevideo.com"
     formats = [audio_format(), {"mimeType": "video/webm"}, audio_format(alternative)]
-    policy = PilotPolicy()
+    policy = PilotPolicy(attempt_grant(CDN, alternative))
     result = policy.observe_player(player(streamingData={"adaptiveFormats": formats}))
     assert result is PlayerResponseCode.OK
     assert tuple(resource.host for resource in policy.resources) == (CDN, alternative)
@@ -157,7 +166,7 @@ def test_completely_valid_player_response_publishes_all_eligible_grants() -> Non
 
 
 def test_live_player_response_never_authorizes_media() -> None:
-    policy = PilotPolicy()
+    policy = PilotPolicy(attempt_grant())
     with pytest.raises(PlayerResponseDenied, match="invalid_player_video"):
         policy.observe_player(
             player(videoDetails={"videoId": VIDEO.video_id, "isLiveContent": True})

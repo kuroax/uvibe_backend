@@ -25,7 +25,7 @@ from uvibe.infrastructure.multimedia.inspection import parse_probe, parse_progre
 from uvibe.infrastructure.multimedia.launcher import SETUP_ERROR
 from uvibe.infrastructure.multimedia.protocol import MAX_INPUT_BYTES, PROBE_OUTPUT_BYTES, Profile
 from uvibe.infrastructure.processes import ProcessResult, observe_checkpoint, supervise_command
-from uvibe.pilot_media import PilotProcessingProfile
+from uvibe.pilot_media import PilotProcessingProfile, ProcessingLimits
 
 logger = logging.getLogger(__name__)
 FFMPEG = "/usr/bin/ffmpeg"
@@ -125,10 +125,25 @@ def input_options(fd: int, container: Container) -> tuple[str, ...]:
     )
 
 
-def output_options(profile: Profile) -> tuple[str, ...]:
+def output_options(profile: Profile, limits: ProcessingLimits | None = None) -> tuple[str, ...]:
     audio = ("-map", f"0:{profile.audio}")
     if profile.video is None:
-        return (*audio, "-c:a", "libmp3lame", "-ar", "16000", "-ac", "1", "-b:a", "32k")
+        rate, channels, bitrate = (
+            (limits.sample_rate, limits.channels, limits.bitrate)
+            if limits is not None
+            else (16000, 1, 32000)
+        )
+        return (
+            *audio,
+            "-c:a",
+            "libmp3lame",
+            "-ar",
+            str(rate),
+            "-ac",
+            str(channels),
+            "-b:a",
+            str(bitrate),
+        )
     streams = ("-map", f"0:{profile.video}", *audio)
     if profile.operation == Operation.REMUX_MP4:
         return (*streams, "-c", "copy")
@@ -255,8 +270,9 @@ class FFmpeg:
                     media.streams[0].codec,
                     media.streams[0].sample_rate,
                     media.streams[0].channels,
+                    media.streams[0].bit_rate,
                 )
-                != (StreamType.AUDIO, "mp3", 16000, 1)
+                != (StreamType.AUDIO, "mp3", limits.sample_rate, limits.channels, limits.bitrate)
             ):
                 raise MediaInspectionError
         return result.stdout
@@ -304,7 +320,7 @@ class FFmpeg:
                 *FFMPEG_OPTIONS,
                 *(("-progress", "fd:", "-stats_period", "60") if limits is not None else ()),
                 *input_options(source, container),
-                *output_options(profile),
+                *output_options(profile, limits),
                 "-map_metadata",
                 "-1",
                 "-map_chapters",

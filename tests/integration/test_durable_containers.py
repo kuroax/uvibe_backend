@@ -1,5 +1,6 @@
 """Exercise installed images and controlled faults in a uniquely named Compose project."""
 
+import base64
 import hashlib
 import json
 import os
@@ -14,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -50,6 +51,7 @@ class Project:
     env_file: Path
     port: int
     env: dict[str, str] = field(repr=False)
+    overlays: tuple[str, ...] = ()
 
     def docker(
         self,
@@ -77,6 +79,7 @@ class Project:
     def compose(self, *args: str, stdin: str | None = None, check: bool = True) -> str:
         return self.docker(
             "compose",
+            *self.overlays,
             "--env-file",
             str(self.env_file),
             "-p",
@@ -227,6 +230,7 @@ def disposable_project(home: Path) -> Iterator[Project]:
             "Applied business 008",
             "Applied business 009",
             "Applied business 010",
+            "Applied business 011",
         ]
         eventually(lambda: sandbox.http("/health/ready")[0], lambda code: code == 200)
         code, data = sandbox.http("/conversions", method="POST", key="pending-storage-audit")
@@ -467,6 +471,7 @@ def test_existing_schema_upgrade_preserves_retained_artifacts(project: Project) 
         "Applied business 008",
         "Applied business 009",
         "Applied business 010",
+        "Applied business 011",
     ]
     assert not project.compose(*command)
     assert project.sql(r"""
@@ -1647,3 +1652,195 @@ def test_media_execution_faults(fault_project: Project, tmp_path: Path, fault: s
         )
     finally:
         project.compose(*files, "stop", "worker", EXECUTOR)
+
+
+def test_local_youtube_runtime(fault_project: Project) -> None:
+    project = fault_project
+    videos = (
+        "ControlledA",
+        "ControlledB",
+        "Mismatch_01",
+        "Oversized01",
+        "ProviderDny",
+        "Timeout__01",
+        "Cancelled01",
+        "Crash____01",
+    )
+    grants = {video: str(uuid4()) for video in videos}
+    project.overlays = ("-f", "compose.yaml", "-f", "compose.youtube.yaml")
+    project.env.update(
+        UVIBE_YOUTUBE_PRINCIPAL=str(uuid4()),
+        UVIBE_YOUTUBE_GRANTS=json.dumps(grants),
+        UVIBE_YOUTUBE_CONTROLLED="true",
+        UVIBE_YOUTUBE_PRODUCER_IMAGE=os.getenv(
+            "UVIBE_YOUTUBE_PRODUCER_IMAGE", "uvibe-youtube-verification:local"
+        ),
+    )
+    for video in videos:
+        project.compose("run", "--rm", "--no-deps", "youtube-authorize", video, str(uuid4()))
+
+    project.compose("up", "--no-build", "-d", "--wait", "api", "worker", "maintenance")
+    producer = project.identifier("youtube-producer")
+    executor = project.identifier("media-executor")
+    image = json.loads(project.docker("inspect", producer))[0]
+    host = image["HostConfig"]
+    assert (host["NetworkMode"], host["Memory"], host["MemorySwap"], host["PidsLimit"]) == (
+        "none",
+        96 * 1024**2,
+        96 * 1024**2,
+        16,
+    )
+    assert host["ReadonlyRootfs"] and host["Init"] and host["NanoCpus"] == 1_000_000_000
+    assert {mount["Destination"] for mount in image["Mounts"]} == {"/run/uvibe-youtube"}
+    assert all("PASSWORD" not in entry for entry in image["Config"]["Env"])
+    assert project.docker("exec", producer, "python", "-m", "yt_dlp", "--version") == "2026.11.23"
+    for tool in ("ffmpeg", "ffprobe"):
+        version = project.docker("exec", executor, tool, "-version").splitlines()[0]
+        assert "7.1.6-0+deb13u1" in version
+        print(version)
+
+    def submit(video: str, key: str) -> tuple[int, dict[str, str], bytes]:
+        return project.http_response(
+            "/conversions",
+            method="POST",
+            key=key,
+            media={"operation": "extract-mp3", "url": f"https://youtu.be/{video}"},
+        )
+
+    def accepted(video: str) -> tuple[str, UUID]:
+        status, headers, body = project.http_response(
+            "/conversions",
+            method="POST",
+            key=video,
+            media={
+                "operation": "extract-mp3",
+                "url": f"https://www.youtube.com/watch?v={video}&list=ControlledList&index=2",
+            },
+        )
+        assert status == 202, (status, body)
+        job = UUID(json.loads(body)["id"])
+        assert headers["location"] == f"/conversions/{job}"
+        return headers["location"], job
+
+    assert submit("invalid", "invalid")[0] == 422
+    assert submit("Unknown__01", "missing")[0] == 503
+    results = {}
+    for video in videos[:2]:
+        location, job = accepted(video)
+        assert json.loads(submit(video, video)[2])["id"] == str(job)
+        assert submit(video, "different-key")[0] == 409
+        assert (
+            eventually(
+                lambda job=job: project.state(job), lambda value: value not in {"queued", "running"}
+            )
+            == "succeeded"
+        )
+        status, headers, payload = project.http_response(f"{location}/result")
+        assert status == 200 and headers["content-type"] == "audio/mpeg"
+        assert headers["content-disposition"].startswith("attachment;")
+        assert int(headers["content-length"]) == len(payload)
+        result_digest = hashlib.sha256(payload).hexdigest()
+        row = project.sql(
+            "SELECT a.source_id, a.sha256, a.received_bytes, "
+            "a.fetch_exited_at <= a.finished_at, j.state, o.sha256, o.size "
+            "FROM uvibe.acquisitions a JOIN uvibe.jobs j ON j.acquisition_id = a.id "
+            "JOIN uvibe.artifacts o ON o.job_id = j.id "
+            f"WHERE j.id = '{job}'"
+        ).split("|")
+        assert row[0] == video and row[3:] == ["t", "succeeded", result_digest, str(len(payload))]
+        results[video] = (row[1], result_digest)
+        probe = project.docker(
+            "exec",
+            "-i",
+            executor,
+            "python",
+            "-c",
+            "import base64, subprocess, sys;"
+            "body=base64.b64decode(sys.stdin.buffer.read());"
+            "subprocess.run(['/usr/bin/ffprobe','-v','error','-show_entries',"
+            "'stream=codec_name,sample_rate,channels','-of','csv=p=0','-i','pipe:0'],"
+            "input=body,check=True);"
+            "subprocess.run(['/usr/bin/ffmpeg','-v','error','-xerror','-i','pipe:0',"
+            "'-f','null','-'],input=body,check=True)",
+            stdin=base64.b64encode(payload).decode(),
+        )
+        assert probe == "mp3,16000,1"
+        print(
+            json.dumps(
+                {
+                    "job_id": str(job),
+                    "source_id": video,
+                    "input_sha256": row[1],
+                    "input_bytes": int(row[2]),
+                    "output_sha256": result_digest,
+                    "content_length": len(payload),
+                    "status": status,
+                    "probe": probe,
+                }
+            )
+        )
+    assert all(a != b for a, b in zip(*results.values(), strict=True))
+    assert submit("ControlledA", "ControlledB")[0] == 409
+    assert submit("ControlledB", "ControlledA")[0] == 409
+
+    def assert_no_artifact(location: str, job: UUID, state: str, reason: str) -> None:
+        assert eventually(lambda: project.state(job), lambda value: value == state) == state
+        assert project.http(f"{location}/result")[0] == 409
+        assert project.sql(f"SELECT count(*) FROM uvibe.artifacts WHERE job_id = '{job}'") == "0"
+        assert (
+            eventually(
+                lambda: project.sql(
+                    "SELECT a.failure, a.fetch_reserved_bytes, a.reserved_bytes "
+                    "FROM uvibe.acquisitions a JOIN uvibe.jobs j ON j.acquisition_id = a.id "
+                    f"WHERE j.id = '{job}'"
+                ),
+                lambda value: value == f"{reason}|0|0",
+            )
+            == f"{reason}|0|0"
+        )
+        print(f"{job} {state} {reason} no artifact; cleared reservations")
+
+    for video, reason in (
+        ("Mismatch_01", "source_mismatch"),
+        ("Oversized01", "resource_exhausted"),
+        ("ProviderDny", "provider_denied"),
+        ("Timeout__01", "deadline_exceeded"),
+    ):
+        location, job = accepted(video)
+        assert_no_artifact(location, job, "failed", reason)
+
+    for video in ("Cancelled01", "Crash____01"):
+        location, job = accepted(video)
+        eventually(
+            lambda: project.docker("exec", producer, "ls", "/scratch"),
+            lambda output: output.startswith("attempt-"),
+        )
+        if video == "Crash____01":
+            boundary = UUID(
+                project.sql(
+                    "SELECT boundary_id FROM uvibe.attempts "
+                    f"WHERE job_id = '{job}' AND generation = 1"
+                )
+            )
+            project.kill_main(project.identifier("worker"))
+            project.compose(
+                "exec",
+                "-T",
+                "maintenance",
+                PYTHON,
+                "-m",
+                "uvibe.bootstrap.maintenance",
+                "record-exit",
+                "--verified-boundary",
+                str(boundary),
+            )
+        assert project.http(f"{location}/cancel", method="POST")[0] == 200
+        if video == "Crash____01":
+            project.compose("start", "worker")
+        assert_no_artifact(
+            location,
+            job,
+            "cancelled",
+            "authority_lost" if video == "Cancelled01" else "interrupted",
+        )
+        assert not project.docker("exec", producer, "ls", "/scratch")

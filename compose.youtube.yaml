@@ -1,0 +1,106 @@
+# Explicit local composition with its own Compose project and database.
+name: uvibe-youtube-local
+
+x-youtube: &youtube
+  UVIBE_ENVIRONMENT: local
+  UVIBE_TRUSTED_JOBS: "true"
+  UVIBE_YOUTUBE_CONTROLLED: ${UVIBE_YOUTUBE_CONTROLLED:-false}
+  UVIBE_YOUTUBE_PRINCIPAL: ${UVIBE_YOUTUBE_PRINCIPAL:?Set the local principal UUID}
+  UVIBE_YOUTUBE_GRANTS: ${UVIBE_YOUTUBE_GRANTS:-}
+
+services:
+  api:
+    environment:
+      <<: *youtube
+    command:
+      - /app/.venv/bin/uvicorn
+      - uvibe.bootstrap.youtube_local:create_app
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --lifespan
+      - "on"
+      - --no-access-log
+      - --no-proxy-headers
+
+  worker:
+    environment:
+      <<: *youtube
+    command: [/app/.venv/bin/python, -m, uvibe.bootstrap.youtube_local, worker]
+    volumes:
+      - youtube-ipc:/run/uvibe-youtube:ro
+      - quarantine:/quarantine
+    depends_on:
+      youtube-producer:
+        condition: service_healthy
+
+  maintenance:
+    environment:
+      UVIBE_ENVIRONMENT: local
+      UVIBE_TRUSTED_JOBS: "true"
+
+  media-executor:
+    tmpfs: !override
+      - "/scratch:size=128k,nr_inodes=64,mode=0700,uid=10003,gid=10001,nosuid,nodev,noexec"
+    command: [/usr/local/bin/python, -m, uvibe.infrastructure.multimedia.executor,
+              --processing-profile, local-webm-4s]
+
+  youtube-producer:
+    profiles: [processing]
+    build:
+      context: .
+      target: ${UVIBE_YOUTUBE_PRODUCER_TARGET:-youtube-local-producer}
+    image: ${UVIBE_YOUTUBE_PRODUCER_IMAGE:-uvibe-youtube-producer:local}
+    init: true
+    restart: on-failure
+    network_mode: none
+    ipc: none
+    user: "0:10001"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, KILL, SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+    volumes: [youtube-ipc:/run/uvibe-youtube]
+    tmpfs: ["/scratch:size=1m,nr_inodes=64,mode=0711,nosuid,nodev,noexec"]
+    mem_limit: 96m
+    memswap_limit: 96m
+    cpus: 1.0
+    pids_limit: 16
+    ulimits:
+      nofile: 128
+      core: 0
+      fsize: 65536
+    logging:
+      driver: local
+      options:
+        max-size: "1m"
+        max-file: "1"
+        compress: "false"
+    healthcheck:
+      test: [CMD-SHELL, "test -S /run/uvibe-youtube/acquire.sock"]
+      interval: 2s
+      timeout: 1s
+      retries: 5
+
+  youtube-authorize:
+    profiles: [setup]
+    image: ${UVIBE_IMAGE:-uvibe-api:latest}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [database]
+    environment:
+      <<: *youtube
+      UVIBE_DATABASE_PASSWORD: ${UVIBE_MIGRATOR_PASSWORD:-}
+    entrypoint: [/app/.venv/bin/python, -m, uvibe.bootstrap.youtube_local, authorize]
+
+volumes:
+  youtube-ipc:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64k,nr_inodes=16,mode=0710,uid=0,gid=10001,nosuid,nodev,noexec"
+  quarantine:

@@ -49,7 +49,9 @@ jobs:
           from tarfile import open as open_tar
           from zipfile import ZipFile
 
-          evaluator_files = {"yt_dlp_evaluation.py", "yt_dlp_provider.py"}
+          evaluator_files = {
+              "yt_dlp_evaluation.py", "yt_dlp_provider.py", "youtube_local_provider.py"
+          }
           wheel, = Path("dist").glob("*.whl")
           sdist, = Path("dist").glob("*.tar.gz")
           with ZipFile(wheel) as archive:
@@ -67,13 +69,15 @@ jobs:
           docker buildx build --load --target worker --tag uvibe-multimedia-check:local .
           docker buildx build --load --target executor --tag uvibe-executor-check:local .
           docker buildx build --load --target verification --tag uvibe-durable-tests:local .
+          docker buildx build --load --target youtube-local-verification \
+            --tag uvibe-youtube-verification:local .
           docker buildx build --load --target fetch --tag uvibe-fetch-check:local .
           docker buildx build --load --target yt-dlp-evaluation --tag uvibe-yt-dlp-evaluation:local .
       - name: Record built image identities
         run: |
           docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{json .RepoDigests}}' \
             uvibe-durable-check:local uvibe-multimedia-check:local uvibe-executor-check:local \
-            uvibe-fetch-check:local uvibe-yt-dlp-evaluation:local
+            uvibe-fetch-check:local uvibe-yt-dlp-evaluation:local uvibe-youtube-verification:local
       - name: Verify durable processing and artifact storage on PostgreSQL and Docker
         env:
           UVIBE_CONTAINER_TESTS: "1"

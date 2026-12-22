@@ -23,6 +23,7 @@ from uvibe.features.conversions.domain import Attempt, Failure, Job, Operation, 
 from uvibe.features.conversions.media import MAX_MEDIA_SECONDS
 from uvibe.features.media_sources.acquisition import AcquisitionRejected
 from uvibe.features.media_sources.coordinator import InvalidQuarantineInput, Receipt
+from uvibe.features.media_sources.pilot_attempt import Outcome
 from uvibe.features.media_sources.scoped import Principal
 from uvibe.features.media_sources.youtube import YouTubeVideo
 from uvibe.features.media_sources.youtube_pilot import PilotNetworkGrant
@@ -90,6 +91,14 @@ class GuestReceipt:
     stream: BinaryIO = field(repr=False)
 
 
+class GuestStopped(AcquisitionRejected):
+    """A typed failed transfer with independent producer exit confirmation."""
+
+    def __init__(self, outcome: Outcome) -> None:
+        super().__init__(outcome.value)
+        self.outcome = outcome
+
+
 class ApprovedGuest(Protocol):
     """Trusted controller of an independently reviewed network and execution boundary."""
 
@@ -103,7 +112,7 @@ class ApprovedGuest(Protocol):
     def limits(self) -> PilotLimits: ...
 
     def download(
-        self, grant: PilotNetworkGrant, conversion_token: UUID, boundary_id: UUID
+        self, grant: PilotNetworkGrant, conversion_token: UUID, boundary_id: UUID, *, job_id: UUID
     ) -> AbstractAsyncContextManager[GuestReceipt]:
         """Yield an attested handoff only after verified exit. Join teardown on cancellation."""
         ...
@@ -145,7 +154,7 @@ class SubprocessGuest:
 
     @asynccontextmanager
     async def download(
-        self, grant: PilotNetworkGrant, conversion_token: UUID, boundary_id: UUID
+        self, grant: PilotNetworkGrant, conversion_token: UUID, boundary_id: UUID, *, job_id: UUID
     ) -> AsyncIterator[GuestReceipt]:
         if self.review_id != grant.review_id or not self.limits.compatible(grant):
             raise AcquisitionRejected("pilot_controller_scope_denied")
@@ -249,7 +258,12 @@ class YouTubePilot:
     def _approved(self, grant: PilotNetworkGrant) -> bool:
         return (
             self.guest.provider_method == "yt-dlp"
-            and self.guest.runtime == "dedicated-linux-arm64-guest"
+            and self.guest.runtime
+            == (
+                "network-none-local"
+                if self.processing_profile == PilotProcessingProfile.LOCAL_WEBM_4S
+                else "dedicated-linux-arm64-guest"
+            )
             and self.guest.review_id == grant.review_id
             and grant.processing_profile is self.processing_profile
             and self.quarantine.processing_profile is self.processing_profile
@@ -270,43 +284,68 @@ class YouTubePilot:
             return None
 
         with self.quarantine.access() as files:
-            boundary_id = uuid4()
-            if not await self.ledger.admit(
-                grant,
-                files.boundary_id,
-                fetch_boundary_id=boundary_id,
-                conversion_token=attempt.token,
-            ):
-                raise ProcessingFailed(Failure.UNSUPPORTED)
-            token = await self.ledger.claim(
-                grant,
-                files.boundary_id,
-                fetch_boundary_id=boundary_id,
-                conversion_token=attempt.token,
-            )
-            if token is None:
-                return None
-            try:
-                async with asyncio.TaskGroup() as tasks:
-                    transfer = tasks.create_task(
-                        self._receive(files, grant, attempt.token, token, boundary_id)
-                    )
-                    while not transfer.done():
-                        await asyncio.wait({transfer}, timeout=0.1)
-                        if not transfer.done() and not await checkpoint():
-                            transfer.cancel()
-                receipt = None if transfer.cancelled() else transfer.result()
-                if receipt is None or not await self.ledger.accept(grant, token, receipt):
-                    await self.ledger.fail(grant.acquisition_id, token, "pilot_handoff_failed")
-                    raise ProcessingFailed(Failure.UNSUPPORTED)
-            except asyncio.CancelledError:
-                await self.ledger.fail(grant.acquisition_id, token, "execution_cancelled")
-                raise
-
             sealed = await self.ledger.reference(
                 grant.acquisition_id, self.principal, files.boundary_id
             )
             if sealed is None:
+                boundary_id = uuid4()
+                if not await self.ledger.admit(
+                    grant,
+                    files.boundary_id,
+                    fetch_boundary_id=boundary_id,
+                    conversion_token=attempt.token,
+                ):
+                    raise ProcessingFailed(Failure.UNSUPPORTED)
+                token = await self.ledger.claim(
+                    grant,
+                    files.boundary_id,
+                    fetch_boundary_id=boundary_id,
+                    conversion_token=attempt.token,
+                )
+                if token is None:
+                    if not await checkpoint():
+                        return None
+                    raise ProcessingFailed(Failure.UNSUPPORTED)
+                try:
+                    async with asyncio.TaskGroup() as tasks:
+                        transfer = tasks.create_task(
+                            self._receive(files, grant, attempt, token, boundary_id)
+                        )
+                        while not transfer.done():
+                            await asyncio.wait({transfer}, timeout=0.1)
+                            if not transfer.done() and (
+                                not await checkpoint()
+                                or not await self.ledger.active(
+                                    grant.acquisition_id, token, pilot=True
+                                )
+                            ):
+                                transfer.cancel()
+                    receipt = Outcome.STOPPED if transfer.cancelled() else transfer.result()
+                    if isinstance(receipt, Outcome):
+                        await self.ledger.fail(grant.acquisition_id, token, receipt.value)
+                        if receipt == Outcome.STOPPED:
+                            return None
+                        raise ProcessingFailed(
+                            {
+                                Outcome.RESOURCE: Failure.RESOURCE,
+                                Outcome.DEADLINE: Failure.DEADLINE,
+                            }.get(receipt, Failure.UNSUPPORTED)
+                        )
+                    if not await self.ledger.accept(grant, token, receipt):
+                        await self.ledger.fail(grant.acquisition_id, token, "pilot_handoff_failed")
+                        raise ProcessingFailed(Failure.UNSUPPORTED)
+                except asyncio.CancelledError:
+                    await self.ledger.fail(grant.acquisition_id, token, "execution_cancelled")
+                    raise
+
+                sealed = await self.ledger.reference(
+                    grant.acquisition_id, self.principal, files.boundary_id
+                )
+            if (
+                sealed is None
+                or sealed.source_id != grant.video.video_id
+                or sealed.review_id != grant.review_id
+            ):
                 raise ProcessingFailed(Failure.UNSUPPORTED)
             result = await self.prepare_media(
                 attempt,
@@ -324,10 +363,10 @@ class YouTubePilot:
         self,
         files: LocalInputs,
         grant: PilotNetworkGrant,
-        conversion_token: UUID,
+        attempt: Attempt,
         token: UUID,
         boundary_id: UUID,
-    ) -> Receipt | None:
+    ) -> Receipt | Outcome:
         async def chunks(stream: BinaryIO) -> AsyncIterator[bytes]:
             while await self.ledger.active(grant.acquisition_id, token, pilot=True):
                 chunk = stream.read(8192)
@@ -339,13 +378,15 @@ class YouTubePilot:
         limits = self.guest.limits
         try:
             async with (
-                asyncio.timeout(limits.download_seconds),
-                self.guest.download(grant, conversion_token, boundary_id) as received,
+                asyncio.timeout(limits.download_seconds + 5),
+                self.guest.download(
+                    grant, attempt.token, boundary_id, job_id=attempt.dispatch.job_id
+                ) as received,
             ):
                 if received.boundary_id != boundary_id:
-                    return None
+                    return Outcome.FAILED
                 if not await self.ledger.confirm_fetch_exit(boundary_id):
-                    return None
+                    return Outcome.FAILED
                 if (
                     received.video != grant.video
                     or not grant.permits_origin(received.origin)
@@ -353,10 +394,14 @@ class YouTubePilot:
                     or not 0 < received.size <= limits.input_bytes
                     or not re.fullmatch(r"[0-9a-f]{64}", received.sha256)
                 ):
-                    return None
+                    return Outcome.FAILED
                 size, sha256 = await files.protect_import(
                     token, chunks(received.stream), received.size, received.sha256
                 )
                 return Receipt(received.origin, size, sha256)
+        except GuestStopped as exc:
+            if await self.ledger.confirm_fetch_exit(boundary_id):
+                return exc.outcome
+            return Outcome.FAILED
         except AcquisitionRejected, InvalidQuarantineInput, OSError, TimeoutError:
-            return None
+            return Outcome.FAILED

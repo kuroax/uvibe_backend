@@ -4,14 +4,17 @@ import asyncio
 import logging
 import os
 import sys
-from contextlib import suppress
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, suppress
 from pathlib import Path
 from uuid import uuid4
+
+from psycopg_pool import AsyncConnectionPool
 
 from uvibe.bootstrap.runtime import HEALTH, healthcheck, job_store, worker_health
 from uvibe.config import Settings
 from uvibe.features.artifacts.storage import PrivateStorage
-from uvibe.features.conversions.application import ExecuteConversion
+from uvibe.features.conversions.application import ExecuteConversion, Processor
 from uvibe.features.conversions.domain import Dispatch
 from uvibe.features.conversions.processing import TrustedProcessor
 from uvibe.infrastructure.database.connections import database
@@ -23,7 +26,14 @@ from uvibe.infrastructure.queue import QUEUE, Queue
 logger = logging.getLogger(__name__)
 
 
-async def run(settings: Settings) -> None:
+async def run(
+    settings: Settings,
+    *,
+    processor_factory: Callable[
+        [Settings, AsyncConnectionPool, PrivateStorage], AbstractAsyncContextManager[Processor]
+    ]
+    | None = None,
+) -> None:
     if not settings.trusted_jobs:
         raise ValueError("the worker requires explicit local workload enablement")
     if (
@@ -53,18 +63,25 @@ async def run(settings: Settings) -> None:
             raise
 
     queue = Queue(execute)
-    async with database(settings, "uvibe_worker") as pool, queue.app.open_async(pool=pool):
+    async with (
+        database(settings, "uvibe_worker") as pool,
+        queue.app.open_async(pool=pool),
+        AsyncExitStack() as stack,
+    ):
         await pool.wait(timeout=5)
-        conversion = ExecuteConversion(
-            job_store(pool, queue, settings, storage),
-            TrustedProcessor(
+        processor: Processor = (
+            await stack.enter_async_context(processor_factory(settings, pool, storage))
+            if processor_factory is not None
+            else TrustedProcessor(
                 storage,
                 settings.execution_seconds,
                 settings.storage_headroom_bytes,
                 IsolatedMedia(),
                 open_fixture,
-            ),
-            boundary,
+            )
+        )
+        conversion = ExecuteConversion(
+            job_store(pool, queue, settings, storage), processor, boundary
         )
         logger.info("worker_started", extra={"boundary_id": boundary})
         health = asyncio.create_task(worker_health(pool))

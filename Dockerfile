@@ -85,7 +85,7 @@ RUN apt-get update -o APT::Update::Error-Mode=any -o Acquire::Retries=2 -o Acqui
     && rm -rf /var/lib/apt/lists/*
 ENV PYTHONPATH=/app/src:/app/fetch-libs
 COPY --from=fetch-build /app/.venv/lib/python3.14/site-packages/ /app/fetch-libs/
-COPY src/uvibe/infrastructure/acquisition.py /app/src/uvibe/infrastructure/
+COPY src/uvibe/infrastructure/acquisition.py src/uvibe/infrastructure/confinement.py /app/src/uvibe/infrastructure/
 COPY src/uvibe/infrastructure/fetch/ /app/src/uvibe/infrastructure/fetch/
 COPY src/uvibe/features/media_sources/__init__.py src/uvibe/features/media_sources/acquisition.py src/uvibe/features/media_sources/destinations.py src/uvibe/features/media_sources/synthetic.py src/uvibe/features/media_sources/scoped.py src/uvibe/features/media_sources/urls.py /app/src/uvibe/features/media_sources/
 USER 10004:10001
@@ -114,6 +114,27 @@ COPY docker/youtube_pilot/acquire.py docker/youtube_pilot/policy.py docker/youtu
 ENV PYTHONPATH=/app/src:/app/pilot-libs YTDLP_NO_PLUGINS=1 HOME=/scratch DENO_DIR=/scratch/deno
 USER 10005:10005
 CMD ["/usr/local/bin/python", "/app/pilot/acquire.py"]
+
+FROM fetch AS youtube-local-producer
+COPY --from=yt-dlp-build /app/.venv/lib/python3.14/site-packages/ /app/pilot-libs/
+COPY src/uvibe/features/media_sources/ /app/src/uvibe/features/media_sources/
+COPY src/uvibe/pilot_media.py /app/src/uvibe/
+COPY src/uvibe/infrastructure/processes.py /app/src/uvibe/infrastructure/
+COPY docker/youtube_pilot/acquire.py docker/youtube_pilot/runner.py docker/youtube_pilot/service.py /app/pilot/
+ENV PYTHONPATH=/app/src:/app/pilot-libs YTDLP_NO_PLUGINS=1
+USER 0:10001
+CMD ["/usr/local/bin/python", "/app/pilot/service.py"]
+
+FROM multimedia-native AS youtube-controlled-fixtures
+RUN mkdir /fixtures \
+    && ffmpeg -v error -f lavfi -i sine=frequency=330:duration=1:sample_rate=48000 \
+       -c:a libopus -b:a 32k /fixtures/tone-a.webm \
+    && ffmpeg -v error -f lavfi -i sine=frequency=660:duration=1:sample_rate=48000 \
+       -c:a libopus -b:a 32k /fixtures/tone-b.webm
+
+FROM youtube-local-producer AS youtube-local-verification
+COPY tests/fixtures/youtube_local_provider.py /app/pilot/controlled_provider.py
+COPY --from=youtube-controlled-fixtures /fixtures /opt/uvibe/youtube
 
 FROM mitmproxy/mitmproxy:12.3.1@sha256:2711066c855659b5af8b1dbb84494ed3eff69b42ece439c60b4fe09a2db829d4 AS youtube-pilot-egress
 COPY --from=fetch-build /app/.venv/lib/python3.14/site-packages/dns/ /app/pilot-libs/dns/

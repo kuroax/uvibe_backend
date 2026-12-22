@@ -184,6 +184,10 @@ ignore_imports = [
     "uvibe.bootstrap.youtube_pilot -> uvibe.features.media_sources.coordinator",
     "uvibe.bootstrap.youtube_pilot -> uvibe.infrastructure.database.acquisitions",
     "uvibe.bootstrap.youtube_pilot -> uvibe.infrastructure.quarantine",
+    "uvibe.bootstrap.youtube_local -> uvibe.bootstrap.youtube_pilot",
+    "uvibe.bootstrap.youtube_local -> uvibe.features.media_sources.coordinator",
+    "uvibe.bootstrap.youtube_local -> uvibe.infrastructure.database.acquisitions",
+    "uvibe.bootstrap.youtube_local -> uvibe.infrastructure.quarantine",
 ]
 
 [[tool.importlinter.contracts]]
@@ -193,7 +197,7 @@ source_modules = [
     "uvibe.bootstrap.api", "uvibe.bootstrap.worker", "uvibe.bootstrap.maintenance",
     "uvibe.bootstrap.runtime", "uvibe.infrastructure.multimedia",
 ]
-forbidden_modules = ["uvibe.bootstrap.youtube_pilot"]
+forbidden_modules = ["uvibe.bootstrap.youtube_pilot", "uvibe.bootstrap.youtube_local"]
 
 
 [[tool.importlinter.contracts]]
@@ -222,6 +226,7 @@ source_modules = ["uvibe"]
 forbidden_modules = [
     "tests.fixtures.yt_dlp_evaluation", "tests.fixtures.yt_dlp_provider",
     "tests.fixtures.controlled_converter", "tests.fixtures.controlled_mp3_conversion",
+    "tests.fixtures.youtube_local_provider",
 ]
 
 [[tool.importlinter.contracts]]

@@ -4,10 +4,14 @@ umask 077
 
 authenticated=0
 if [ "${1:-}" = --session-stdin ]; then
-    test ! -t 0 || exit 64
-    authenticated=1
-    shift
+    printf '%s\n' 'This launcher requires a credential-free reviewed grant.' >&2
+    exit 64
 fi
+grant_file=${UVIBE_PILOT_GRANT_FILE:?Set the absolute path to a reviewed pilot attempt grant}
+case "$grant_file" in
+    /*) test -f "$grant_file" && test ! -L "$grant_file" ;;
+    *) exit 64 ;;
+esac
 
 handoff=0
 case "$#" in
@@ -130,7 +134,8 @@ create() {
 }
 start_proxy() {
     proxy_id=$(create --log-driver "$1" --env "UVIBE_PILOT_TRACE=$2" \
-        --env "UVIBE_PILOT_AUTH=${3:-0}" \
+        --mount "type=bind,source=$grant_file,target=/pilot-grant.json,readonly" \
+        --env UVIBE_PILOT_GRANT_FILE=/pilot-grant.json \
         --network "$network" --ip 172.29.251.2 \
         --mount "type=bind,source=$root/ca,target=/pilot-ca" \
         --mount "type=bind,source=$root/claim,target=/claim" \
@@ -176,7 +181,8 @@ create_downloader() {
         --mount "type=bind,source=$root/ca/public.pem,target=/pilot-ca.pem,readonly" \
         --tmpfs /scratch:rw,nosuid,nodev,noexec,size=16m,uid=10005,gid=10005,mode=0700 \
         --env SSL_CERT_FILE=/pilot-ca.pem --env UVIBE_PILOT_PROXY=http://172.29.251.2:8080 \
-        --env "UVIBE_PILOT_AUTH=$auth" \
+        --mount "type=bind,source=$grant_file,target=/pilot-grant.json,readonly" \
+        --env UVIBE_PILOT_GRANT_FILE=/pilot-grant.json \
         uvibe-pilot-acquisition:local "$@"
 }
 run_job() {

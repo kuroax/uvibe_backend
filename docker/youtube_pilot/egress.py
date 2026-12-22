@@ -14,7 +14,6 @@ from mitmproxy import ctx, http
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 from policy import (
     MAX_METADATA_BYTES,
-    VIDEO,
     WEB_HOST,
     AudioResource,
     Denied,
@@ -24,6 +23,7 @@ from policy import (
 )
 
 from uvibe.features.media_sources.destinations import all_addresses_public_unicast
+from uvibe.features.media_sources.pilot_attempt import HEADER_BYTES, AttemptGrant
 
 CLAIM = Path("/claim/proxy.json")
 FAILURE = Path("/claim/failure-code")
@@ -81,8 +81,8 @@ async def resolve_public(host: str) -> list[str]:
 
 
 class Proxy:
-    def __init__(self) -> None:
-        self.policy = PilotPolicy()
+    def __init__(self, grant: AttemptGrant) -> None:
+        self.policy = PilotPolicy(grant)
         self.authorized: set[str] = set()
         self.bytes = 0
         self.digest = hashlib.sha256()
@@ -297,7 +297,7 @@ class Proxy:
                     with CLAIM.open("x") as claim:
                         json.dump(
                             {
-                                "video_id": VIDEO.video_id,
+                                "video_id": self.policy.grant.video_id,
                                 "origin": resource.host,
                                 "size": self.bytes,
                                 "sha256": self.digest.hexdigest(),
@@ -338,4 +338,26 @@ class Proxy:
         flow.response = http.Response.make(403, b"pilot request denied\n")
 
 
-addons = [Proxy()]
+class MissingGrant:
+    def running(self) -> None:
+        ctx.master.shutdown()
+
+    def http_connect(self, flow: http.HTTPFlow) -> None:
+        Proxy.reject(flow)
+
+    def server_connect(self, data: ServerConnectionHookData) -> None:
+        data.server.error = "pilot grant unavailable"
+
+
+def load_proxy() -> list[Proxy | MissingGrant]:
+    grant_path = os.getenv("UVIBE_PILOT_GRANT_FILE")
+    if grant_path:
+        try:
+            with Path(grant_path).open("rb") as source:
+                return [Proxy(AttemptGrant.decode(source.read(HEADER_BYTES + 1)))]
+        except OSError, ValueError, TypeError, RecursionError:
+            pass
+    return [MissingGrant()]
+
+
+addons = load_proxy()

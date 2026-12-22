@@ -109,6 +109,7 @@ async def supervise_command(
     *,
     stdout_limit: int = RETAINED_BYTES,
     drop_identity: bool = True,
+    environment: dict[str, str] | None = None,
 ) -> ProcessResult:
     start = asyncio.get_running_loop().time()
     launcher = asyncio.create_task(
@@ -117,7 +118,7 @@ async def supervise_command(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env={"LANG": "C.UTF-8"},
+            env={"LANG": "C.UTF-8"} if environment is None else environment,
             cwd="/",
             pass_fds=descriptors,
             user=CHILD_UID if drop_identity else None,

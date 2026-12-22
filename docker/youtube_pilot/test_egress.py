@@ -6,7 +6,8 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
-from policy import VIDEO, WEB_HOST, AudioResource
+from policy import WEB_HOST, AudioResource
+from test_policy import VIDEO, attempt_grant
 
 
 @pytest.fixture
@@ -21,7 +22,7 @@ def egress(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Any, list[s
     hooks.__dict__["ServerConnectionHookData"] = SimpleNamespace
     monkeypatch.setitem(sys.modules, mitmproxy.__name__, mitmproxy)
     monkeypatch.setitem(sys.modules, hooks.__name__, hooks)
-    proxy = runpy.run_path(str(Path(__file__).with_name("egress.py")))["Proxy"]()
+    proxy = runpy.run_path(str(Path(__file__).with_name("egress.py")))["Proxy"](attempt_grant())
     events: list[str] = []
     proxy.trace = events.append
     claim = tmp_path / "proxy.json"

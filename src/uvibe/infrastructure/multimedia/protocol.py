@@ -162,6 +162,13 @@ class Request:
                 raise ProtocolError
             action = Action(wire_string(data["action"]))
             container = Container(wire_string(data["format"]))
+            if (
+                processing_profile == PilotProcessingProfile.LOCAL_WEBM_4S
+                and "processing_profile" not in data
+            ):
+                if container == Container.WEBM:
+                    raise ProtocolError
+                processing_profile = None
             if processing_profile is not None:
                 base.add("processing_profile")
                 if data.get("processing_profile") != processing_profile.value:

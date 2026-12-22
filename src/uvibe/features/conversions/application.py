@@ -15,6 +15,7 @@ from uvibe.features.conversions.domain import (
     Job,
     MediaRequest,
     Operation,
+    SealedMediaRequest,
     Workload,
 )
 from uvibe.features.media_sources import Fixture
@@ -156,9 +157,11 @@ class ExecuteConversion:
                     failure = Failure.STORAGE
                 case ProcessingFailed():
                     failure = exc.failure
-            applied = await self.store.fail(
-                attempt, failure, retryable=failure in {Failure.STORAGE, Failure.PROCESS}
-            )
+            retryable = failure in {Failure.STORAGE, Failure.PROCESS}
+            if isinstance(attempt.workload, SealedMediaRequest):
+                # Reuse the sealed input for a transient local storage failure only.
+                retryable = can_record_exit and failure == Failure.STORAGE
+            applied = await self.store.fail(attempt, failure, retryable=retryable)
             logger.warning(
                 "attempt_failed" if applied else "failure_revoked",
                 extra={
