@@ -18,7 +18,7 @@ from uvibe.features.conversions.domain import (
     SealedMediaRequest,
     Workload,
 )
-from uvibe.features.media_sources import Fixture
+from uvibe.features.media_sources import Fixture, SealedInput
 
 logger = logging.getLogger(__name__)
 Checkpoint = Callable[[], Awaitable[bool]]
@@ -62,6 +62,7 @@ class Download:
 class PreparedResult:
     metadata: Artifact
     install: Install
+    sealed_input: SealedInput | None = None
 
 
 class ProcessingFailed(Exception):

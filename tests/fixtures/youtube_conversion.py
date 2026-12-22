@@ -6,6 +6,7 @@ import json
 import os
 import subprocess  # noqa: S404 - Fixed FFmpeg commands for generated test media.
 from contextlib import AbstractContextManager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -161,9 +162,10 @@ async def verify(root: Path) -> None:
                         receipt.expected_size,
                         receipt.expected_sha256,
                     )
-                    return await processor.prepare_media(
+                    result = await processor.prepare_media(
                         attempt, workload.operation, files.open_verified(sealed), checkpoint
                     )
+                    return replace(result, sealed_input=sealed) if result is not None else None
 
         app.state.submit_youtube = submit
         accepted = await client.post(

@@ -28,6 +28,8 @@ class Failure(StrEnum):
     DISPATCH = "dispatch_unavailable"
     UNSUPPORTED = "unsupported_media"
     RESOURCE = "resource_exhausted"
+    AUTHORIZATION_REVOKED = "authorization_revoked"
+    AUTHORIZATION_EXPIRED = "authorization_expired"
 
 
 class Operation(StrEnum):

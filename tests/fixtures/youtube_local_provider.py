@@ -22,6 +22,9 @@ ASSETS = Path("/opt/uvibe/youtube")
 SOURCES = {
     "ControlledA": "tone-a.webm",
     "ControlledB": "tone-b.webm",
+    "MediaGate01": "tone-a.webm",
+    "RetryTest01": "tone-a.webm",
+    "CancelSeal1": "tone-a.webm",
     "Mismatch_01": "tone-a.webm",
     "Oversized01": "tone-a.webm",
 }
@@ -74,7 +77,8 @@ def setup(downloader: YoutubeDL) -> None:
             origin.scheme != "https"
             or origin.netloc != urlsplit(ORIGIN).netloc
             or origin.path != "/videoplayback"
-            or identity not in {"ControlledA", "ControlledB"}
+            or identity not in SOURCES
+            or identity in {"Mismatch_01", "Oversized01"}
         ):
             raise Rejected(Outcome.DENIED)
         body = (ASSETS / SOURCES[identity]).read_bytes()

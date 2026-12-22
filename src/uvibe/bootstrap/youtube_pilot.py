@@ -5,7 +5,7 @@ import json
 import re
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tempfile import TemporaryFile
 from typing import BinaryIO, Protocol
@@ -14,6 +14,8 @@ from uuid import UUID, uuid4
 from uvibe.features.artifacts.application import MAX_ARTIFACT_BYTES
 from uvibe.features.conversions.application import (
     Checkpoint,
+    DatabaseUnavailable,
+    ExecutionUnconfirmed,
     JobStore,
     PreparedResult,
     ProcessingFailed,
@@ -28,6 +30,7 @@ from uvibe.features.media_sources.scoped import Principal
 from uvibe.features.media_sources.youtube import YouTubeVideo
 from uvibe.features.media_sources.youtube_pilot import PilotNetworkGrant
 from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
+from uvibe.infrastructure.database.connections import translate_database_error
 from uvibe.infrastructure.multimedia.protocol import (
     MAX_INPUT_BYTES,
     ProtocolError,
@@ -270,6 +273,10 @@ class YouTubePilot:
             and self.guest.limits.compatible(grant)
         )
 
+    async def _denial(self, acquisition_id: UUID) -> Failure | None:
+        denial = await self.ledger.pilot_denial(acquisition_id, self.principal)
+        return Failure(denial) if denial else None
+
     async def prepare(self, attempt: Attempt, checkpoint: Checkpoint) -> PreparedResult | None:
         workload = attempt.workload
         if (
@@ -277,11 +284,15 @@ class YouTubePilot:
             or workload.operation != Operation.EXTRACT_MP3
         ):
             raise ProcessingFailed(Failure.UNSUPPORTED)
-        grant = await self.ledger.pilot_grant(workload.acquisition_id)
-        if grant is None or grant.principal_id != self.principal.id or not self._approved(grant):
-            raise ProcessingFailed(Failure.UNSUPPORTED)
         if not await checkpoint():
             return None
+        grant = await self.ledger.pilot_grant(workload.acquisition_id)
+        if grant is None:
+            raise ProcessingFailed(
+                await self._denial(workload.acquisition_id) or Failure.UNSUPPORTED
+            )
+        if grant.principal_id != self.principal.id or not self._approved(grant):
+            raise ProcessingFailed(Failure.UNSUPPORTED)
 
         with self.quarantine.access() as files:
             sealed = await self.ledger.reference(
@@ -295,7 +306,9 @@ class YouTubePilot:
                     fetch_boundary_id=boundary_id,
                     conversion_token=attempt.token,
                 ):
-                    raise ProcessingFailed(Failure.UNSUPPORTED)
+                    raise ProcessingFailed(
+                        await self._denial(grant.acquisition_id) or Failure.UNSUPPORTED
+                    )
                 token = await self.ledger.claim(
                     grant,
                     files.boundary_id,
@@ -305,7 +318,9 @@ class YouTubePilot:
                 if token is None:
                     if not await checkpoint():
                         return None
-                    raise ProcessingFailed(Failure.UNSUPPORTED)
+                    raise ProcessingFailed(
+                        await self._denial(grant.acquisition_id) or Failure.UNSUPPORTED
+                    )
                 try:
                     async with asyncio.TaskGroup() as tasks:
                         transfer = tasks.create_task(
@@ -323,17 +338,20 @@ class YouTubePilot:
                     receipt = Outcome.STOPPED if transfer.cancelled() else transfer.result()
                     if isinstance(receipt, Outcome):
                         await self.ledger.fail(grant.acquisition_id, token, receipt.value)
-                        if receipt == Outcome.STOPPED:
+                        if receipt == Outcome.STOPPED and not await checkpoint():
                             return None
                         raise ProcessingFailed(
-                            {
+                            await self._denial(grant.acquisition_id)
+                            or {
                                 Outcome.RESOURCE: Failure.RESOURCE,
                                 Outcome.DEADLINE: Failure.DEADLINE,
                             }.get(receipt, Failure.UNSUPPORTED)
                         )
                     if not await self.ledger.accept(grant, token, receipt):
                         await self.ledger.fail(grant.acquisition_id, token, "pilot_handoff_failed")
-                        raise ProcessingFailed(Failure.UNSUPPORTED)
+                        raise ProcessingFailed(
+                            await self._denial(grant.acquisition_id) or Failure.UNSUPPORTED
+                        )
                 except asyncio.CancelledError:
                     await self.ledger.fail(grant.acquisition_id, token, "execution_cancelled")
                     raise
@@ -341,23 +359,58 @@ class YouTubePilot:
                 sealed = await self.ledger.reference(
                     grant.acquisition_id, self.principal, files.boundary_id
                 )
-            if (
-                sealed is None
-                or sealed.source_id != grant.video.video_id
-                or sealed.review_id != grant.review_id
-            ):
+            if sealed is None:
+                raise ProcessingFailed(
+                    await self._denial(grant.acquisition_id) or Failure.UNSUPPORTED
+                )
+            if sealed.source_id != grant.video.video_id or sealed.review_id != grant.review_id:
                 raise ProcessingFailed(Failure.UNSUPPORTED)
-            result = await self.prepare_media(
-                attempt,
-                workload.operation,
-                files.open_verified(sealed),
-                checkpoint,
-                pilot_webm=self.guest.limits.container == "webm",
-                processing_profile=self.processing_profile,
-            )
-            if result is not None and result.metadata.size > self.guest.limits.output_bytes:
+
+            async def media_checkpoint() -> bool:
+                if not await checkpoint():
+                    return False
+                current = await self.ledger.reference(
+                    grant.acquisition_id, self.principal, files.boundary_id
+                )
+                return (
+                    current is not None
+                    and current.object_id == sealed.object_id
+                    and current.sha256 == sealed.sha256
+                )
+
+            try:
+                result = await self.prepare_media(
+                    attempt,
+                    workload.operation,
+                    files.open_verified(sealed),
+                    media_checkpoint,
+                    pilot_webm=self.guest.limits.container == "webm",
+                    processing_profile=self.processing_profile,
+                )
+            except (ProcessingFailed, InvalidQuarantineInput, OSError) as exc:
+                try:
+                    async with translate_database_error():
+                        denial = await self._denial(grant.acquisition_id)
+                except DatabaseUnavailable:
+                    # Preserve the executor's exit status if authorization cannot be read.
+                    raise exc from None
+                if denial is not None:
+                    if isinstance(exc, ExecutionUnconfirmed):
+                        raise ExecutionUnconfirmed(denial) from None
+                    raise ProcessingFailed(denial) from None
+                if isinstance(exc, InvalidQuarantineInput):
+                    raise ProcessingFailed(Failure.INTEGRITY) from None
+                raise
+
+            if not await checkpoint():
+                return None
+            if denial := await self._denial(grant.acquisition_id):
+                raise ProcessingFailed(denial)
+            if result is None:
+                return None
+            if result.metadata.size > self.guest.limits.output_bytes:
                 raise ProcessingFailed(Failure.RESOURCE)
-            return result
+            return replace(result, sealed_input=sealed)
 
     async def _receive(
         self,

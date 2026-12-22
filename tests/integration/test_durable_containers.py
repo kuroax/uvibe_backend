@@ -231,6 +231,7 @@ def disposable_project(home: Path) -> Iterator[Project]:
             "Applied business 009",
             "Applied business 010",
             "Applied business 011",
+            "Applied business 012",
         ]
         eventually(lambda: sandbox.http("/health/ready")[0], lambda code: code == 200)
         code, data = sandbox.http("/conversions", method="POST", key="pending-storage-audit")
@@ -472,6 +473,7 @@ def test_existing_schema_upgrade_preserves_retained_artifacts(project: Project) 
         "Applied business 009",
         "Applied business 010",
         "Applied business 011",
+        "Applied business 012",
     ]
     assert not project.compose(*command)
     assert project.sql(r"""
@@ -862,6 +864,7 @@ def test_controlled_youtube_conversion(
         "GRANT CONNECT ON DATABASE uvibe TO uvibe_import_test;"
         "GRANT USAGE ON SCHEMA uvibe TO uvibe_import_test;"
         "GRANT SELECT, INSERT, UPDATE ON uvibe.acquisitions TO uvibe_import_test;"
+        "GRANT SELECT, UPDATE (check_at) ON uvibe.acquisitions TO uvibe_worker;"
     )
     if pilot_handoff:
         project.sql(
@@ -1844,3 +1847,234 @@ def test_local_youtube_runtime(fault_project: Project) -> None:
             "authority_lost" if video == "Cancelled01" else "interrupted",
         )
         assert not project.docker("exec", producer, "ls", "/scratch")
+
+
+def test_local_youtube_grant_authority(fault_project: Project, tmp_path: Path) -> None:
+    project = fault_project
+    grants = {
+        video: str(uuid4())
+        for video in (
+            "Timeout__01",
+            "Cancelled01",
+            "ControlledA",
+            "ControlledB",
+            "MediaGate01",
+            "RetryTest01",
+            "CancelSeal1",
+        )
+    }
+    hook = ROOT / "tests/fixtures/youtube_publication_barrier.py"
+    overlay = tmp_path / "authority.yaml"
+    overlay.write_text(
+        "services:\n  worker:\n"
+        f"    command: [{PYTHON}, /grant-barrier.py]\n"
+        f"    volumes: [{json.dumps(f'{hook}:/grant-barrier.py:ro')}]\n"
+    )
+    project.overlays = (
+        "-f",
+        "compose.yaml",
+        "-f",
+        "compose.youtube.yaml",
+        "-f",
+        str(overlay),
+    )
+    project.env.update(
+        UVIBE_YOUTUBE_PRINCIPAL=str(uuid4()),
+        UVIBE_YOUTUBE_GRANTS=json.dumps(grants),
+        UVIBE_YOUTUBE_CONTROLLED="true",
+        UVIBE_YOUTUBE_PRODUCER_IMAGE=os.getenv(
+            "UVIBE_YOUTUBE_PRODUCER_IMAGE", "uvibe-youtube-verification:local"
+        ),
+    )
+    for video in grants:
+        project.compose("run", "--rm", "--no-deps", "youtube-authorize", video, str(uuid4()))
+    project.compose("up", "--no-build", "-d", "--wait", "api", "worker")
+    producer = project.identifier("youtube-producer")
+
+    def submit(video: str) -> UUID:
+        return project.submit(
+            video, {"operation": "extract-mp3", "url": f"https://youtu.be/{video}"}
+        )
+
+    def grant_update(video: str, column: str) -> str:
+        return (
+            f"UPDATE uvibe.acquisitions SET {column} = clock_timestamp() "
+            f"WHERE id = '{grants[video]}'"
+        )
+
+    def inspect(job: UUID) -> dict[str, object]:
+        # Wait for producer/consumer exit recording, with maintenance stopped.
+        settled = eventually(
+            lambda: project.sql(
+                "SELECT (t.exited_at IS NOT NULL), j.state, j.failure, j.generation, "
+                "(SELECT count(*) FROM uvibe.artifacts WHERE job_id = j.id) "
+                "FROM uvibe.jobs j JOIN uvibe.attempts t ON t.job_id = j.id "
+                f"WHERE j.id = '{job}' AND t.generation = 1"
+            ),
+            lambda row: row.startswith("t|"),
+        )
+        _, state, failure, generation, artifacts = settled.split("|")
+        download = project.http(f"/conversions/{job}/result")[0]
+        observed = {
+            "job": str(job),
+            "state": state,
+            "failure": failure or None,
+            "generation": int(generation),
+            "artifacts": int(artifacts),
+            "download": download,
+        }
+        print(json.dumps(observed))
+        return observed
+
+    observations = []
+    for video, column, code in (
+        ("Timeout__01", "revoked_at", "authorization_revoked"),
+        ("Cancelled01", "valid_until", "authorization_expired"),
+    ):
+        job = submit(video)
+        eventually(
+            lambda: project.docker("exec", producer, "ls", "/scratch"),
+            lambda output: output.startswith("attempt-"),
+        )
+        project.sql(grant_update(video, column))
+        observations.append((inspect(job), code))
+        eventually(
+            lambda video=video: project.sql(
+                "SELECT fetch_exited_at IS NOT NULL AND deleted_at IS NOT NULL "
+                "AND fetch_reserved_bytes = 0 AND reserved_bytes = 0 FROM uvibe.acquisitions "
+                f"WHERE id = '{grants[video]}'"
+            ),
+            lambda row: row == "t",
+        )
+        assert not project.docker("exec", producer, "ls", "/scratch")
+
+    worker = project.identifier("worker")
+
+    def ready_at(video: str, phase: str = "publish") -> UUID:
+        job = submit(video)
+        eventually(
+            lambda: project.docker("exec", worker, "ls", "/tmp"),  # noqa: S108
+            lambda output: f"{phase}-{grants[video]}" in output.splitlines(),
+        )
+        assert (
+            project.sql(f"SELECT state FROM uvibe.acquisitions WHERE id = '{grants[video]}'")
+            == "sealed"
+        )
+        return job
+
+    def release(video: str, phase: str = "publish") -> None:
+        marker = f"/tmp/release-{phase}-{grants[video]}"  # noqa: S108 - private Worker tmpfs.
+        project.docker("exec", worker, "touch", marker)
+
+    video = "ControlledA"
+    job = ready_at(video)
+    command = [
+        "docker",
+        "exec",
+        "-i",
+        project.identifier("db"),
+        "sh",
+        "-ec",
+        'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -qAt -v ON_ERROR_STOP=1 '
+        '-h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+    ]
+    # Hold an uncommitted revocation while the Worker enters PostgresJobs.publish.
+    with subprocess.Popen(  # noqa: S603 - Fixed Docker and psql commands.
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as revoker:
+        assert revoker.stdin is not None and revoker.stdout is not None
+        revoker.stdin.write(
+            "BEGIN; SET LOCAL lock_timeout = '3s'; "
+            + grant_update(video, "revoked_at")
+            + "; SELECT 'row_locked';\n"
+        )
+        revoker.stdin.flush()
+        assert revoker.stdout.readline().strip() == "row_locked"
+        release(video)
+        race = eventually(
+            lambda: project.sql(
+                "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_stat_activity "
+                "WHERE usename = 'uvibe_worker' AND wait_event_type = 'Lock' "
+                "AND query LIKE '%uvibe.acquisitions%FOR UPDATE%') THEN 'blocked' "
+                f"ELSE (SELECT state FROM uvibe.jobs WHERE id = '{job}') END"
+            ),
+            lambda state: state in {"blocked", "succeeded", "failed"},
+            timeout=3,
+        )
+        print(f"Publication with revocation holding the acquisition row: {race}")
+        revoker.stdin.write("COMMIT;\n")
+        revoker.stdin.close()
+        assert revoker.wait(timeout=5) == 0
+    observations.append((inspect(job), "authorization_revoked"))
+
+    video = "ControlledB"
+    job = ready_at(video)
+    project.sql(grant_update(video, "valid_until"))
+    release(video)
+    observations.append((inspect(job), "authorization_expired"))
+
+    assert race == "blocked"
+    for observed, failure in observations:
+        assert observed == {
+            "job": observed["job"],
+            "state": "failed",
+            "failure": failure,
+            "generation": 1,
+            "artifacts": 0,
+            "download": 409,
+        }
+
+    video = "MediaGate01"
+    job = ready_at(video, "media")
+    project.sql(grant_update(video, "valid_until"))
+    release(video, "media")
+    assert inspect(job) == {
+        "job": str(job),
+        "state": "failed",
+        "failure": "authorization_expired",
+        "generation": 1,
+        "artifacts": 0,
+        "download": 409,
+    }
+
+    video = "CancelSeal1"
+    job = ready_at(video)
+    assert project.http(f"/conversions/{job}/cancel", method="POST")[0] == 200
+    project.sql(grant_update(video, "revoked_at"))
+    release(video)
+    assert inspect(job) == {
+        "job": str(job),
+        "state": "cancelled",
+        "failure": None,
+        "generation": 1,
+        "artifacts": 0,
+        "download": 409,
+    }
+
+    project.compose("up", "--no-build", "-d", "--wait", "maintenance")
+    video = "RetryTest01"
+    job = ready_at(video)
+    acquisition = grants[video]
+    seal = project.sql(
+        f"SELECT object_id, sha256 FROM uvibe.acquisitions WHERE id = '{acquisition}'"
+    )
+    release(video)
+    eventually(lambda: project.state(job), lambda state: state == "succeeded")
+    assert project.http_response(f"/conversions/{job}/result")[1]["content-type"] == "audio/mpeg"
+    assert (
+        project.sql(
+            "SELECT j.generation, t.failure, a.object_id, a.sha256 "
+            "FROM uvibe.jobs j JOIN uvibe.attempts t ON t.job_id = j.id AND t.generation = 1 "
+            f"JOIN uvibe.acquisitions a ON a.id = j.acquisition_id WHERE j.id = '{job}'"
+        )
+        == f"2|storage_unavailable|{seal}"
+    )
+    print(f"{job} succeeded in generation 2 using the original seal after a storage failure")
+    eventually(
+        lambda: project.docker("exec", worker, "ls", "-A", "/state/staging"),
+        lambda output: not output,
+    )
+    assert not project.docker("exec", producer, "ls", "/scratch")

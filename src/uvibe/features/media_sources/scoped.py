@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import ClassVar, Literal
 from uuid import UUID
 
-from uvibe.features.media_sources import SourceProvenance
+from uvibe.features.media_sources import SealedInput as SealedInput
 from uvibe.features.media_sources.synthetic import SYNTHETIC_PROVIDER, SourceAssessment
 
 MAX_INPUT_BYTES = 65536
@@ -53,23 +53,3 @@ class AcquisitionGrant:
             and self.original_host == source.candidate.hostname
             and self.original_path == source.candidate.path
         )
-
-
-@dataclass(frozen=True, slots=True)
-class SealedInput:
-    acquisition_id: UUID
-    principal_id: UUID
-    provider_id: str
-    source_id: str = field(repr=False)
-    final_origin: str | None
-    size: int
-    sha256: str
-    object_id: UUID
-    sealed_at: datetime
-    expires_at: datetime
-    authorization_until: datetime
-    export_mechanism: str | None = None
-    review_id: UUID | None = None
-    provenance: ClassVar[Literal[SourceProvenance.EXTERNAL_CANDIDATE]] = (
-        SourceProvenance.EXTERNAL_CANDIDATE
-    )

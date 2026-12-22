@@ -204,7 +204,14 @@ class LocalPilot:
             return await self.standard.prepare(attempt, checkpoint)
         async with self.gate, translate_database_error():
             grant = await self.ledger.pilot_grant(attempt.workload.acquisition_id)
-            if grant is None or not self.configured(grant):
+            if grant is None:
+                if self.settings.youtube_principal is None:
+                    raise ProcessingFailed(Failure.UNSUPPORTED)
+                denial = await self.ledger.pilot_denial(
+                    attempt.workload.acquisition_id, Principal(self.settings.youtube_principal)
+                )
+                raise ProcessingFailed(Failure(denial) if denial else Failure.UNSUPPORTED)
+            if not self.configured(grant):
                 raise ProcessingFailed(Failure.UNSUPPORTED)
             return await self.pilot(grant).prepare(attempt, checkpoint)
 

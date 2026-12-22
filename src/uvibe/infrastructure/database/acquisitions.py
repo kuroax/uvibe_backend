@@ -208,6 +208,20 @@ class PostgresAcquisitions:
             PilotProcessingProfile(row[7]) if row[7] is not None else None,
         )
 
+    async def pilot_denial(self, acquisition_id: UUID, principal: Principal) -> str | None:
+        async with self.pool.connection() as conn:
+            result = await conn.execute(
+                """SELECT CASE
+                       WHEN revoked_at IS NOT NULL THEN 'authorization_revoked'
+                       WHEN valid_until <= clock_timestamp() THEN 'authorization_expired'
+                   END
+                   FROM uvibe.acquisitions
+                   WHERE id = %s AND principal_id = %s AND network_review_id IS NOT NULL""",
+                (acquisition_id, principal.id),
+            )
+            row = await result.fetchone()
+        return str(row[0]) if row is not None and row[0] is not None else None
+
     async def confirm_local_producer_idle(self, boundary_id: UUID) -> None:
         """The exclusive local Worker has joined the producer's idle barrier."""
         async with self.pool.connection() as conn:

@@ -4,6 +4,7 @@ import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -22,6 +23,7 @@ from uvibe.features.conversions.application import (
     IdempotencyConflict,
     OpenArtifact,
     PreparedResult,
+    ProcessingFailed,
     ResultExpired,
     ResultPending,
 )
@@ -38,6 +40,7 @@ from uvibe.features.conversions.domain import (
     Workload,
     YouTubeMediaRequest,
 )
+from uvibe.features.media_sources import SealedInput
 from uvibe.infrastructure.database.connections import translate_database_error
 from uvibe.infrastructure.queue import Queue
 
@@ -95,6 +98,56 @@ async def lock_job(conn: AsyncConnection[Any], job_id: UUID) -> DictRow | None:
         """,
         job_id,
     )
+
+
+async def lock_seal_for_publication(
+    conn: AsyncConnection[Any], seal: SealedInput
+) -> tuple[datetime, Failure]:
+    # Sealing also locks the job before the acquisition. Revocation holds the
+    # acquisition row, so either the revocation or this publication wins.
+    await conn.execute(
+        "SELECT id FROM uvibe.acquisitions WHERE id = %s FOR UPDATE", (seal.acquisition_id,)
+    )
+    row = await one(
+        conn,
+        """
+        SELECT revoked_at, valid_from, valid_until, expires_at, clock_timestamp() AS checked_at,
+               (state = 'sealed' AND deletion_started_at IS NULL AND integrity_failed_at IS NULL
+                AND principal_id = %s AND provider_id = %s AND source_id = %s
+                AND final_origin IS NOT DISTINCT FROM %s AND object_id = %s
+                AND received_bytes = %s AND sha256 = %s AND finished_at = %s
+                AND export_mechanism IS NOT DISTINCT FROM %s
+                AND COALESCE(review_id, network_review_id) IS NOT DISTINCT FROM %s
+               ) AS matches
+        FROM uvibe.acquisitions WHERE id = %s
+        """,
+        seal.principal_id,
+        seal.provider_id,
+        seal.source_id,
+        seal.final_origin,
+        seal.object_id,
+        seal.size,
+        seal.sha256,
+        seal.sealed_at,
+        seal.export_mechanism,
+        seal.review_id,
+        seal.acquisition_id,
+    )
+    if row is None:
+        raise ProcessingFailed(Failure.UNSUPPORTED)
+    if row["revoked_at"] is not None:
+        raise ProcessingFailed(Failure.AUTHORIZATION_REVOKED)
+    checked_at = row["checked_at"]
+    valid_until: datetime = row["valid_until"]
+    if valid_until <= checked_at:
+        raise ProcessingFailed(Failure.AUTHORIZATION_EXPIRED)
+    if not row["matches"] or row["valid_from"] > checked_at or row["expires_at"] <= checked_at:
+        raise ProcessingFailed(Failure.UNSUPPORTED)
+
+    expires_at: datetime = row["expires_at"]
+    if valid_until <= expires_at:
+        return valid_until, Failure.AUTHORIZATION_EXPIRED
+    return expires_at, Failure.UNSUPPORTED
 
 
 def owns(row: DictRow | None, attempt: Attempt) -> bool:
@@ -387,12 +440,20 @@ class PostgresJobs:
     async def publish(self, attempt: Attempt, result: PreparedResult) -> bool:
         async with self.transaction() as conn:
             row = await lock_job(conn, attempt.dispatch.job_id)
-            if not owns(row, attempt):
+            if row is None or not owns(row, attempt):
                 return False
             if result.metadata.id != attempt.artifact_id:
                 raise ValueError("artifact identity differs from reserved identity")
+            deadline = None
+            expiry_failure = Failure.UNSUPPORTED
+            if row["acquisition_id"] is not None:
+                seal = result.sealed_input
+                if seal is None or seal.acquisition_id != row["acquisition_id"]:
+                    raise ProcessingFailed(Failure.UNSUPPORTED)
+                deadline, expiry_failure = await lock_seal_for_publication(conn, seal)
+
             result.install()
-            await conn.execute(
+            inserted = await conn.execute(
                 """INSERT INTO uvibe.artifacts
                        (id, job_id, generation, size, sha256,
                         published_at, expires_at, delete_check_at)
@@ -400,7 +461,8 @@ class PostgresJobs:
                    FROM (
                        SELECT published_at, published_at + make_interval(secs => %s) AS expires_at
                        FROM (SELECT clock_timestamp() AS published_at) AS publication
-                   ) AS retention""",
+                   ) AS retention
+                   WHERE published_at < COALESCE(%s, 'infinity'::timestamptz)""",
                 (
                     result.metadata.id,
                     attempt.dispatch.job_id,
@@ -408,8 +470,11 @@ class PostgresJobs:
                     result.metadata.size,
                     result.metadata.sha256,
                     self.artifact_availability_seconds,
+                    deadline,
                 ),
             )
+            if inserted.rowcount != 1:
+                raise ProcessingFailed(expiry_failure)
             await close_attempt(conn, attempt.dispatch, State.SUCCEEDED, self.retention_seconds)
             await advance_job(
                 conn, attempt.dispatch.job_id, State.SUCCEEDED, artifact_id=result.metadata.id
