@@ -32,9 +32,10 @@ from uvibe.features.conversions.application import (
     ProcessingFailed,
     YouTubeUnavailable,
 )
-from uvibe.features.conversions.domain import Attempt, Failure, Job, SealedMediaRequest
+from uvibe.features.conversions.domain import Attempt, Failure, Job, Operation, SealedMediaRequest
 from uvibe.features.conversions.persistence import PostgresJobs
 from uvibe.features.conversions.processing import TrustedProcessor
+from uvibe.features.media_sources import SealedInput
 from uvibe.features.media_sources.acquisition import AcquisitionRejected
 from uvibe.features.media_sources.coordinator import AcquisitionCoordinator
 from uvibe.features.media_sources.pilot_attempt import (
@@ -181,6 +182,17 @@ class LocalPilot:
             LocalGuest(grant.review_id),
             self.media.prepare_media,
             PROFILE,
+            authorize_execution=self.authorize_controlled_execution,
+        )
+
+    def authorize_controlled_execution(self, sealed: SealedInput, operation: Operation) -> bool:
+        # This composition uses the network-denied producer with synthetic media only.
+        return (
+            self.settings.youtube_controlled
+            and sealed.acquisition_id == self.settings.youtube_grants.get(sealed.source_id)
+            and sealed.principal_id == self.settings.youtube_principal
+            and sealed.final_origin == f"https://{SYNTHETIC_PILOT_HOST}"
+            and operation == Operation.EXTRACT_MP3
         )
 
     def configured(self, grant: PilotNetworkGrant) -> bool:

@@ -3,7 +3,7 @@
 import asyncio
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -23,6 +23,7 @@ from uvibe.features.conversions.application import (
 )
 from uvibe.features.conversions.domain import Attempt, Failure, Job, Operation, SealedMediaRequest
 from uvibe.features.conversions.media import MAX_MEDIA_SECONDS
+from uvibe.features.media_sources import SealedInput
 from uvibe.features.media_sources.acquisition import AcquisitionRejected
 from uvibe.features.media_sources.coordinator import InvalidQuarantineInput, Receipt
 from uvibe.features.media_sources.pilot_attempt import Outcome
@@ -245,6 +246,9 @@ class YouTubePilot:
     guest: ApprovedGuest
     prepare_media: PrepareMedia
     processing_profile: PilotProcessingProfile | None = None
+    authorize_execution: Callable[[SealedInput, Operation], bool] | None = field(
+        default=None, kw_only=True
+    )
 
     async def submit(
         self, jobs: JobStore, acquisition_id: UUID, key: str, video: YouTubeVideo
@@ -379,6 +383,11 @@ class YouTubePilot:
                 )
 
             try:
+                files.verify(sealed)
+                if self.authorize_execution is None or not self.authorize_execution(
+                    sealed, workload.operation
+                ):
+                    raise ProcessingFailed(Failure.UNSUPPORTED)
                 result = await self.prepare_media(
                     attempt,
                     workload.operation,

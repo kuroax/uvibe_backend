@@ -14,12 +14,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic
 from typing import Literal
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from httpx2 import ASGITransport, AsyncClient, Response
 
 from tests.fixtures import youtube_handoff_limits as long_media
-from tests.fixtures.pilot_source_producer import ORIGIN_HOST
 from tests.fixtures.youtube_conversion import URL, VIDEO, run_tool, settings
 from uvibe.bootstrap.api import create_app
 from uvibe.bootstrap.runtime import job_store
@@ -36,8 +36,10 @@ from uvibe.features.conversions.media import (
 )
 from uvibe.features.conversions.persistence import PostgresJobs, one
 from uvibe.features.conversions.processing import TrustedProcessor
+from uvibe.features.media_sources import SealedInput
 from uvibe.features.media_sources.coordinator import AcquisitionCoordinator
 from uvibe.features.media_sources.scoped import Principal
+from uvibe.features.media_sources.youtube_pilot import SYNTHETIC_PILOT_HOST as ORIGIN_HOST
 from uvibe.features.media_sources.youtube_pilot import PilotNetworkGrant
 from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
 from uvibe.infrastructure.database.connections import database
@@ -145,7 +147,14 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
             app.state.storage = storage
 
         async def scenario(
-            outcome: Literal["success", "cancelled", "mismatched", "failed-exit", "over-duration"],
+            outcome: Literal[
+                "success",
+                "acquisition-only",
+                "cancelled",
+                "mismatched",
+                "failed-exit",
+                "over-duration",
+            ],
         ) -> None:
             class CancelAfterExit(PostgresAcquisitions):
                 async def confirm_fetch_exit(self, fetch_boundary_id: UUID) -> bool:
@@ -193,6 +202,16 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                 command,
                 scratch,
             )
+
+            def authorize_fixture(sealed: SealedInput, operation: Operation) -> bool:
+                fixture = json.loads(audit.read_text())
+                return (
+                    operation == Operation.EXTRACT_MP3
+                    and sealed.acquisition_id == grant.acquisition_id
+                    and sealed.principal_id == principal.id
+                    and (sealed.size, sealed.sha256) == (fixture["bytes"], fixture["sha256"])
+                )
+
             pilot = YouTubePilot(
                 ledger,
                 quarantine,
@@ -200,6 +219,7 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                 guest,
                 processor.prepare_media,
                 processing_profile=processing_profile,
+                authorize_execution=None if outcome == "acquisition-only" else authorize_fixture,
             )
             key = uuid4().hex
 
@@ -246,18 +266,23 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
             conversion = ExecuteConversion(
                 job_store(worker_pool, queue, worker_settings), pilot, uuid4()
             )
-            async with queue.app.open_async(pool=worker_pool):
-                await asyncio.wait_for(queue.app.run_worker_async(queues=[QUEUE], wait=False), 30)
+            with patch.object(media_engine, "request", wraps=media_engine.request) as requests:
+                async with queue.app.open_async(pool=worker_pool):
+                    await asyncio.wait_for(
+                        queue.app.run_worker_async(queues=[QUEUE], wait=False), 30
+                    )
 
             async with pilot_pool.connection() as conn:
                 row = await one(
                     conn,
                     """SELECT a.state, a.conversion_token, a.source_id, a.final_origin,
                               a.processing_profile,
-                              a.received_bytes, a.sha256, a.fetch_reserved_bytes,
+                              a.received_bytes, a.sha256, a.fetch_reserved_bytes, a.reserved_bytes,
                               a.token AS quarantine_token,
                               a.fetch_exited_at <= a.finished_at AS exit_before_finish,
-                              j.id, t.token, t.claimed_at <= a.started_at AS claim_first
+                              j.id, j.generation, j.next_check_at,
+                              t.token, t.outcome, t.failure AS attempt_failure, t.exited_at,
+                              t.claimed_at <= a.started_at AS claim_first
                        FROM uvibe.acquisitions a JOIN uvibe.jobs j ON a.id = j.acquisition_id
                        JOIN uvibe.attempts t ON (j.id, j.generation) = (t.job_id, t.generation)
                        WHERE a.id = %s""",
@@ -307,7 +332,35 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                         job_id,
                     )
                 assert artifacts == {"count": 0}
-                if outcome == "over-duration":
+                if outcome == "acquisition-only":
+                    assert status["failure"] == row["attempt_failure"] == Failure.UNSUPPORTED
+                    assert row["state"] == "sealed" and row["outcome"] == "failed"
+                    assert row["generation"] == 1 and row["next_check_at"] is None
+                    assert row["exited_at"] is not None
+                    assert row["reserved_bytes"] == row["received_bytes"] == exit_receipt["bytes"]
+                    assert requests.call_count == 0
+                    assert await AcquisitionCoordinator(ledger, quarantine).reconcile() == 0
+                    with quarantine.access() as files:
+                        sealed = await ledger.reference(
+                            grant.acquisition_id, principal, files.boundary_id
+                        )
+                        assert sealed is not None and sealed.object_id == row["quarantine_token"]
+                        assert (sealed.size, sealed.sha256) == (
+                            exit_receipt["bytes"],
+                            exit_receipt["sha256"],
+                        )
+                        files.verify(sealed)
+                    evidence.update(
+                        seal_verified=True,
+                        generation=row["generation"],
+                        attempt_outcome=row["outcome"],
+                        failure=status["failure"],
+                        retry_scheduled=False,
+                        quarantine_reserved_bytes=row["reserved_bytes"],
+                        media_executor_calls=requests.call_count,
+                    )
+                    await ledger.revoke(grant.acquisition_id)
+                elif outcome == "over-duration":
                     assert exit_receipt["duration"] > media_seconds
                     assert status["failure"] == "unsupported_media" and row["state"] == "sealed"
                     assert (row["received_bytes"], row["sha256"]) == (
@@ -469,6 +522,7 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
         if long_handoff:
             await scenario("over-duration")
         else:
+            await scenario("acquisition-only")
             await scenario("mismatched")
             await scenario("cancelled")
             await scenario("failed-exit")
