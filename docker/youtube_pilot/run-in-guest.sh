@@ -7,24 +7,16 @@ if [ "${1:-}" = --session-stdin ]; then
     printf '%s\n' 'This launcher requires a credential-free reviewed grant.' >&2
     exit 64
 fi
-grant_file=${UVIBE_PILOT_GRANT_FILE:?Set the absolute path to a reviewed pilot attempt grant}
-case "$grant_file" in
-    /*) test -f "$grant_file" && test ! -L "$grant_file" ;;
-    *) exit 64 ;;
-esac
-
 handoff=0
-case "$#" in
-    0) ;;
-    4)
-        test "$1" = --handoff || exit 64
+case "$#:${1:-}" in
+    0:)
+        reviewed_grant=${UVIBE_PILOT_GRANT_FILE:?Set the absolute path to a reviewed pilot attempt grant}
+        case "$reviewed_grant" in
+            /*) test -f "$reviewed_grant" && test ! -L "$reviewed_grant" ;;
+            *) exit 64 ;;
+        esac ;;
+    1:--handoff)
         handoff=1
-        shift
-        for identity do
-            test "${#identity}" -eq 36 &&
-                printf '%s\n' "$identity" |
-                    grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || exit 64
-        done
         # Keep the handoff stream distinct from launcher diagnostics.
         exec 3>&1 1>&2 ;;
     *) exit 64 ;;
@@ -41,6 +33,7 @@ if [ -z "${HOME:-}" ]; then
 fi
 test "$(docker context show)" = default
 pilot_scripts=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+pilot_pythonpath=$(CDPATH='' cd -- "$pilot_scripts/../../src" && pwd)
 
 root=$(mktemp -d "$HOME/uvibe-pilot.XXXXXXXX")
 attempt=$(basename "$root")
@@ -81,6 +74,9 @@ cleanup() {
     for path in $mounted; do
         sudo umount "$path" || cleanup_failed=yes
     done
+    if [ -n "${grant_file:-}" ]; then
+        rm -f "$grant_file" || cleanup_failed=yes
+    fi
     if [ "${handoff:-0}" = 1 ] && [ -z "$cleanup_failed" ]; then
         for name in acquired claim admitted ca; do
             if [ -d "$root/$name" ]; then
@@ -106,6 +102,15 @@ scratch() {
         tmpfs "$root/$1"
     mounted="$root/$1 $mounted"
 }
+grant_file="$root/grant.json"
+if [ "$handoff" = 1 ]; then
+    PYTHONPATH="$pilot_pythonpath" python3 "$pilot_scripts/seal.py" prepare-handoff >"$grant_file"
+else
+    PYTHONPATH="$pilot_pythonpath" python3 "$pilot_scripts/seal.py" \
+        prepare-legacy "$reviewed_grant" >"$grant_file"
+fi
+chmod 0444 "$grant_file"
+
 scratch acquired 34m 10005
 scratch claim 128k 10006
 scratch admitted 34m 10005
@@ -236,8 +241,8 @@ acquisition_failure() {
 start_proxy local 0
 job_id=$(create_downloader 0 /usr/local/bin/python /app/pilot/probe.py)
 if ! run_job; then
+    printf '%s\n' 'Acquisition result local_proxy_preflight_failed'
     docker inspect -f 'Preflight proxy state: {{.State.Status}} {{.State.ExitCode}}' "$proxy_id"
-    docker logs --tail 20 "$proxy_id"
     exit 1
 fi
 exit_container "$proxy_id"
@@ -268,11 +273,12 @@ proxy_id=
 sudo cat "$root/claim/events"
 
 if [ "$handoff" = 1 ]; then
-    sudo python3 "$pilot_scripts/seal.py" handoff "$root" "$@" >&3 3>&-
+    sudo env "PYTHONPATH=$pilot_pythonpath" python3 "$pilot_scripts/seal.py" \
+        handoff "$root" "$grant_file" >&3 3>&-
     exit
 fi
 
-sudo python3 "$pilot_scripts/seal.py" "$root"
+sudo env "PYTHONPATH=$pilot_pythonpath" python3 "$pilot_scripts/seal.py" seal "$root" "$grant_file"
 for mode in convert verify; do
     if [ "$mode" = convert ]; then
         output_mount="type=bind,source=$root/output,target=/output"
@@ -289,4 +295,5 @@ result="$HOME/result"
 if [ ! -d "$result" ]; then
     mkdir -m 0700 -- "$result" || test -d "$result"
 fi
-sudo python3 "$(pwd)/docker/youtube_pilot/seal.py" publish "$root" "$result" "$(id -u)" "$(id -g)"
+sudo env "PYTHONPATH=$pilot_pythonpath" python3 "$pilot_scripts/seal.py" \
+    publish "$root" "$result" "$(id -u)" "$(id -g)"

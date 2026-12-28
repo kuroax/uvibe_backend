@@ -25,6 +25,7 @@ from uvibe.features.media_sources.pilot_attempt import (
 )
 from uvibe.features.media_sources.youtube_pilot import SYNTHETIC_PILOT_HOST
 from uvibe.infrastructure.processes import CHILD_UID, supervise_command
+from uvibe.pilot_media import PilotProcessingProfile
 
 SCRATCH = Path("/scratch")
 IPC = Path(SOCKET)
@@ -33,7 +34,10 @@ IPC = Path(SOCKET)
 async def run_attempt(
     grant: AttemptGrant, reader: asyncio.StreamReader
 ) -> tuple[dict[str, object], bytes]:
-    if grant.hosts != (SYNTHETIC_PILOT_HOST,):
+    if grant.hosts != (SYNTHETIC_PILOT_HOST,) or grant.processing_profile not in (
+        None,
+        PilotProcessingProfile.LOCAL_WEBM_4S,
+    ):
         return {"outcome": Outcome.DENIED}, b""
 
     disconnected = asyncio.create_task(reader.read(1))
@@ -99,6 +103,7 @@ async def run_attempt(
                 return {"outcome": Outcome.FAILED}, b""
             return {
                 "outcome": Outcome.OK,
+                **grant.binding(),
                 "origin": origin,
                 "duration": duration,
                 "size": len(payload),

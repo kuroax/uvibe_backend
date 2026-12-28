@@ -22,3 +22,4 @@
 !docker/youtube_pilot/session.py
 !docker/youtube_pilot/runner.py
 !docker/youtube_pilot/service.py
+!docker/youtube_pilot/seal.py

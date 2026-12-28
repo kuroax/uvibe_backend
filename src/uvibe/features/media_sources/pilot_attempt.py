@@ -1,6 +1,7 @@
 """Bounded private wire contract between the pilot controller and producer."""
 
 import json
+import re
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import Any, Self
@@ -8,6 +9,8 @@ from uuid import UUID
 
 from uvibe.features.media_sources.urls import normalize_hostname
 from uvibe.features.media_sources.youtube import YouTubeVideo
+from uvibe.features.media_sources.youtube_pilot import PILOT_VIDEO, SYNTHETIC_PILOT_HOST
+from uvibe.pilot_media import PilotProcessingProfile
 
 HEADER_BYTES = 4096
 SOCKET = "/run/uvibe-youtube/acquire.sock"
@@ -27,6 +30,7 @@ class Outcome(StrEnum):
     DEADLINE = "deadline_exceeded"
     FAILED = "acquisition_failed"
     STOPPED = "authority_lost"
+    EXIT_UNCONFIRMED = "pilot_controller_exit_unconfirmed"
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -61,6 +65,7 @@ class AttemptGrant:
     hosts: tuple[str, ...]
     max_bytes: int
     max_seconds: int
+    processing_profile: PilotProcessingProfile | None = None
 
     @property
     def video(self) -> YouTubeVideo:
@@ -78,6 +83,13 @@ class AttemptGrant:
             if not isinstance(value, str) or str(UUID(value)) != value:
                 raise ValueError("invalid pilot identity")
         YouTubeVideo(self.video_id)
+        if self.processing_profile == PilotProcessingProfile.SYNTHETIC_WEBM_285S:
+            if self.video != PILOT_VIDEO or self.hosts != (SYNTHETIC_PILOT_HOST,):
+                raise ValueError("invalid synthetic pilot scope")
+            limits = self.processing_profile.limits
+            byte_limit, duration_limit = limits.input_bytes, limits.media_seconds
+        else:
+            byte_limit, duration_limit = PROFILE_INPUT_BYTES, PROFILE_MEDIA_SECONDS
         if (
             not 1 <= len(self.hosts) <= 4
             or len(set(self.hosts)) != len(self.hosts)
@@ -86,14 +98,26 @@ class AttemptGrant:
                 for host in self.hosts
             )
             or type(self.max_bytes) is not int
-            or not 0 < self.max_bytes <= PROFILE_INPUT_BYTES
+            or not 0 < self.max_bytes <= byte_limit
             or type(self.max_seconds) is not int
-            or not 0 < self.max_seconds <= PROFILE_MEDIA_SECONDS
+            or not 0 < self.max_seconds <= duration_limit
         ):
             raise ValueError("invalid pilot limits")
 
     def encode(self) -> bytes:
         return frame(asdict(self))
+
+    def binding(self) -> dict[str, str | None]:
+        return {
+            "acquisition_id": self.acquisition_id,
+            "principal_id": self.principal_id,
+            "review_id": self.review_id,
+            "job_id": self.job_id,
+            "conversion_token": self.conversion_token,
+            "boundary_id": self.boundary_id,
+            "video_id": self.video_id,
+            "processing_profile": self.processing_profile,
+        }
 
     @classmethod
     def decode(cls, encoded: bytes) -> Self:
@@ -101,4 +125,42 @@ class AttemptGrant:
         if not isinstance(fields.get("hosts"), list):
             raise ValueError("missing pilot destinations")
         fields["hosts"] = tuple(fields["hosts"])
+        if fields.get("processing_profile") is not None:
+            fields["processing_profile"] = PilotProcessingProfile(fields["processing_profile"])
         return cls(**fields)
+
+
+class HandoffRejected(ValueError):
+    def __init__(self, outcome: Outcome) -> None:
+        super().__init__(outcome.value)
+        self.outcome = outcome
+
+
+@dataclass(frozen=True, slots=True)
+class HandoffReceipt:
+    origin: str
+    duration: float
+    size: int
+    sha256: str
+
+    @classmethod
+    def verify(cls, fields: dict[str, Any], grant: AttemptGrant) -> Self:
+        binding = grant.binding()
+        if set(fields) != binding.keys() | {"origin", "duration", "size", "sha256"}:
+            raise HandoffRejected(Outcome.FAILED)
+        if any(fields[key] != expected for key, expected in binding.items()):
+            raise HandoffRejected(Outcome.IDENTITY)
+        origin, duration = fields["origin"], fields["duration"]
+        size, digest = fields["size"], fields["sha256"]
+        if (
+            not isinstance(origin, str)
+            or origin not in {f"https://{host}" for host in grant.hosts}
+            or type(duration) not in (int, float)
+            or not 0 < duration <= grant.max_seconds
+            or type(size) is not int
+            or not 0 < size <= grant.max_bytes
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise HandoffRejected(Outcome.FAILED)
+        return cls(origin, duration, size, digest)

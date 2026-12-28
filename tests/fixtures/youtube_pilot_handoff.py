@@ -20,7 +20,7 @@ from uuid import UUID, uuid4
 from httpx2 import ASGITransport, AsyncClient, Response
 
 from tests.fixtures import youtube_handoff_limits as long_media
-from tests.fixtures.youtube_conversion import URL, VIDEO, run_tool, settings
+from tests.fixtures.youtube_conversion import VIDEO, run_tool, settings
 from uvibe.bootstrap.api import create_app
 from uvibe.bootstrap.runtime import job_store
 from uvibe.bootstrap.youtube_pilot import PilotLimits, SubprocessGuest, YouTubePilot
@@ -39,6 +39,7 @@ from uvibe.features.conversions.processing import TrustedProcessor
 from uvibe.features.media_sources import SealedInput
 from uvibe.features.media_sources.coordinator import AcquisitionCoordinator
 from uvibe.features.media_sources.scoped import Principal
+from uvibe.features.media_sources.youtube import YouTubeVideo
 from uvibe.features.media_sources.youtube_pilot import SYNTHETIC_PILOT_HOST as ORIGIN_HOST
 from uvibe.features.media_sources.youtube_pilot import PilotNetworkGrant
 from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
@@ -103,6 +104,7 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
         row.split()[1] != "00000000" for row in Path("/proc/net/route").read_text().splitlines()[1:]
     )
     processing_profile = long_media.PROFILE if long_handoff else None
+    video = VIDEO if long_handoff else YouTubeVideo("ControlledB")
     limits = processing_profile.limits if processing_profile is not None else None
     input_bytes = limits.input_bytes if limits is not None else MAX_INPUT_BYTES
     output_bytes = limits.output_bytes if limits is not None else MAX_ARTIFACT_BYTES
@@ -152,6 +154,7 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                 "acquisition-only",
                 "cancelled",
                 "mismatched",
+                "tampered-bytes",
                 "failed-exit",
                 "over-duration",
             ],
@@ -170,7 +173,7 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
             grant = PilotNetworkGrant(
                 uuid4(),
                 principal.id,
-                VIDEO,
+                video,
                 uuid4(),
                 (ORIGIN_HOST,),
                 input_bytes,
@@ -188,19 +191,27 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
             scratch.mkdir(mode=0o700)
             audit = workspace / "producer.json"
             command = (
+                "/usr/bin/env",
+                f"PYTHONPATH={Path(__file__).resolve().parents[2]}",
                 sys.executable,
-                str(Path(__file__).with_name("pilot_source_producer.py")),
+                "-m",
+                "tests.fixtures.pilot_source_producer",
                 str(workspace),
                 outcome,
                 str(duration + 2 if outcome == "over-duration" else duration),
-                str(input_bytes),
             )
 
-            guest = SubprocessGuest(
-                grant.review_id,
-                PilotLimits("webm", "opus", input_bytes, output_bytes, media_seconds, 10),
-                command,
-                scratch,
+            guest = (
+                SubprocessGuest(
+                    grant.review_id,
+                    PilotLimits("webm", "opus", input_bytes, output_bytes, media_seconds, 10),
+                    command,
+                    scratch,
+                )
+                if long_handoff
+                else SubprocessGuest.standalone(
+                    grant.review_id, command, scratch, input_bytes=input_bytes, download_seconds=10
+                )
             )
 
             def authorize_fixture(sealed: SealedInput, operation: Operation) -> bool:
@@ -226,17 +237,22 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
             async def submit(idempotency_key: str) -> Response:
                 return await client.post(
                     "/conversions",
-                    json={"operation": "extract-mp3", "url": URL},
+                    json={"operation": "extract-mp3", "url": video.canonical_url},
                     headers={"Idempotency-Key": idempotency_key},
                 )
 
             if outcome == "success":
                 incompatible = replace(
                     pilot,
-                    guest=SubprocessGuest.standalone(grant.review_id, command, scratch),
+                    guest=replace(
+                        guest,
+                        limits=PilotLimits("webm", "opus", 32 * 1024**2, 32 * 1024**2, 1800, 100),
+                    ),
                 )
                 app.state.submit_youtube = partial(incompatible.submit, jobs, grant.acquisition_id)
                 assert (await submit(key)).status_code == 503
+                assert not audit.exists()
+                print("Incompatible controller profile rejected before launch")
                 unreviewed = replace(pilot, guest=replace(guest, review_id=uuid4()))
                 app.state.submit_youtube = partial(unreviewed.submit, jobs, grant.acquisition_id)
                 assert (await submit(key)).status_code == 503
@@ -259,7 +275,10 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
             assert (await submit(uuid4().hex)).status_code == 409
             assert not audit.exists()
 
+            dispatches: list[Dispatch] = []
+
             async def execute(dispatch: Dispatch) -> None:
+                dispatches.append(dispatch)
                 await conversion.run(dispatch)
 
             queue = Queue(execute)
@@ -276,7 +295,7 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                 row = await one(
                     conn,
                     """SELECT a.state, a.conversion_token, a.source_id, a.final_origin,
-                              a.processing_profile,
+                              a.processing_profile, a.failure AS acquisition_failure,
                               a.received_bytes, a.sha256, a.fetch_reserved_bytes, a.reserved_bytes,
                               a.token AS quarantine_token,
                               a.fetch_exited_at <= a.finished_at AS exit_before_finish,
@@ -294,7 +313,7 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
             assert exit_receipt["token"] == str(row["token"]) == str(row["conversion_token"])
             assert exit_receipt["status"] == 0 and not Path(exit_receipt["scratch"]).exists()
             assert list(scratch.iterdir()) == []
-            assert row["source_id"] == VIDEO.video_id
+            assert row["source_id"] == video.video_id
             if outcome == "failed-exit":
                 assert row["exit_before_finish"] is None
                 assert row["fetch_reserved_bytes"] == grant.max_bytes
@@ -307,7 +326,7 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
             evidence = {
                 "job_id": str(job_id),
                 "acquisition_id": str(grant.acquisition_id),
-                "source_id": VIDEO.video_id,
+                "source_id": video.video_id,
                 "platform": f"linux/{platform.machine()}",
                 "claim_before_transfer": row["claim_first"],
                 "exit_before_finish": row["exit_before_finish"],
@@ -349,7 +368,24 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                             exit_receipt["bytes"],
                             exit_receipt["sha256"],
                         )
+                        assert (sealed.source_id, sealed.review_id) == (
+                            video.video_id,
+                            grant.review_id,
+                        )
                         files.verify(sealed)
+                        assert len(dispatches) == 1
+                        with patch.object(SubprocessGuest, "download") as download:
+                            await conversion.run(dispatches[0])
+                            download.assert_not_called()
+                        assert (
+                            await ledger.reference(
+                                grant.acquisition_id, principal, files.boundary_id
+                            )
+                            == sealed
+                        )
+                        assert {
+                            path.name for path in quarantine.root.iterdir() if path.is_dir()
+                        } == {sealed.object_id.hex}
                     evidence.update(
                         seal_verified=True,
                         generation=row["generation"],
@@ -358,6 +394,7 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                         retry_scheduled=False,
                         quarantine_reserved_bytes=row["reserved_bytes"],
                         media_executor_calls=requests.call_count,
+                        repeated_dispatch_reused_seal=True,
                     )
                     await ledger.revoke(grant.acquisition_id)
                 elif outcome == "over-duration":
@@ -402,6 +439,10 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
                     await ledger.revoke(grant.acquisition_id)
                 else:
                     assert row["state"] == "stopped" and row["sha256"] is None
+                    if outcome == "mismatched":
+                        assert row["acquisition_failure"] == "source_mismatch"
+                    if outcome == "failed-exit":
+                        assert row["acquisition_failure"] == "pilot_controller_exit_unconfirmed"
                 denied = await client.get(f"{location}/result")
                 assert denied.status_code == 409
                 evidence.update(download_http=denied.status_code, receipt=outcome, artifacts=0)
@@ -524,6 +565,7 @@ async def verify(root: Path, *, long_handoff: bool) -> None:
         else:
             await scenario("acquisition-only")
             await scenario("mismatched")
+            await scenario("tampered-bytes")
             await scenario("cancelled")
             await scenario("failed-exit")
 

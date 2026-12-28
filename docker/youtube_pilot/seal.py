@@ -10,10 +10,15 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
-from uuid import UUID
 
-MAX_BYTES = 32 * 1024**2
-MAX_RECEIPT_BYTES = 4096
+from uvibe.features.media_sources.pilot_attempt import (
+    HEADER_BYTES,
+    AttemptGrant,
+    HandoffReceipt,
+    frame,
+    read_frame,
+)
+
 VIDEO_ID = "mwC_neW0v-c"
 OUTPUT_NAME = f"{VIDEO_ID}.mp3"
 
@@ -29,27 +34,23 @@ def open_regular(path: Path, uid: int) -> Iterator[BinaryIO]:
 
 def read_receipt(path: Path, uid: int) -> dict[str, object]:
     with open_regular(path, uid) as file:
-        payload = file.read(MAX_RECEIPT_BYTES + 1)
-        if not 0 < len(payload) <= MAX_RECEIPT_BYTES:
-            raise ValueError("invalid receipt size")
-        data = json.loads(payload)
-        if not isinstance(data, dict):
-            raise ValueError("invalid receipt structure")
-        return data
+        return read_frame(file.read(HEADER_BYTES) + b"\n")
 
 
-def seal(root: Path, *, report: bool = True) -> None:
+def seal(root: Path, grant: AttemptGrant, *, report: bool = True) -> HandoffReceipt:
     client = read_receipt(root / "acquired/receipt.json", 10005)
     proxy = read_receipt(root / "claim/proxy.json", 10006)
-    agreed = {key: client[key] for key in ("video_id", "size", "sha256", "origin")}
-    expected_size = proxy["size"]
-    if (
-        agreed != proxy
-        or client["video_id"] != VIDEO_ID
-        or type(client["size"]) is not int
-        or type(expected_size) is not int
-        or not 0 < expected_size <= MAX_BYTES
-    ):
+    binding = grant.binding()
+    receipt = HandoffReceipt.verify(
+        {key: client[key] for key in binding.keys() | {"duration", "size", "sha256"}}
+        | {"origin": f"https://{client['origin']}"},
+        grant,
+    )
+    if type(proxy["size"]) is not int or proxy != binding | {
+        "origin": client["origin"],
+        "size": receipt.size,
+        "sha256": receipt.sha256,
+    }:
         raise ValueError("acquisition and egress receipts disagree")
     digest = hashlib.sha256()
     size = 0
@@ -60,19 +61,20 @@ def seal(root: Path, *, report: bool = True) -> None:
     ):
         while chunk := source.read(65536):
             size += len(chunk)
-            if size > expected_size or target.write(chunk) != len(chunk):
+            if size > receipt.size or target.write(chunk) != len(chunk):
                 raise ValueError("input exceeds pilot byte ceiling")
             digest.update(chunk)
-        if size != expected_size or digest.hexdigest() != proxy["sha256"]:
+        if size != receipt.size or digest.hexdigest() != receipt.sha256:
             raise ValueError("file integrity check failed")
         os.fchown(target.fileno(), 10005, 10005)
         os.fchmod(target.fileno(), 0o400)
-    with (root / "admitted/receipt.json").open("x") as receipt:
-        json.dump(client, receipt)
-        os.fchown(receipt.fileno(), 10005, 10005)
-        os.fchmod(receipt.fileno(), 0o400)
+    with (root / "admitted/receipt.json").open("x") as output:
+        json.dump(client, output)
+        os.fchown(output.fileno(), 10005, 10005)
+        os.fchmod(output.fileno(), 0o400)
     if report:
         print(f"Admitted {size} verified bytes from the expected YouTube video.")
+    return receipt
 
 
 def publish(source: BinaryIO, result: Path, uid: int, gid: int) -> None:
@@ -96,51 +98,57 @@ def publish(source: BinaryIO, result: Path, uid: int, gid: int) -> None:
         os.close(directory)
 
 
-def handoff(
-    root: Path, acquisition_id: str, conversion_token: str, boundary_id: str, output: BinaryIO
-) -> None:
-    for identity in (acquisition_id, conversion_token, boundary_id):
-        if str(UUID(identity)) != identity:
-            raise ValueError("invalid pilot handoff identity")
-    seal(root, report=False)
-    receipt = read_receipt(root / "admitted/receipt.json", 10005)
-    header = {
-        "acquisition_id": acquisition_id,
-        "conversion_token": conversion_token,
-        "boundary_id": boundary_id,
-        "video_id": receipt["video_id"],
-        "origin": f"https://{receipt['origin']}",
-        "duration": receipt["duration"],
-        "size": receipt["size"],
-        "sha256": receipt["sha256"],
-    }
+def handoff(root: Path, grant: AttemptGrant, output: BinaryIO) -> None:
+    receipt = seal(root, grant, report=False)
     with open_regular(root / "admitted/source.webm", 10005) as source:
-        output.write(json.dumps(header, allow_nan=False).encode("ascii") + b"\n")
+        output.write(
+            frame(
+                grant.binding()
+                | {
+                    "origin": receipt.origin,
+                    "duration": receipt.duration,
+                    "size": receipt.size,
+                    "sha256": receipt.sha256,
+                }
+            )
+        )
         shutil.copyfileobj(source, output, 65536)
         output.flush()
 
 
-if __name__ == "__main__":
+def launch_scope(source: BinaryIO, *, legacy: bool) -> AttemptGrant:
+    grant = AttemptGrant.decode(source.read(HEADER_BYTES + 1))
+    if grant.processing_profile is not None or (legacy and grant.video_id != VIDEO_ID):
+        raise ValueError("unapproved guest launcher scope")
+    return grant
+
+
+def main() -> None:
     os.umask(0o077)
-    if len(sys.argv) == 2:
-        try:
-            seal(Path(sys.argv[1]))
-        except KeyError, TypeError, ValueError, OSError:
-            raise SystemExit("pilot input integrity check failed") from None
-    elif len(sys.argv) == 6 and sys.argv[1] == "handoff":
-        _, _, root, acquisition, attempt, boundary = sys.argv
-        try:
-            handoff(Path(root), acquisition, attempt, boundary, sys.stdout.buffer)
-        except KeyError, TypeError, ValueError, OSError:
-            raise SystemExit("pilot source handoff failed") from None
-    elif len(sys.argv) == 6 and sys.argv[1] == "publish":
-        _, _, root, result, uid, gid = sys.argv
-        try:
+    match sys.argv[1:]:
+        case ["prepare-handoff"]:
+            sys.stdout.buffer.write(launch_scope(sys.stdin.buffer, legacy=False).encode())
+        case ["prepare-legacy", grant_file]:
+            with Path(grant_file).open("rb") as source:
+                sys.stdout.buffer.write(launch_scope(source, legacy=True).encode())
+        case [("seal" | "handoff") as operation, directory, grant_file]:
+            with Path(grant_file).open("rb") as source:
+                grant = launch_scope(source, legacy=operation == "seal")
+            if operation == "handoff":
+                handoff(Path(directory), grant, sys.stdout.buffer)
+            else:
+                seal(Path(directory), grant)
+        case ["publish", root, result, uid, gid]:
             with open_regular(Path(root) / "output" / OUTPUT_NAME, 10005) as source:
                 publish(source, Path(result), int(uid), int(gid))
-        except FileExistsError:
-            raise SystemExit("pilot result already exists") from None
-        except ValueError, OSError:
-            raise SystemExit("pilot result publication failed") from None
-    else:
-        raise SystemExit("invalid pilot handoff arguments")
+        case _:
+            raise SystemExit("invalid pilot handoff arguments")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except FileExistsError:
+        raise SystemExit("pilot destination already exists") from None
+    except ValueError, TypeError, KeyError, OSError, RecursionError:
+        raise SystemExit("pilot seal or scope rejected") from None

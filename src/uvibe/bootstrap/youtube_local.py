@@ -4,7 +4,6 @@ import asyncio
 import fcntl
 import hashlib
 import logging
-import re
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -44,6 +43,8 @@ from uvibe.features.media_sources.pilot_attempt import (
     RECEIPT_SECONDS,
     SOCKET,
     AttemptGrant,
+    HandoffReceipt,
+    HandoffRejected,
     Outcome,
     read_frame,
 )
@@ -117,7 +118,11 @@ class LocalGuest:
     async def download(
         self, grant: PilotNetworkGrant, conversion_token: UUID, boundary_id: UUID, *, job_id: UUID
     ) -> AsyncIterator[GuestReceipt]:
-        if grant.destination_hosts != (SYNTHETIC_PILOT_HOST,) or grant.review_id != self.review_id:
+        if (
+            grant.destination_hosts != (SYNTHETIC_PILOT_HOST,)
+            or grant.review_id != self.review_id
+            or not self.limits.compatible(grant)
+        ):
             raise AcquisitionRejected("unapproved local producer scope")
         request = AttemptGrant(
             str(grant.acquisition_id),
@@ -128,39 +133,38 @@ class LocalGuest:
             str(boundary_id),
             grant.video.video_id,
             grant.destination_hosts,
-            grant.max_bytes,
+            self.limits.input_bytes,
             self.limits.media_seconds,
+            grant.processing_profile,
         )
         try:
             async with self.connection(request.encode()) as reader:
-                receipt = read_frame(await reader.readline())
-                if receipt.get("boundary_id") != str(boundary_id):
+                fields = read_frame(await reader.readline())
+                if fields.get("boundary_id") != str(boundary_id):
                     raise AcquisitionRejected("producer receipt identity mismatch")
-                outcome = Outcome(receipt["outcome"])
+                outcome = Outcome(fields.pop("outcome"))
                 if outcome != Outcome.OK:
                     raise GuestStopped(outcome)
-                size, duration = receipt["size"], receipt["duration"]
-                digest, origin = receipt["sha256"], receipt["origin"]
-                if (
-                    type(size) is not int
-                    or not 0 < size <= grant.max_bytes
-                    or type(duration) not in (int, float)
-                    or not 0 < duration <= self.limits.media_seconds
-                    or not isinstance(digest, str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", digest)
-                    or not isinstance(origin, str)
-                    or not grant.permits_origin(origin)
-                ):
-                    raise AcquisitionRejected("invalid producer receipt")
-                payload = await reader.readexactly(size)
-                if hashlib.sha256(payload).hexdigest() != digest:
-                    raise AcquisitionRejected("producer digest mismatch")
+                receipt = HandoffReceipt.verify(fields, request)
+                payload = await reader.readexactly(receipt.size)
+                if hashlib.sha256(payload).hexdigest() != receipt.sha256:
+                    raise GuestStopped(Outcome.FAILED)
+        except HandoffRejected as exc:
+            raise GuestStopped(exc.outcome) from None
         except AcquisitionRejected:
             raise
         except ValueError, KeyError, TypeError, asyncio.IncompleteReadError, RecursionError:
             raise AcquisitionRejected("invalid producer response") from None
         with BytesIO(payload) as source:
-            yield GuestReceipt(boundary_id, grant.video, origin, duration, size, digest, source)
+            yield GuestReceipt(
+                boundary_id,
+                grant.video,
+                receipt.origin,
+                receipt.duration,
+                receipt.size,
+                receipt.sha256,
+                source,
+            )
 
 
 @dataclass

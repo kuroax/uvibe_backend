@@ -110,12 +110,13 @@ async def supervise_command(
     stdout_limit: int = RETAINED_BYTES,
     drop_identity: bool = True,
     environment: dict[str, str] | None = None,
+    stdin_fd: int = asyncio.subprocess.DEVNULL,
 ) -> ProcessResult:
     start = asyncio.get_running_loop().time()
     launcher = asyncio.create_task(
         asyncio.create_subprocess_exec(
             *command,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=stdin_fd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env={"LANG": "C.UTF-8"} if environment is None else environment,

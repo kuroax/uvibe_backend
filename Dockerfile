@@ -76,6 +76,7 @@ RUN --mount=type=bind,from=fixture-dns,source=/coredns,target=/coredns \
     install -m 0555 /coredns /usr/local/bin/uvibe-coredns
 COPY --from=test-build /app/.venv /app/.venv
 COPY tests/ ./tests/
+COPY docker/youtube_pilot/seal.py ./docker/youtube_pilot/
 USER 10001:10001
 CMD ["/app/.venv/bin/python", "-m", "uvibe.bootstrap.worker"]
 
@@ -110,6 +111,7 @@ FROM runtime-base AS youtube-pilot-acquisition
 COPY --from=pilot-deno /usr/bin/deno /usr/local/bin/deno
 COPY --from=youtube-pilot-build /app/.venv/lib/python3.14/site-packages/ /app/pilot-libs/
 COPY src/uvibe/features/media_sources/ /app/src/uvibe/features/media_sources/
+COPY src/uvibe/pilot_media.py /app/src/uvibe/
 COPY docker/youtube_pilot/acquire.py docker/youtube_pilot/policy.py docker/youtube_pilot/probe.py docker/youtube_pilot/session.py /app/pilot/
 ENV PYTHONPATH=/app/src:/app/pilot-libs YTDLP_NO_PLUGINS=1 HOME=/scratch DENO_DIR=/scratch/deno
 USER 10005:10005
@@ -139,6 +141,7 @@ COPY --from=youtube-controlled-fixtures /fixtures /opt/uvibe/youtube
 FROM mitmproxy/mitmproxy:12.3.1@sha256:2711066c855659b5af8b1dbb84494ed3eff69b42ece439c60b4fe09a2db829d4 AS youtube-pilot-egress
 COPY --from=fetch-build /app/.venv/lib/python3.14/site-packages/dns/ /app/pilot-libs/dns/
 COPY src/uvibe/features/media_sources/ /app/src/uvibe/features/media_sources/
+COPY src/uvibe/pilot_media.py /app/src/uvibe/
 COPY docker/youtube_pilot/egress.py docker/youtube_pilot/policy.py /app/pilot/
 ENV PYTHONPATH=/app/pilot:/app/src:/app/pilot-libs PYTHONDONTWRITEBYTECODE=1
 USER 10006:10006

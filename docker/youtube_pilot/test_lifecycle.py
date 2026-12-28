@@ -129,6 +129,8 @@ handoff=1
 proxy_id=stub-proxy
 root=/private-attempt
 pilot_scripts=/pilot-launcher
+pilot_pythonpath=/pilot-src
+grant_file=$root/grant.json
 exec 3>&1 1>&2
 docker() {
     test "$1" = inspect
@@ -141,16 +143,16 @@ exit_container() {
 sudo() {
     case "$1" in
         cat) printf 'provider receipt\n' ;;
-        python3)
-            test "$1 $2 $3" = 'python3 /pilot-launcher/seal.py handoff'
-            test "$4 $5 $6 $7" = '/private-attempt acq claim boundary'
+        env)
+            test "$2 $3 $4 $5" = 'PYTHONPATH=/pilot-src python3 /pilot-launcher/seal.py handoff'
+            test "$6 $7" = '/private-attempt /private-attempt/grant.json'
             printf 'source frame\n' ;;
         *) exit 99 ;;
     esac
 }
 """
     result = subprocess.run(  # noqa: S603 - Fixed shell and local launcher with stubbed commands.
-        ["/bin/sh", "-c", stubs + stage + "exit 99", "pilot-test", "acq", "claim", "boundary"],
+        ["/bin/sh", "-c", stubs + stage + "exit 99"],
         capture_output=True,
         text=True,
         check=False,

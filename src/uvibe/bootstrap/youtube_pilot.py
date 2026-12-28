@@ -1,7 +1,6 @@
 """Explicit pilot composition. Standard API and Worker startup never import it."""
 
 import asyncio
-import json
 import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager
@@ -26,18 +25,20 @@ from uvibe.features.conversions.media import MAX_MEDIA_SECONDS
 from uvibe.features.media_sources import SealedInput
 from uvibe.features.media_sources.acquisition import AcquisitionRejected
 from uvibe.features.media_sources.coordinator import InvalidQuarantineInput, Receipt
-from uvibe.features.media_sources.pilot_attempt import Outcome
+from uvibe.features.media_sources.pilot_attempt import (
+    HEADER_BYTES,
+    AttemptGrant,
+    HandoffReceipt,
+    HandoffRejected,
+    Outcome,
+    read_frame,
+)
 from uvibe.features.media_sources.scoped import Principal
 from uvibe.features.media_sources.youtube import YouTubeVideo
 from uvibe.features.media_sources.youtube_pilot import PilotNetworkGrant
 from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
 from uvibe.infrastructure.database.connections import translate_database_error
-from uvibe.infrastructure.multimedia.protocol import (
-    MAX_INPUT_BYTES,
-    ProtocolError,
-    reject_constant,
-    unique_fields,
-)
+from uvibe.infrastructure.multimedia.protocol import MAX_INPUT_BYTES
 from uvibe.infrastructure.processes import supervise_command
 from uvibe.infrastructure.quarantine import LocalInputs, LocalQuarantine
 from uvibe.pilot_media import PilotProcessingProfile
@@ -122,7 +123,9 @@ class ApprovedGuest(Protocol):
         ...
 
 
-_HANDOFF_HEADER_BYTES = 4096
+class GuestExitUnconfirmed(AcquisitionRejected):
+    def __init__(self) -> None:
+        super().__init__(Outcome.EXIT_UNCONFIRMED.value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,12 +149,20 @@ class SubprocessGuest:
 
     @classmethod
     def standalone(
-        cls, review_id: UUID, command: tuple[str, ...], scratch: Path
+        cls,
+        review_id: UUID,
+        command: tuple[str, ...],
+        scratch: Path,
+        *,
+        input_bytes: int,
+        download_seconds: int,
     ) -> SubprocessGuest:
-        """Bind the existing guest launcher's fixed ceilings to the controller configuration."""
+        """Use the durable handoff budget for the reviewed standalone controller."""
         return cls(
             review_id,
-            PilotLimits("webm", "opus", 32 * 1024**2, 32 * 1024**2, 1800, 100),
+            PilotLimits(
+                "webm", "opus", input_bytes, MAX_ARTIFACT_BYTES, MAX_MEDIA_SECONDS, download_seconds
+            ),
             command,
             scratch,
         )
@@ -163,79 +174,64 @@ class SubprocessGuest:
         if self.review_id != grant.review_id or not self.limits.compatible(grant):
             raise AcquisitionRejected("pilot_controller_scope_denied")
 
+        try:
+            scope = AttemptGrant(
+                str(grant.acquisition_id),
+                str(grant.principal_id),
+                str(grant.review_id),
+                str(job_id),
+                str(conversion_token),
+                str(boundary_id),
+                grant.video.video_id,
+                grant.destination_hosts,
+                self.limits.input_bytes,
+                self.limits.media_seconds,
+                grant.processing_profile,
+            )
+        except ValueError:
+            raise AcquisitionRejected("pilot_controller_scope_denied") from None
+
         async def running() -> bool:
             # The owning Worker cancels this task when its durable claim is lost.
             return True
 
-        result = await supervise_command(
-            (
-                *self.command,
-                "--handoff",
-                str(grant.acquisition_id),
-                str(conversion_token),
-                str(boundary_id),
-            ),
-            (),
-            running,
-            self.limits.download_seconds,
-            stdout_limit=_HANDOFF_HEADER_BYTES + 1 + self.limits.input_bytes,
-            drop_identity=False,
-        )
-        if result.reason != "exit" or result.returncode or result.forced or result.stdout_truncated:
-            raise AcquisitionRejected("pilot_controller_exit_unconfirmed")
-
-        header, separator, payload = result.stdout.partition(b"\n")
-        if not separator or not 0 < len(header) <= _HANDOFF_HEADER_BYTES:
-            raise AcquisitionRejected("pilot_handoff_invalid")
-        try:
-            attestation = json.loads(
-                header.decode("ascii"),
-                object_pairs_hook=unique_fields,
-                parse_constant=reject_constant,
+        with TemporaryFile(mode="w+b", dir=self.scratch) as request:
+            request.write(scope.encode())
+            request.seek(0)
+            result = await supervise_command(
+                (*self.command, "--handoff"),
+                (),
+                running,
+                self.limits.download_seconds,
+                stdout_limit=HEADER_BYTES + scope.max_bytes,
+                drop_identity=False,
+                stdin_fd=request.fileno(),
             )
-        except ValueError, RecursionError, ProtocolError:
-            raise AcquisitionRejected("pilot_handoff_invalid") from None
-        if not isinstance(attestation, dict) or set(attestation) != {
-            "acquisition_id",
-            "conversion_token",
-            "boundary_id",
-            "video_id",
-            "origin",
-            "duration",
-            "size",
-            "sha256",
-        }:
-            raise AcquisitionRejected("pilot_handoff_invalid")
-        if (
-            attestation["acquisition_id"],
-            attestation["conversion_token"],
-            attestation["boundary_id"],
-            attestation["video_id"],
-        ) != (
-            str(grant.acquisition_id),
-            str(conversion_token),
-            str(boundary_id),
-            grant.video.video_id,
-        ):
-            raise AcquisitionRejected("pilot_handoff_identity_mismatch")
-        size, digest = attestation["size"], attestation["sha256"]
-        duration, origin = attestation["duration"], attestation["origin"]
-        if (
-            type(size) is not int
-            or not 0 < size == len(payload) <= self.limits.input_bytes
-            or not isinstance(digest, str)
-            or not re.fullmatch(r"[0-9a-f]{64}", digest)
-            or type(duration) not in (int, float)
-            or not 0 < duration <= self.limits.media_seconds
-            or not isinstance(origin, str)
-            or not grant.permits_origin(origin)
-        ):
-            raise AcquisitionRejected("pilot_handoff_invalid")
+        if result.reason != "exit" or result.returncode or result.forced or result.stdout_truncated:
+            raise GuestExitUnconfirmed
+
+        header, newline, payload = result.stdout.partition(b"\n")
+        try:
+            receipt = HandoffReceipt.verify(read_frame(header + newline), scope)
+        except HandoffRejected as exc:
+            raise GuestStopped(exc.outcome) from None
+        except ValueError, RecursionError:
+            raise GuestStopped(Outcome.FAILED) from None
+        if len(payload) != receipt.size:
+            raise GuestStopped(Outcome.FAILED)
         with TemporaryFile(mode="w+b", dir=self.scratch) as source:
-            if source.write(payload) != size:
+            if source.write(payload) != receipt.size:
                 raise OSError("incomplete pilot scratch write")
             source.seek(0)
-            yield GuestReceipt(boundary_id, grant.video, origin, duration, size, digest, source)
+            yield GuestReceipt(
+                boundary_id,
+                grant.video,
+                receipt.origin,
+                receipt.duration,
+                receipt.size,
+                receipt.sha256,
+                source,
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,6 +425,9 @@ class YouTubePilot:
         token: UUID,
         boundary_id: UUID,
     ) -> Receipt | Outcome:
+        if not await self.ledger.active(grant.acquisition_id, token, pilot=True):
+            return Outcome.STOPPED
+
         async def chunks(stream: BinaryIO) -> AsyncIterator[bytes]:
             while await self.ledger.active(grant.acquisition_id, token, pilot=True):
                 chunk = stream.read(8192)
@@ -465,5 +464,7 @@ class YouTubePilot:
             if await self.ledger.confirm_fetch_exit(boundary_id):
                 return exc.outcome
             return Outcome.FAILED
+        except GuestExitUnconfirmed:
+            return Outcome.EXIT_UNCONFIRMED
         except AcquisitionRejected, InvalidQuarantineInput, OSError, TimeoutError:
             return Outcome.FAILED

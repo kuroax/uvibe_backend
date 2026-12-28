@@ -165,6 +165,8 @@ def main() -> None:
     try:
         with Path(os.environ["UVIBE_PILOT_GRANT_FILE"]).open("rb") as file:
             grant = AttemptGrant.decode(file.read(HEADER_BYTES + 1))
+        if grant.processing_profile is not None:
+            raise Rejected(Outcome.DENIED)
         proxy = os.environ["UVIBE_PILOT_PROXY"]
         if not proxy:
             raise ValueError("missing policy proxy")
@@ -173,7 +175,7 @@ def main() -> None:
             json.dump(
                 {
                     **result,
-                    "video_id": grant.video_id,
+                    **grant.binding(),
                     "origin": urlsplit(str(result["origin"])).netloc,
                     "mechanism": "yt-dlp",
                     "provenance": "external_candidate",

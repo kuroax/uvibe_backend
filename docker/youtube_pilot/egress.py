@@ -297,7 +297,7 @@ class Proxy:
                     with CLAIM.open("x") as claim:
                         json.dump(
                             {
-                                "video_id": self.policy.grant.video_id,
+                                **self.policy.grant.binding(),
                                 "origin": resource.host,
                                 "size": self.bytes,
                                 "sha256": self.digest.hexdigest(),
@@ -354,7 +354,9 @@ def load_proxy() -> list[Proxy | MissingGrant]:
     if grant_path:
         try:
             with Path(grant_path).open("rb") as source:
-                return [Proxy(AttemptGrant.decode(source.read(HEADER_BYTES + 1)))]
+                grant = AttemptGrant.decode(source.read(HEADER_BYTES + 1))
+            if grant.processing_profile is None:
+                return [Proxy(grant)]
         except OSError, ValueError, TypeError, RecursionError:
             pass
     return [MissingGrant()]

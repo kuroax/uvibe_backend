@@ -285,6 +285,8 @@ class PostgresAcquisitions:
                     WHERE id = %s AND principal_id = %s AND state = 'granted' AND {_AUTHORIZED}
                       AND (export_mechanism IS NOT NULL) = %s AND max_bytes = %s
                       AND (network_review_id IS NOT NULL) = %s
+                      AND (network_review_id IS NULL OR
+                           (network_review_id = %s AND source_id = %s))
                       AND processing_profile IS NOT DISTINCT FROM %s
                       AND {attempt_authorized}
                       AND NOT EXISTS (SELECT 1 FROM uvibe.acquisitions WHERE fetch_boundary_id = %s)
@@ -300,6 +302,8 @@ class PostgresAcquisitions:
                     local,
                     max_bytes,
                     pilot,
+                    grant.review_id if isinstance(grant, PilotNetworkGrant) else None,
+                    grant.video.video_id if isinstance(grant, PilotNetworkGrant) else None,
                     profile.value if profile is not None else None,
                     conversion_token,
                     fetch_boundary_id,
@@ -328,6 +332,8 @@ class PostgresAcquisitions:
                       AND state = 'pending' AND {_AUTHORIZED}
                       AND (export_mechanism IS NOT NULL) = %s
                       AND (network_review_id IS NOT NULL) = %s AND {attempt_authorized}
+                      AND (network_review_id IS NULL OR
+                           (network_review_id = %s AND source_id = %s AND max_bytes = %s))
                       AND processing_profile IS NOT DISTINCT FROM %s
                       AND conversion_token IS NOT DISTINCT FROM %s::uuid
                       AND fetch_boundary_id IS NOT DISTINCT FROM %s::uuid
@@ -341,6 +347,9 @@ class PostgresAcquisitions:
                     boundary_id,
                     isinstance(grant, ImportGrant),
                     pilot,
+                    grant.review_id if isinstance(grant, PilotNetworkGrant) else None,
+                    grant.video.video_id if isinstance(grant, PilotNetworkGrant) else None,
+                    grant.max_bytes if isinstance(grant, PilotNetworkGrant) else None,
                     profile.value if profile is not None else None,
                     conversion_token,
                     fetch_boundary_id,
@@ -420,6 +429,7 @@ class PostgresAcquisitions:
                       AND processing_profile IS NOT DISTINCT FROM %s
                       AND (network_review_id IS NULL OR (
                           network_review_id = %s AND fetch_exited_at IS NOT NULL
+                          AND source_id = %s AND max_bytes = %s
                           AND {attempt_authorized}
                       ))
                       AND ((export_mechanism IS NOT NULL AND source_id = %s AND review_id = %s
@@ -441,6 +451,8 @@ class PostgresAcquisitions:
                     pilot,
                     profile.value if profile is not None else None,
                     grant.review_id if isinstance(grant, PilotNetworkGrant) else None,
+                    grant.video.video_id if isinstance(grant, PilotNetworkGrant) else None,
+                    grant.max_bytes if isinstance(grant, PilotNetworkGrant) else None,
                     grant.video.video_id if isinstance(grant, ImportGrant) else None,
                     grant.evidence.review_id if isinstance(grant, ImportGrant) else None,
                     size,
