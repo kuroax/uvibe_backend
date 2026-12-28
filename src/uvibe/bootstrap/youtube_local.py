@@ -69,6 +69,7 @@ class LocalSettings(Settings):
     youtube_principal: UUID | None = None
     youtube_grants: dict[str, UUID] = Field(default_factory=dict)
     youtube_controlled: bool = False
+    youtube_acquisition_only: bool = False
 
     @model_validator(mode="after")
     def validate_youtube(self) -> LocalSettings:
@@ -147,7 +148,7 @@ class LocalGuest:
                     raise GuestStopped(outcome)
                 receipt = HandoffReceipt.verify(fields, request)
                 payload = await reader.readexactly(receipt.size)
-                if hashlib.sha256(payload).hexdigest() != receipt.sha256:
+                if await reader.read(1) or hashlib.sha256(payload).hexdigest() != receipt.sha256:
                     raise GuestStopped(Outcome.FAILED)
         except HandoffRejected as exc:
             raise GuestStopped(exc.outcome) from None
@@ -192,7 +193,8 @@ class LocalPilot:
     def authorize_controlled_execution(self, sealed: SealedInput, operation: Operation) -> bool:
         # This composition uses the network-denied producer with synthetic media only.
         return (
-            self.settings.youtube_controlled
+            not self.settings.youtube_acquisition_only
+            and self.settings.youtube_controlled
             and sealed.acquisition_id == self.settings.youtube_grants.get(sealed.source_id)
             and sealed.principal_id == self.settings.youtube_principal
             and sealed.final_origin == f"https://{SYNTHETIC_PILOT_HOST}"

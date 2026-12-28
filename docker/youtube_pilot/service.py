@@ -19,6 +19,8 @@ from uvibe.features.media_sources.pilot_attempt import (
     SOCKET,
     SOURCE_NAME,
     AttemptGrant,
+    HandoffReceipt,
+    HandoffRejected,
     Outcome,
     frame,
     read_frame,
@@ -74,10 +76,15 @@ async def run_attempt(
             if result.returncode or result.forced or result.stdout_truncated:
                 return {"outcome": Outcome.FAILED}, b""
 
-            receipt = read_frame(result.stdout)
-            status = Outcome(receipt["outcome"])
+            fields = read_frame(result.stdout)
+            status = Outcome(fields.pop("outcome"))
             if status != Outcome.OK:
-                return {"outcome": status}, b""
+                # Only the supervisor can attest that this child actually exited.
+                return {"outcome": status if not fields else Outcome.FAILED}, b""
+            try:
+                receipt = HandoffReceipt.verify(fields, grant)
+            except HandoffRejected as exc:
+                return {"outcome": exc.outcome}, b""
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             with os.fdopen(os.open(workspace / SOURCE_NAME, flags), "rb") as source:
                 info = os.fstat(source.fileno())
@@ -85,30 +92,16 @@ async def run_attempt(
                     not stat.S_ISREG(info.st_mode)
                     or info.st_nlink != 1
                     or info.st_uid != CHILD_UID
-                    or not 0 < info.st_size <= grant.max_bytes
+                    or info.st_size != receipt.size
                 ):
                     return {"outcome": Outcome.RESOURCE}, b""
                 payload = source.read(grant.max_bytes + 1)
-            digest = hashlib.sha256(payload).hexdigest()
-            origin = f"https://{grant.hosts[0]}"
-            duration = receipt.get("duration")
             if (
-                len(payload) != info.st_size
-                or receipt.get("size") != len(payload)
-                or receipt.get("sha256") != digest
-                or receipt.get("origin") != origin
-                or type(duration) not in (int, float)
-                or not 0 < duration <= grant.max_seconds
+                len(payload) != receipt.size
+                or hashlib.sha256(payload).hexdigest() != receipt.sha256
             ):
                 return {"outcome": Outcome.FAILED}, b""
-            return {
-                "outcome": Outcome.OK,
-                **grant.binding(),
-                "origin": origin,
-                "duration": duration,
-                "size": len(payload),
-                "sha256": digest,
-            }, payload
+            return {"outcome": Outcome.OK, **fields}, payload
     finally:
         disconnected.cancel()
         with suppress(asyncio.CancelledError):
@@ -124,6 +117,7 @@ async def serve() -> None:
             async with active:
                 async with asyncio.timeout(1):
                     request = await reader.readline()
+                response: dict[str, object]
                 if request == b"barrier\n":
                     response, payload = {"outcome": Outcome.OK}, b""
                 else:

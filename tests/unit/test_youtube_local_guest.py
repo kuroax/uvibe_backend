@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -13,12 +14,10 @@ from uvibe.features.media_sources.youtube import YouTubeVideo
 from uvibe.features.media_sources.youtube_pilot import SYNTHETIC_PILOT_HOST, PilotNetworkGrant
 
 
-@pytest.mark.parametrize("outcome", [Outcome.DENIED, Outcome.IDENTITY, Outcome.DEADLINE])
-def test_producer_failure_retains_its_confirmed_exit_status(
-    monkeypatch: pytest.MonkeyPatch, outcome: Outcome
-) -> None:
+@pytest.fixture
+def grant() -> PilotNetworkGrant:
     now = datetime.now(UTC)
-    grant = PilotNetworkGrant(
+    return PilotNetworkGrant(
         uuid4(),
         uuid4(),
         YouTubeVideo("ControlledA"),
@@ -30,6 +29,11 @@ def test_producer_failure_retains_its_confirmed_exit_status(
         PROFILE,
     )
 
+
+@pytest.mark.parametrize("outcome", [Outcome.DENIED, Outcome.IDENTITY, Outcome.DEADLINE])
+def test_producer_failure_retains_its_confirmed_exit_status(
+    monkeypatch: pytest.MonkeyPatch, grant: PilotNetworkGrant, outcome: Outcome
+) -> None:
     @asynccontextmanager
     async def connection(self: LocalGuest, request: bytes) -> AsyncIterator[asyncio.StreamReader]:
         reader = asyncio.StreamReader()
@@ -50,3 +54,45 @@ def test_producer_failure_retains_its_confirmed_exit_status(
         assert exc.value.outcome == outcome
 
     asyncio.run(download())
+
+
+@pytest.mark.parametrize("tail", [b"", b"extra"])
+def test_local_guest_requires_a_complete_bounded_handoff(
+    monkeypatch: pytest.MonkeyPatch, grant: PilotNetworkGrant, tail: bytes
+) -> None:
+    payload = b"synthetic source bytes"
+
+    @asynccontextmanager
+    async def connection(self: LocalGuest, request: bytes) -> AsyncIterator[asyncio.StreamReader]:
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            frame(
+                {
+                    "outcome": Outcome.OK,
+                    **AttemptGrant.decode(request).binding(),
+                    "origin": f"https://{SYNTHETIC_PILOT_HOST}",
+                    "duration": 1,
+                    "size": len(payload),
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                }
+            )
+            + payload
+            + tail
+        )
+        reader.feed_eof()
+        yield reader
+
+    monkeypatch.setattr(LocalGuest, "connection", connection)
+
+    async def download() -> bytes:
+        async with LocalGuest(grant.review_id).download(
+            grant, uuid4(), uuid4(), job_id=uuid4()
+        ) as receipt:
+            return receipt.stream.read()
+
+    if tail:
+        with pytest.raises(GuestStopped) as exc:
+            asyncio.run(download())
+        assert exc.value.outcome == Outcome.FAILED
+    else:
+        assert asyncio.run(download()) == payload

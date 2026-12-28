@@ -96,6 +96,8 @@ Artifacts already committed when lifecycle support is installed keep their avail
 
 The Linux operator command `python -m uvibe.bootstrap.owned_import` registers an approved local handoff, streams the reviewed file into quarantine, and resolves or revokes the resulting reference. It requires the separately provisioned database role and private filesystem roots described in the operator procedure. The normal Compose services have no quarantine mount or ledger credentials. [Owner verification procedure](docs/security/youtube-acquisition.md#manual-owner-verification).
 
+The controlled local YouTube overlay uses `-f compose.yaml -f compose.youtube.yaml` and runs the producer as a Unix socket service. Set `UVIBE_YOUTUBE_ACQUISITION_ONLY=true` on that overlay to keep a verified input in quarantine and end the conversion with `unsupported_media` before media execution. Controlled admission still requires a reviewed synthetic grant. [Acquisition lifecycle](docs/architecture.md#scoped-acquisition-and-private-quarantine).
+
 ## Verify changes
 
 ```sh

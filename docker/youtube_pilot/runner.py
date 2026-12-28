@@ -32,7 +32,7 @@ def main() -> None:
     except Exception:
         response = {"outcome": Outcome.FAILED}
     else:
-        response = {"outcome": Outcome.OK, **result}
+        response = {"outcome": Outcome.OK, **grant.binding(), **result}
     sys.stdout.buffer.write(frame(response))
 
 

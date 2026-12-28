@@ -28,6 +28,7 @@ services:
   worker:
     environment:
       <<: *youtube
+      UVIBE_YOUTUBE_ACQUISITION_ONLY: ${UVIBE_YOUTUBE_ACQUISITION_ONLY:-false}
     command: [/app/.venv/bin/python, -m, uvibe.bootstrap.youtube_local, worker]
     volumes:
       - youtube-ipc:/run/uvibe-youtube:ro
@@ -53,6 +54,7 @@ services:
       context: .
       target: ${UVIBE_YOUTUBE_PRODUCER_TARGET:-youtube-local-producer}
     image: ${UVIBE_YOUTUBE_PRODUCER_IMAGE:-uvibe-youtube-producer:local}
+    command: [/usr/local/bin/python, /app/pilot/service.py]
     init: true
     restart: on-failure
     network_mode: none
