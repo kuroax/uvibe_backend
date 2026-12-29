@@ -104,14 +104,15 @@ With Docker, Compose, Buildx, Make, and `python3` available, supply the database
 
 `make stop` stops the `uvibe-youtube-live` project and preserves its volumes. Both commands use the same Compose configuration and image overrides. `make dev` reuses existing tags. After changing build inputs, select fresh tags through the image overrides or rebuild the configured tags.
 
-For an acquisition, use an approved individual, non-live video and one to four exact reviewed `googlevideo.com` CDN hosts. The live overlay enforces acquisition-only mode with limits of four seconds and 64 KiB of WebM/Opus audio. Use the reviewed principal UUID and set `UVIBE_YOUTUBE_GRANTS` to a JSON map from the approved case-sensitive video ID to its acquisition UUID before starting the stack. The `VIDEO_ID`, `REVIEW_UUID`, `REVIEWED_CDN_HOST`, and `APPROVED_URL` shell variables come from the same review. [Access and content review](docs/security/youtube-acquisition.md#provider-access-and-content-rights).
+For an acquisition, use an approved individual, non-live video and one to four exact reviewed `googlevideo.com` CDN hosts. The live overlay enforces acquisition-only mode with limits of four seconds and 64 KiB of WebM/Opus audio. Set `UVIBE_YOUTUBE_PRINCIPAL` to the reviewed principal UUID. `youtube-authorize` writes the grant to PostgreSQL and prints its acquisition UUID. Register immediately before submitting because the grant expires after ten minutes. Set `REVIEWED_CDN_HOSTS` to a shell array of the exact hosts, and take `VIDEO_ID`, `REVIEW_UUID`, and `APPROVED_URL` from the same review. [Access and content review](docs/security/youtube-acquisition.md#provider-access-and-content-rights).
 
 ```sh
 compose_live() {
   docker compose --project-name uvibe-youtube-live \
     -f compose.yaml -f compose.youtube.yaml -f compose.youtube-live.yaml --profile processing "$@"
 }
-compose_live run --rm --no-deps youtube-authorize "$VIDEO_ID" "$REVIEW_UUID" "$REVIEWED_CDN_HOST"
+compose_live run --rm --no-deps youtube-authorize \
+  "$VIDEO_ID" "$REVIEW_UUID" "${REVIEWED_CDN_HOSTS[@]}"
 curl --fail-with-body -i "http://127.0.0.1:${UVIBE_HTTP_PORT:-8000}/conversions" \
   -H 'Content-Type: application/json' \
   -H "Idempotency-Key: $REVIEW_UUID" \

@@ -250,13 +250,17 @@ class YouTubePilot:
         self, jobs: JobStore, acquisition_id: UUID, key: str, video: YouTubeVideo
     ) -> Job:
         grant = await self.ledger.pilot_grant(acquisition_id)
-        if (
-            grant is None
-            or not grant.authorizes(self.principal, video)
-            or not self._approved(grant)
-        ):
+        workload = self.authorized_workload(grant, video) if grant is not None else None
+        if workload is None:
             raise YouTubeUnavailable
-        return await jobs.submit(key, SealedMediaRequest(Operation.EXTRACT_MP3, acquisition_id))
+        return await jobs.submit(key, workload)
+
+    def authorized_workload(
+        self, grant: PilotNetworkGrant, video: YouTubeVideo
+    ) -> SealedMediaRequest | None:
+        if not grant.authorizes(self.principal, video) or not self._approved(grant):
+            return None
+        return SealedMediaRequest(Operation.EXTRACT_MP3, grant.acquisition_id)
 
     def _approved(self, grant: PilotNetworkGrant) -> bool:
         return (

@@ -9,11 +9,15 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from io import BytesIO
 from pathlib import Path
-from uuid import UUID
+from typing import Any
+from uuid import UUID, uuid4
 
 from fastapi import FastAPI
+from psycopg import AsyncConnection
+from psycopg.errors import InsufficientPrivilege
 from psycopg_pool import AsyncConnectionPool
 from pydantic import Field, model_validator
 from pydantic_settings import SettingsConfigDict
@@ -210,12 +214,34 @@ class LocalPilot:
 
     def configured(self, grant: PilotNetworkGrant) -> bool:
         return (
-            (self.settings.youtube_controlled or self.settings.youtube_live)
-            and self.settings.youtube_grants.get(grant.video.video_id) == grant.acquisition_id
-            and local_pilot_scope(grant.destination_hosts, live=self.settings.youtube_live)
-        )
+            self.settings.youtube_live
+            or (
+                self.settings.youtube_controlled
+                and self.settings.youtube_grants.get(grant.video.video_id) == grant.acquisition_id
+            )
+        ) and local_pilot_scope(grant.destination_hosts, live=self.settings.youtube_live)
 
-    async def submit(self, jobs: JobStore, key: str, video: YouTubeVideo) -> Job:
+    async def live_workload(
+        self, key: str, video: YouTubeVideo, conn: AsyncConnection[Any]
+    ) -> SealedMediaRequest:
+        principal = self.settings.youtube_principal
+        if principal is None:
+            raise YouTubeUnavailable
+        try:
+            grants = await self.ledger.live_pilot_grants(conn, Principal(principal), video, key)
+        except InsufficientPrivilege:
+            # The operator enables ledger access during the first registration.
+            raise YouTubeUnavailable from None
+        for grant in grants:
+            if self.configured(grant):
+                workload = self.pilot(grant).authorized_workload(grant, video)
+                if workload is not None:
+                    return workload
+        raise YouTubeUnavailable
+
+    async def submit(self, jobs: PostgresJobs, key: str, video: YouTubeVideo) -> Job:
+        if self.settings.youtube_live:
+            return await jobs.submit_resolved(key, partial(self.live_workload, key, video))
         acquisition_id = self.settings.youtube_grants.get(video.video_id)
         if acquisition_id is not None:
             async with translate_database_error():
@@ -316,9 +342,8 @@ async def local_processor(
 
 async def authorize(
     settings: LocalSettings, video: str, review: UUID, hosts: tuple[str, ...] = ()
-) -> None:
+) -> UUID:
     identity = YouTubeVideo(video)
-    acquisition = settings.youtube_grants[identity.video_id]
     if settings.youtube_controlled and not hosts:
         hosts = (SYNTHETIC_PILOT_HOST,)
     if (
@@ -329,7 +354,7 @@ async def authorize(
         raise ValueError("unapproved local YouTube grant scope")
     now = datetime.now(UTC)
     grant = PilotNetworkGrant(
-        acquisition,
+        uuid4() if settings.youtube_live else settings.youtube_grants[identity.video_id],
         settings.youtube_principal,
         identity,
         review,
@@ -344,6 +369,7 @@ async def authorize(
             await conn.execute("GRANT SELECT ON uvibe.acquisitions TO uvibe_api")
             await conn.execute("GRANT SELECT, UPDATE ON uvibe.acquisitions TO uvibe_worker")
         await PostgresAcquisitions(pool).register_pilot(grant)
+    return grant.acquisition_id
 
 
 def main() -> None:
@@ -352,7 +378,11 @@ def main() -> None:
         return
     settings = LocalSettings()
     if len(sys.argv) >= 4 and sys.argv[1] == "authorize":
-        asyncio.run(authorize(settings, sys.argv[2], UUID(sys.argv[3]), tuple(sys.argv[4:])))
+        acquisition = asyncio.run(
+            authorize(settings, sys.argv[2], UUID(sys.argv[3]), tuple(sys.argv[4:]))
+        )
+        if settings.youtube_live:
+            print(acquisition)
     elif sys.argv[1:] == ["worker"]:
         asyncio.run(worker.run(settings, processor_factory=local_processor))
     else:

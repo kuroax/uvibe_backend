@@ -1,7 +1,7 @@
 """PostgreSQL transactions for conversion jobs and their authorized attempts."""
 
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -283,40 +283,50 @@ class PostgresJobs:
     async def submit(self, key: str, workload: Workload) -> Job:
         async with self.transaction() as conn:
             await self.lock_admission(conn)
-            existing = await self.fetch_job(conn, key=key)
-            if existing is not None:
-                if as_workload(existing) != workload:
-                    raise IdempotencyConflict
-                return as_job(existing)
-            if isinstance(workload, SealedMediaRequest) and await one(
-                conn, "SELECT id FROM uvibe.jobs WHERE acquisition_id = %s", workload.acquisition_id
-            ):
+            return await self._submit(conn, key, workload)
+
+    async def submit_resolved(
+        self, key: str, resolve: Callable[[AsyncConnection[Any]], Awaitable[SealedMediaRequest]]
+    ) -> Job:
+        async with self.transaction() as conn:
+            await self.lock_admission(conn)
+            return await self._submit(conn, key, await resolve(conn))
+
+    async def _submit(self, conn: AsyncConnection[Any], key: str, workload: Workload) -> Job:
+        existing = await self.fetch_job(conn, key=key)
+        if existing is not None:
+            if as_workload(existing) != workload:
                 raise IdempotencyConflict
-            if not await self.has_capacity(conn):
-                raise CapacityExceeded
-            job_id = uuid4()
-            row = await one(
-                conn,
-                """INSERT INTO uvibe.jobs
-                    (id, idempotency_key, repetitions, operation, fixture, acquisition_id,
-                     youtube_video_id,
-                     state, generation,
-                     attempt_limit, next_check_at)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, 'queued', 1, %s, clock_timestamp())
-                   RETURNING *""",
-                job_id,
-                key,
-                workload if isinstance(workload, int) else None,
-                None if isinstance(workload, int) else workload.operation.value,
-                workload.fixture.value if isinstance(workload, MediaRequest) else None,
-                workload.acquisition_id if isinstance(workload, SealedMediaRequest) else None,
-                workload.video_id if isinstance(workload, YouTubeMediaRequest) else None,
-                self.max_attempts,
-            )
-            if row is None:
-                raise RuntimeError("conversion row missing")
-            await self.dispatch(conn, job_id, 1)
-            return as_job(row)
+            return as_job(existing)
+        if isinstance(workload, SealedMediaRequest) and await one(
+            conn, "SELECT id FROM uvibe.jobs WHERE acquisition_id = %s", workload.acquisition_id
+        ):
+            raise IdempotencyConflict
+        if not await self.has_capacity(conn):
+            raise CapacityExceeded
+        job_id = uuid4()
+        row = await one(
+            conn,
+            """INSERT INTO uvibe.jobs
+                (id, idempotency_key, repetitions, operation, fixture, acquisition_id,
+                 youtube_video_id,
+                 state, generation,
+                 attempt_limit, next_check_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, 'queued', 1, %s, clock_timestamp())
+               RETURNING *""",
+            job_id,
+            key,
+            workload if isinstance(workload, int) else None,
+            None if isinstance(workload, int) else workload.operation.value,
+            workload.fixture.value if isinstance(workload, MediaRequest) else None,
+            workload.acquisition_id if isinstance(workload, SealedMediaRequest) else None,
+            workload.video_id if isinstance(workload, YouTubeMediaRequest) else None,
+            self.max_attempts,
+        )
+        if row is None:
+            raise RuntimeError("conversion row missing")
+        await self.dispatch(conn, job_id, 1)
+        return as_job(row)
 
     async def fetch_job(
         self, conn: AsyncConnection[Any], *, job_id: UUID | None = None, key: str | None = None

@@ -4,6 +4,7 @@ name: uvibe-youtube-live
 x-live: &live
   UVIBE_YOUTUBE_LIVE: "true"
   UVIBE_YOUTUBE_ACQUISITION_ONLY: "true"
+  UVIBE_YOUTUBE_GRANTS: ""
 
 x-live-runtime: &live-runtime
   image: ${UVIBE_IMAGE:-uvibe-youtube-live-api:local}

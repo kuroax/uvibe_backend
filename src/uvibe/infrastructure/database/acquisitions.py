@@ -1,8 +1,10 @@
 """PostgreSQL acquisition ledger. All deadlines and transitions use the database clock."""
 
 from dataclasses import dataclass
+from typing import Any
 from uuid import UUID, uuid4
 
+from psycopg import AsyncConnection
 from psycopg.rows import class_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -36,6 +38,10 @@ _SEAL_COLUMNS = """
     expires_at, valid_until AS authorization_until, export_mechanism,
     COALESCE(review_id, network_review_id) AS review_id
 """
+_PILOT_COLUMNS = """
+    a.id, a.principal_id, a.source_id, a.network_review_id, a.destination_hosts,
+    a.max_bytes, a.valid_from, a.valid_until, a.processing_profile
+"""
 _AUTHORIZED = """
     revoked_at IS NULL AND valid_from <= clock_timestamp() AND valid_until > clock_timestamp()
 """
@@ -51,6 +57,20 @@ _LIVE_ATTEMPT = """
 """
 _PILOT_ACTIVE = f"EXISTS (SELECT 1 {_LIVE_ATTEMPT} AND t.token = acquisitions.conversion_token)"
 type Grant = AcquisitionGrant | ImportGrant | PilotNetworkGrant
+
+
+def _pilot_grant(row: tuple[Any, ...]) -> PilotNetworkGrant:
+    return PilotNetworkGrant(
+        row[0],
+        row[1],
+        YouTubeVideo(row[2]),
+        row[3],
+        tuple(row[4]),
+        row[5],
+        row[6],
+        row[7],
+        PilotProcessingProfile(row[8]) if row[8] is not None else None,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,26 +207,32 @@ class PostgresAcquisitions:
     async def pilot_grant(self, acquisition_id: UUID) -> PilotNetworkGrant | None:
         async with self.pool.connection() as conn:
             result = await conn.execute(
-                f"""SELECT principal_id, source_id, network_review_id, destination_hosts,
-                           max_bytes, valid_from, valid_until, processing_profile
-                    FROM uvibe.acquisitions WHERE id = %s AND network_review_id IS NOT NULL
+                f"""SELECT {_PILOT_COLUMNS} FROM uvibe.acquisitions a
+                    WHERE a.id = %s AND a.network_review_id IS NOT NULL
                       AND {_AUTHORIZED}""",  # noqa: S608
                 (acquisition_id,),
             )
             row = await result.fetchone()
-        if row is None:
-            return None
-        return PilotNetworkGrant(
-            acquisition_id,
-            row[0],
-            YouTubeVideo(row[1]),
-            row[2],
-            tuple(row[3]),
-            row[4],
-            row[5],
-            row[6],
-            PilotProcessingProfile(row[7]) if row[7] is not None else None,
+        return _pilot_grant(row) if row is not None else None
+
+    @staticmethod
+    async def live_pilot_grants(
+        conn: AsyncConnection[Any], principal: Principal, video: YouTubeVideo, key: str
+    ) -> list[PilotNetworkGrant]:
+        # Under the conversion admission lock, prefer the grant already bound to this key.
+        # Consider unused grants next and let job admission reject any other reuse.
+        result = await conn.execute(
+            f"""SELECT {_PILOT_COLUMNS} FROM uvibe.acquisitions a
+                LEFT JOIN uvibe.jobs j ON j.acquisition_id = a.id
+                WHERE a.principal_id = %s AND a.source_id = %s AND a.provider_id = 'youtube'
+                  AND a.network_review_id IS NOT NULL AND a.processing_profile = %s
+                  AND (a.state = 'granted' OR j.id IS NOT NULL) AND {_AUTHORIZED}
+                ORDER BY CASE WHEN j.idempotency_key = %s THEN 0
+                              WHEN j.id IS NULL THEN 1 ELSE 2 END,
+                         a.valid_until, a.id""",  # noqa: S608
+            (principal.id, video.video_id, PilotProcessingProfile.LOCAL_WEBM_4S.value, key),
         )
+        return [_pilot_grant(row) for row in await result.fetchall()]
 
     async def pilot_denial(self, acquisition_id: UUID, principal: Principal) -> str | None:
         async with self.pool.connection() as conn:

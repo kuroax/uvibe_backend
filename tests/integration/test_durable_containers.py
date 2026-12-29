@@ -1657,6 +1657,99 @@ def test_media_execution_faults(fault_project: Project, tmp_path: Path, fault: s
         project.compose(*files, "stop", "worker", EXECUTOR)
 
 
+def test_live_youtube_grant_admission(fault_project: Project) -> None:
+    project = fault_project
+    project.overlays = (
+        "-f",
+        "compose.yaml",
+        "-f",
+        "compose.youtube.yaml",
+        "-f",
+        "compose.youtube-live.yaml",
+    )
+    project.env.update(UVIBE_YOUTUBE_PRINCIPAL=str(uuid4()), UVIBE_YOUTUBE_CONTROLLED="false")
+    project.env.pop("UVIBE_YOUTUBE_GRANTS", None)
+    project.compose("up", "--no-build", "--pull", "never", "-d", "--wait", "api")
+    project.compose(
+        "exec",
+        "-T",
+        "api",
+        PYTHON,
+        "-c",
+        "import os; assert not os.getenv('UVIBE_YOUTUBE_GRANTS')",
+    )
+
+    # These identifiers only exercise admission. The disposable project runs no producer.
+    host = "rr1---sn-review-fixture.googlevideo.com"
+
+    def register(video: str, *options: str) -> UUID:
+        return UUID(
+            project.compose(
+                "run",
+                "--rm",
+                "--no-deps",
+                "--pull",
+                "never",
+                *options,
+                "youtube-authorize",
+                video,
+                str(uuid4()),
+                host,
+            )
+        )
+
+    def request(video: str, key: str) -> tuple[int, bytes]:
+        return project.http(
+            "/conversions",
+            method="POST",
+            key=key,
+            media={"operation": "extract-mp3", "url": f"https://youtu.be/{video}"},
+        )
+
+    video = "GrantLive01"
+    denied = (503, b'{"detail":"YouTube acquisition unavailable"}')
+    assert request(video, "reviewed") == denied
+    expired = register("ExpiredGr01")
+    revoked = register("RevokedGr01")
+    register("WrongPrin01", "-e", f"UVIBE_YOUTUBE_PRINCIPAL={uuid4()}")
+    project.sql(
+        f"""UPDATE uvibe.acquisitions SET valid_from = now() - interval '20 minutes',
+                valid_until = now() - interval '10 minutes' WHERE id = '{expired}';
+            UPDATE uvibe.acquisitions SET revoked_at = now() WHERE id = '{revoked}';"""
+    )
+    for ineligible in ("ExpiredGr01", "RevokedGr01", "WrongPrin01"):
+        assert request(ineligible, ineligible) == denied
+    assert project.sql("SELECT count(*) FROM uvibe.jobs;") == "0"
+    assert project.sql("SELECT count(*) FROM uvibe_queue.procrastinate_jobs;") == "0"
+
+    grant = register(video)
+    assert request(video.lower(), "wrong-case") == denied
+    job = project.submit(
+        "reviewed", {"operation": "extract-mp3", "url": f"https://www.youtube.com/watch?v={video}"}
+    )
+    status, body = request(video, "reviewed")
+    assert status == 202 and UUID(json.loads(body)["id"]) == job
+    assert request(video, "second-key")[0] == 409
+    assert project.sql("SELECT id, acquisition_id FROM uvibe.jobs;") == f"{job}|{grant}"
+    assert project.sql("SELECT count(*) FROM uvibe_queue.procrastinate_jobs;") == "1"
+
+    second_grant = register(video)
+    project.sql(
+        f"UPDATE uvibe.acquisitions SET valid_until = now() + interval '5 minutes' "
+        f"WHERE id = '{second_grant}';"
+    )
+    status, body = request(video, "reviewed")
+    assert status == 202 and UUID(json.loads(body)["id"]) == job
+    status, body = request(video, "second-key")
+    assert status == 202
+    second_job = UUID(json.loads(body)["id"])
+    assert project.sql(f"SELECT acquisition_id FROM uvibe.jobs WHERE id = '{second_job}';") == str(
+        second_grant
+    )
+    assert not project.identifier("worker")
+    assert not project.identifier("youtube-producer")
+
+
 def test_local_youtube_runtime(fault_project: Project) -> None:
     project = fault_project
     videos = (
