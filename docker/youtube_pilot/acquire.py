@@ -102,6 +102,11 @@ def acquire(
                 if err.outcome == Outcome.RESOURCE:
                     rejected = err.outcome
                 continue
+            if grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM:
+                # The extractor's first chunk can exceed the entire authorized resource.
+                downloader_options = dict(audio.get("downloader_options", {}))
+                downloader_options.pop("http_chunk_size", None)
+                audio = {**audio, "downloader_options": downloader_options}
             yield audio
             return
         raise Rejected(rejected)

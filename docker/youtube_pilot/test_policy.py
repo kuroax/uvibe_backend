@@ -1,9 +1,13 @@
 import json
 from dataclasses import replace
+from io import BytesIO
+from pathlib import Path
+from typing import Any
 from urllib.parse import urlencode
 from uuid import uuid4
 
 import pytest
+from acquire import acquire
 from policy import (
     MAX_FORMATS,
     WEB_HOST,
@@ -12,6 +16,8 @@ from policy import (
     PlayerResponseCode,
     PlayerResponseDenied,
 )
+from yt_dlp import YoutubeDL
+from yt_dlp.networking import Request, Response
 
 from uvibe.features.media_sources.pilot_attempt import AttemptGrant
 from uvibe.features.media_sources.youtube import YouTubeVideo
@@ -175,6 +181,79 @@ def test_discovery_binds_the_first_media_request_to_the_exact_signed_url(
     with pytest.raises(Denied):
         policy.authorize("GET", alternate, b"", "bytes=60-119")
     assert policy.authorize("GET", url, b"", "bytes=60-119") == resource
+
+
+def test_direct_player_first_get_uses_the_exact_resource_without_a_range(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    grant = discovery_grant(PilotProcessingProfile.YOUTUBE_WEBM)
+    policy = PilotPolicy(grant)
+    size = grant.max_bytes
+    url = address(clen=str(size), sig="signed")
+    oversized_url = address(clen=str(size + 1), sig="signed")
+    policy.observe_player(
+        player(
+            videoDetails={"videoId": VIDEO.video_id, "isLiveContent": False, "lengthSeconds": "1"},
+            streamingData={
+                "adaptiveFormats": [
+                    audio_format(signatureCipher=None, url=url, contentLength=str(size)),
+                    audio_format(
+                        signatureCipher=None, url=oversized_url, contentLength=str(size + 1)
+                    ),
+                ]
+            },
+        )
+    )
+    with pytest.raises(Denied):
+        policy.authorize("GET", oversized_url, b"")
+    with pytest.raises(Denied):
+        policy.authorize("GET", address(clen=str(size), n="changed", sig="signed"), b"")
+    with pytest.raises(Denied):
+        policy.authorize("GET", url, b"", f"bytes=0-{size}")
+
+    downloader_options = {"http_chunk_size": 10 << 20, "other_option": True}
+    audio = {
+        "url": url,
+        "format_id": "251",
+        "ext": "webm",
+        "vcodec": "none",
+        "acodec": "opus",
+        "filesize": size,
+        "downloader_options": downloader_options,
+    }
+    requests: list[Request] = []
+
+    def setup(downloader: YoutubeDL) -> None:
+        def extract_info(_url: str, *, download: bool, ie_key: str) -> dict[str, Any]:
+            info = downloader.process_ie_result(
+                {
+                    "id": VIDEO.video_id,
+                    "title": "Controlled video",
+                    "extractor_key": ie_key,
+                    "live_status": "not_live",
+                    "duration": 1,
+                    "formats": [audio],
+                },
+                download=download,
+            )
+            assert info["requested_downloads"][0]["downloader_options"] == {"other_option": True}
+            return info
+
+        def urlopen(request: Request) -> Response:
+            requests.append(request)
+            assert request.method == "GET" and request.url == url
+            assert "Range" not in request.headers
+            assert policy.authorize(request.method, request.url, request.data or b"") is not None
+            return Response(BytesIO(bytes(size)), request.url, {"Content-Length": str(size)})
+
+        monkeypatch.setattr(downloader, "extract_info", extract_info)
+        monkeypatch.setattr(downloader, "urlopen", urlopen)
+
+    result = acquire(grant, tmp_path, "", setup=setup)
+    assert len(requests) == 1
+    assert result["resource_sha256"] == discovered_resource(url)
+    assert result["size"] == size
+    assert downloader_options == {"http_chunk_size": 10 << 20, "other_option": True}
 
 
 def test_cdn_request_requires_matching_provider_resource_and_range() -> None:
