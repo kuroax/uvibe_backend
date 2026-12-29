@@ -8,6 +8,7 @@ from pathlib import Path
 from acquire import Rejected, acquire
 
 from uvibe.features.media_sources.pilot_attempt import AttemptGrant, Outcome, frame
+from uvibe.features.media_sources.youtube_pilot import local_pilot_scope
 from uvibe.infrastructure.confinement import restrict_socket_families
 
 
@@ -18,15 +19,19 @@ def main() -> None:
     os.environ.update(HOME=str(workspace), YTDLP_NO_PLUGINS="1")
     resource.setrlimit(resource.RLIMIT_CPU, (4, 4))
     resource.setrlimit(resource.RLIMIT_FSIZE, (grant.max_bytes, grant.max_bytes))
-    restrict_socket_families(extraction=True)
+    proxy = os.getenv("UVIBE_PILOT_PROXY", "")
+    restrict_socket_families(extraction=True, loopback_proxy=bool(proxy))
     try:
-        # The controlled image alone contains a provider driver. The production
-        # target has no network or provider transport in this composition.
-        if not Path("/app/pilot/controlled_provider.py").is_file():
+        if not local_pilot_scope(grant.hosts, live=bool(proxy)):
             raise Rejected(Outcome.DENIED)
-        from controlled_provider import setup  # type: ignore[import-not-found]
+        if proxy:
+            result = acquire(grant, workspace, proxy)
+        else:
+            if not Path("/app/pilot/controlled_provider.py").is_file():
+                raise Rejected(Outcome.DENIED)
+            from controlled_provider import setup  # type: ignore[import-not-found]
 
-        result = acquire(grant, workspace, "", setup=setup)
+            result = acquire(grant, workspace, "", setup=setup)
     except Rejected as exc:
         response: dict[str, object] = {"outcome": exc.outcome}
     except Exception:

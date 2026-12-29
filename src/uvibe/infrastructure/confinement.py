@@ -16,7 +16,7 @@ class _Argument(ctypes.Structure):
     ]
 
 
-def restrict_socket_families(*, extraction: bool = False) -> None:
+def restrict_socket_families(*, extraction: bool = False, loopback_proxy: bool = False) -> None:
     seccomp = ctypes.CDLL("libseccomp.so.2")
     seccomp.seccomp_init.argtypes = [ctypes.c_uint32]
     seccomp.seccomp_init.restype = ctypes.c_void_p
@@ -36,7 +36,9 @@ def restrict_socket_families(*, extraction: bool = False) -> None:
         raise RuntimeError("fetch seccomp initialization failed")
     try:
         deny = 0x00050000 | errno.EPERM  # SCMP_ACT_ERRNO
-        non_unix = _Argument(0, 1, socket.AF_UNIX, 0)  # SCMP_CMP_NE
+        # The live parser uses IPv4 in a loopback-only namespace.
+        family = socket.AF_INET if loopback_proxy else socket.AF_UNIX
+        disallowed = _Argument(0, 1, family, 0)  # SCMP_CMP_NE
         denied: tuple[bytes, ...] = (b"io_uring_setup",)
         if extraction:
             # The evaluation runs one synchronous parser inside the existing attempt.
@@ -49,7 +51,7 @@ def restrict_socket_families(*, extraction: bool = False) -> None:
             if (
                 syscall < 0
                 or seccomp.seccomp_rule_add_array(
-                    context, deny, syscall, count, ctypes.byref(non_unix)
+                    context, deny, syscall, count, ctypes.byref(disallowed)
                 )
                 != 0
             ):

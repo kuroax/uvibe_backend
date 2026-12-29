@@ -9,9 +9,12 @@ import signal
 import socket
 import stat
 import sys
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from proxy_channel import PROXY_HOST, STREAM, control, relay
 
 from uvibe.features.media_sources.pilot_attempt import (
     DOWNLOAD_SECONDS,
@@ -25,7 +28,7 @@ from uvibe.features.media_sources.pilot_attempt import (
     frame,
     read_frame,
 )
-from uvibe.features.media_sources.youtube_pilot import SYNTHETIC_PILOT_HOST
+from uvibe.features.media_sources.youtube_pilot import local_pilot_scope
 from uvibe.infrastructure.processes import CHILD_UID, supervise_command
 from uvibe.pilot_media import PilotProcessingProfile
 
@@ -34,11 +37,11 @@ IPC = Path(SOCKET)
 
 
 async def run_attempt(
-    grant: AttemptGrant, reader: asyncio.StreamReader
+    grant: AttemptGrant, reader: asyncio.StreamReader, *, live: bool
 ) -> tuple[dict[str, object], bytes]:
-    if grant.hosts != (SYNTHETIC_PILOT_HOST,) or grant.processing_profile not in (
-        None,
-        PilotProcessingProfile.LOCAL_WEBM_4S,
+    if not local_pilot_scope(grant.hosts, live=live) or (
+        grant.processing_profile != PilotProcessingProfile.LOCAL_WEBM_4S
+        and (live or grant.processing_profile is not None)
     ):
         return {"outcome": Outcome.DENIED}, b""
 
@@ -54,63 +57,108 @@ async def run_attempt(
             grant_file.write_bytes(grant.encode())
             grant_file.chmod(0o444)
             os.chown(workspace, CHILD_UID, CHILD_UID)
-            result = await supervise_command(
-                (sys.executable, "/app/pilot/runner.py", name),
-                (),
-                connected,
-                DOWNLOAD_SECONDS,
-                stdout_limit=HEADER_BYTES,
-                environment={
-                    "LANG": "C.UTF-8",
-                    "PYTHONPATH": "/app/src:/app/pilot-libs",
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "YTDLP_NO_PLUGINS": "1",
-                },
-            )
-            if result.reason == "authority_lost":
-                return {"outcome": Outcome.STOPPED}, b""
-            if result.reason == "deadline":
-                return {"outcome": Outcome.DEADLINE}, b""
-            if result.returncode == -signal.SIGXFSZ:
-                return {"outcome": Outcome.RESOURCE}, b""
-            if result.returncode or result.forced or result.stdout_truncated:
-                return {"outcome": Outcome.FAILED}, b""
-
-            fields = read_frame(result.stdout)
-            status = Outcome(fields.pop("outcome"))
-            if status != Outcome.OK:
-                # Only the supervisor can attest that this child actually exited.
-                return {"outcome": status if not fields else Outcome.FAILED}, b""
-            try:
-                receipt = HandoffReceipt.verify(fields, grant)
-            except HandoffRejected as exc:
-                return {"outcome": exc.outcome}, b""
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            with os.fdopen(os.open(workspace / SOURCE_NAME, flags), "rb") as source:
-                info = os.fstat(source.fileno())
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_nlink != 1
-                    or info.st_uid != CHILD_UID
-                    or info.st_size != receipt.size
-                ):
-                    return {"outcome": Outcome.RESOURCE}, b""
-                payload = source.read(grant.max_bytes + 1)
-            if (
-                len(payload) != receipt.size
-                or hashlib.sha256(payload).hexdigest() != receipt.sha256
-            ):
-                return {"outcome": Outcome.FAILED}, b""
-            return {"outcome": Outcome.OK, **fields}, payload
+            if live:
+                return await run_live(grant, workspace, connected)
+            return await run_child(grant, workspace, connected)
     finally:
         disconnected.cancel()
         with suppress(asyncio.CancelledError):
             await disconnected
 
 
+async def run_child(
+    grant: AttemptGrant,
+    workspace: Path,
+    connected: Callable[[], Awaitable[bool]],
+    *,
+    proxy: str | None = None,
+) -> tuple[dict[str, object], bytes]:
+    environment = {
+        "LANG": "C.UTF-8",
+        "PYTHONPATH": "/app/src:/app/pilot-libs",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "YTDLP_NO_PLUGINS": "1",
+    }
+    if proxy is not None:
+        environment.update(UVIBE_PILOT_PROXY=proxy, SSL_CERT_FILE=str(workspace / "proxy-ca.pem"))
+    result = await supervise_command(
+        (sys.executable, "/app/pilot/runner.py", str(workspace)),
+        (),
+        connected,
+        DOWNLOAD_SECONDS,
+        stdout_limit=HEADER_BYTES,
+        environment=environment,
+    )
+    if result.reason == "authority_lost":
+        return {"outcome": Outcome.STOPPED}, b""
+    if result.reason == "deadline":
+        return {"outcome": Outcome.DEADLINE}, b""
+    if result.returncode == -signal.SIGXFSZ:
+        return {"outcome": Outcome.RESOURCE}, b""
+    if result.returncode or result.forced or result.stdout_truncated:
+        return {"outcome": Outcome.FAILED}, b""
+
+    fields = read_frame(result.stdout)
+    status = Outcome(fields.pop("outcome"))
+    if status != Outcome.OK:
+        # Only the supervisor can attest that this child actually exited.
+        return {"outcome": status if not fields else Outcome.FAILED}, b""
+    try:
+        receipt = HandoffReceipt.verify(fields, grant)
+    except HandoffRejected as exc:
+        return {"outcome": exc.outcome}, b""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(workspace / SOURCE_NAME, flags), "rb") as source:
+        info = os.fstat(source.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != CHILD_UID
+            or info.st_size != receipt.size
+        ):
+            return {"outcome": Outcome.RESOURCE}, b""
+        payload = source.read(grant.max_bytes + 1)
+    if len(payload) != receipt.size or hashlib.sha256(payload).hexdigest() != receipt.sha256:
+        return {"outcome": Outcome.FAILED}, b""
+    return {"outcome": Outcome.OK, **fields}, payload
+
+
+async def run_live(
+    grant: AttemptGrant, workspace: Path, connected: Callable[[], Awaitable[bool]]
+) -> tuple[dict[str, object], bytes]:
+    async with control(HEADER_BYTES) as (reader, writer):
+        async with asyncio.timeout(3):
+            writer.write(grant.encode())
+            await writer.drain()
+            ca = read_frame(await reader.readline())["ca"]
+            certificate = workspace / "proxy-ca.pem"
+            certificate.write_text(ca, encoding="ascii")
+            certificate.chmod(0o444)
+        async with relay(lambda: asyncio.open_unix_connection(STREAM)) as server:
+            port = server.sockets[0].getsockname()[1]
+            response, payload = await run_child(
+                grant, workspace, connected, proxy=f"http://{PROXY_HOST}:{port}"
+            )
+        async with asyncio.timeout(2):
+            writer.write(b"finish\n")
+            await writer.drain()
+            claim = read_frame(await reader.readline())
+            if await reader.read(1):
+                raise ValueError("unexpected egress response")
+    if response["outcome"] == Outcome.OK:
+        receipt = HandoffReceipt.verify(
+            {key: value for key, value in response.items() if key != "outcome"}, grant
+        )
+        if not receipt.matches_egress(claim, grant):
+            print("producer_egress_receipt_mismatch", file=sys.stderr, flush=True)
+            return {"outcome": Outcome.FAILED}, b""
+    return response, payload
+
+
 async def serve() -> None:
     # Only one trusted Worker can access this socket. Reject pipelined requests.
     active = asyncio.Lock()
+    live = os.getenv("UVIBE_YOUTUBE_LIVE") == "true"
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -119,18 +167,25 @@ async def serve() -> None:
                     request = await reader.readline()
                 response: dict[str, object]
                 if request == b"barrier\n":
+                    if live:
+                        async with asyncio.timeout(1), control(HEADER_BYTES) as (reply, proxy):
+                            proxy.write(b"barrier\n")
+                            await proxy.drain()
+                            if read_frame(await reply.readline()) != {}:
+                                raise ValueError("invalid egress barrier")
                     response, payload = {"outcome": Outcome.OK}, b""
                 else:
                     grant = AttemptGrant.decode(request)
-                    response, payload = await run_attempt(grant, reader)
+                    response, payload = await run_attempt(grant, reader, live=live)
                     response["boundary_id"] = grant.boundary_id
                 # A receipt is sent only after the child and scratch have been removed.
                 async with asyncio.timeout(1):
                     writer.write(frame(response))
                     writer.write(payload)
                     await writer.drain()
-        except OSError, TimeoutError, ValueError, TypeError, KeyError, RecursionError:
-            pass
+        except (OSError, TimeoutError, ValueError, TypeError, KeyError, RecursionError) as error:
+            if live:
+                print(f"producer_session_failed {type(error).__name__}", file=sys.stderr)
         finally:
             writer.close()
             with suppress(OSError):

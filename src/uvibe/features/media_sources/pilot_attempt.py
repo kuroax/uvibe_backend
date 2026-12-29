@@ -143,6 +143,13 @@ class HandoffReceipt:
     size: int
     sha256: str
 
+    def matches_egress(self, claim: dict[str, Any], grant: AttemptGrant) -> bool:
+        return type(claim.get("size")) is int and claim == grant.binding() | {
+            "origin": self.origin.removeprefix("https://"),
+            "size": self.size,
+            "sha256": self.sha256,
+        }
+
     @classmethod
     def verify(cls, fields: dict[str, Any], grant: AttemptGrant) -> Self:
         binding = grant.binding()

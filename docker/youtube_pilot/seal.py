@@ -46,11 +46,7 @@ def seal(root: Path, grant: AttemptGrant, *, report: bool = True) -> HandoffRece
         | {"origin": f"https://{client['origin']}"},
         grant,
     )
-    if type(proxy["size"]) is not int or proxy != binding | {
-        "origin": client["origin"],
-        "size": receipt.size,
-        "sha256": receipt.sha256,
-    }:
+    if not receipt.matches_egress(proxy, grant):
         raise ValueError("acquisition and egress receipts disagree")
     digest = hashlib.sha256()
     size = 0

@@ -1,5 +1,6 @@
 """Authority for one reviewed network acquisition of a YouTube video."""
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID
@@ -11,6 +12,15 @@ from uvibe.pilot_media import PilotProcessingProfile
 
 PILOT_VIDEO = YouTubeVideo("mwC_neW0v-c")
 SYNTHETIC_PILOT_HOST = "rr1---sn-test.googlevideo.com"
+CDN_HOST = re.compile(r"rr?[0-9]{1,4}---sn-[a-z0-9-]{1,63}\.googlevideo\.com")
+
+
+def local_pilot_scope(hosts: tuple[str, ...], *, live: bool) -> bool:
+    if live:
+        return bool(hosts) and all(
+            host != SYNTHETIC_PILOT_HOST and CDN_HOST.fullmatch(host) for host in hosts
+        )
+    return hosts == (SYNTHETIC_PILOT_HOST,)
 
 
 @dataclass(frozen=True, slots=True)

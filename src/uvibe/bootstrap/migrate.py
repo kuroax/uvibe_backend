@@ -18,7 +18,7 @@ MIGRATION_LOCK = 8391045576241002
 QUEUE_VERSION = "3.12.0"
 
 
-def provision() -> None:
+def provision(*, if_uninitialized: bool = False) -> None:
     settings = Settings()
     passwords = {role: os.environ[f"{role.upper()}_PASSWORD"] for role in ROLES}
     admin_password = os.environ["POSTGRES_PASSWORD"]
@@ -34,6 +34,16 @@ def provision() -> None:
     )
     with psycopg.connect(dsn) as conn:
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (MIGRATION_LOCK,))
+        if if_uninitialized:
+            existing = conn.execute(
+                """
+                SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ANY(%s))
+                    OR EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = ANY(%s))
+                """,
+                (list(ROLES), list(SCHEMAS)),
+            ).fetchone()
+            if existing and existing[0]:
+                return
         db = sql.Identifier(settings.database_name)
         conn.execute(sql.SQL("REVOKE CONNECT, TEMP ON DATABASE {} FROM PUBLIC").format(db))
         conn.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
@@ -171,10 +181,14 @@ def migrate() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("provision", "migrate"))
-    action = parser.parse_args().action
+    parser.add_argument("--if-uninitialized", action="store_true")
+    args = parser.parse_args()
+    action = args.action
+    if args.if_uninitialized and action != "provision":
+        parser.error("--if-uninitialized requires the provision action")
     try:
         if action == "provision":
-            provision()
+            provision(if_uninitialized=args.if_uninitialized)
         else:
             migrate()
     except (psycopg.Error, KeyError, ValueError) as exc:

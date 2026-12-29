@@ -186,6 +186,21 @@ def test_anonymous_mode_rejects_authorization_header(
     assert player.response.status_code == 403
 
 
+def test_local_denial_is_preserved_through_response_hooks(
+    egress: tuple[Any, list[str], Path],
+) -> None:
+    proxy, _, claim = egress
+    proxy.tracing = True
+    request = session_request(video="another_video")
+    request.request.headers.clear()
+    proxy.request(request)
+    proxy.responseheaders(request)
+    proxy.response(request)
+    assert request.response.status_code == 403
+    assert (claim.parent / "failure-code").read_text() == "local_egress_denied\n"
+    assert not proxy.policy.closed
+
+
 def test_session_rotation_is_withheld_and_provider_code_wins_over_local_denial(
     egress: tuple[Any, list[str], Path],
 ) -> None:

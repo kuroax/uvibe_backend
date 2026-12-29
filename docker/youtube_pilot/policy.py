@@ -9,13 +9,13 @@ from urllib.parse import parse_qsl
 
 from uvibe.features.media_sources.pilot_attempt import AttemptGrant
 from uvibe.features.media_sources.urls import InvalidSourceURL, validate_source_url
+from uvibe.features.media_sources.youtube_pilot import CDN_HOST
 
 WEB_HOST = "www.youtube.com"
 MAX_AUDIO_BYTES = 32 * 1024**2
 MAX_METADATA_BYTES = 4 * 1024**2
 MAX_REQUESTS = 24
 MAX_FORMATS = 64
-_CDN = re.compile(r"rr?[0-9]{1,4}---sn-[a-z0-9-]{1,63}\.googlevideo\.com")
 _PLAYER_JS = re.compile(
     r"/s/player/[a-fA-F0-9]{8,16}/(?:[a-zA-Z0-9_.-]+/){1,6}"
     r"(?:base|tv-player-ias|tv-player-es6)\.js"
@@ -142,7 +142,7 @@ def _resource(entry: dict[str, Any], grant: AttemptGrant) -> AudioResource:
         raise Denied("invalid audio format identifier")
     itag = str(raw_itag)
     if (
-        not _CDN.fullmatch(candidate.hostname)
+        not CDN_HOST.fullmatch(candidate.hostname)
         or candidate.path != "/videoplayback"
         or not fields.get("id")
         or not fields.get("sparams")

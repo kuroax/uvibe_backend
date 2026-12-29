@@ -123,6 +123,7 @@ COPY src/uvibe/features/media_sources/ /app/src/uvibe/features/media_sources/
 COPY src/uvibe/pilot_media.py /app/src/uvibe/
 COPY src/uvibe/infrastructure/processes.py /app/src/uvibe/infrastructure/
 COPY docker/youtube_pilot/acquire.py docker/youtube_pilot/runner.py docker/youtube_pilot/service.py /app/pilot/
+COPY docker/youtube_pilot/proxy_channel.py /app/pilot/
 ENV PYTHONPATH=/app/src:/app/pilot-libs YTDLP_NO_PLUGINS=1
 USER 0:10001
 CMD ["/usr/local/bin/python", "/app/pilot/service.py"]
@@ -143,6 +144,7 @@ COPY --from=fetch-build /app/.venv/lib/python3.14/site-packages/dns/ /app/pilot-
 COPY src/uvibe/features/media_sources/ /app/src/uvibe/features/media_sources/
 COPY src/uvibe/pilot_media.py /app/src/uvibe/
 COPY docker/youtube_pilot/egress.py docker/youtube_pilot/policy.py /app/pilot/
+COPY docker/youtube_pilot/proxy_channel.py docker/youtube_pilot/proxy_service.py /app/pilot/
 ENV PYTHONPATH=/app/pilot:/app/src:/app/pilot-libs PYTHONDONTWRITEBYTECODE=1
 USER 10006:10006
 ENTRYPOINT ["/usr/local/bin/mitmdump"]

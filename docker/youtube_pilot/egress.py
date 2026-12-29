@@ -24,10 +24,18 @@ from policy import (
 
 from uvibe.features.media_sources.destinations import all_addresses_public_unicast
 from uvibe.features.media_sources.pilot_attempt import HEADER_BYTES, AttemptGrant
+from uvibe.features.media_sources.youtube_pilot import local_pilot_scope
+from uvibe.pilot_media import PilotProcessingProfile
 
 CLAIM = Path("/claim/proxy.json")
 FAILURE = Path("/claim/failure-code")
 READY = Path("/tmp/uvibe-pilot-ready")  # noqa: S108 - per-container tmpfs
+ATTEMPT_DIR = os.getenv("UVIBE_PILOT_ATTEMPT_DIR")
+if ATTEMPT_DIR:
+    CLAIM = Path(ATTEMPT_DIR) / "proxy.json"
+    FAILURE = CLAIM.with_name("failure-code")
+    READY = CLAIM.with_name("ready")
+EVENTS = CLAIM.with_name("events")
 _SESSION_HEADERS = (
     "cookie",
     "authorization",
@@ -96,7 +104,7 @@ class Proxy:
         if self.tracing and self.events < 64:
             self.events += 1
             try:
-                with Path("/claim/events").open("a") as events:
+                with EVENTS.open("a") as events:
                     events.write(event + "\n")
             except OSError:
                 ctx.master.shutdown()
@@ -226,6 +234,8 @@ class Proxy:
             self.trace("upstream DNS or numeric destination rejected")
 
     def responseheaders(self, flow: http.HTTPFlow) -> None:
+        if flow.metadata.get("pilot_rejected"):
+            return
         route = flow.metadata.get("pilot_route")
         if flow.response is None:
             if route == "player":
@@ -254,6 +264,8 @@ class Proxy:
             self.close_attempt()
 
     def response(self, flow: http.HTTPFlow) -> None:
+        if flow.metadata.get("pilot_rejected"):
+            return
         is_player = flow.metadata.get("pilot_route") == "player"
         response = flow.response
         if response is None:
@@ -335,6 +347,7 @@ class Proxy:
 
     @staticmethod
     def reject(flow: http.HTTPFlow) -> None:
+        flow.metadata["pilot_rejected"] = True
         flow.response = http.Response.make(403, b"pilot request denied\n")
 
 
@@ -355,7 +368,11 @@ def load_proxy() -> list[Proxy | MissingGrant]:
         try:
             with Path(grant_path).open("rb") as source:
                 grant = AttemptGrant.decode(source.read(HEADER_BYTES + 1))
-            if grant.processing_profile is None:
+            if (not ATTEMPT_DIR and grant.processing_profile is None) or (
+                ATTEMPT_DIR
+                and grant.processing_profile is PilotProcessingProfile.LOCAL_WEBM_4S
+                and local_pilot_scope(grant.hosts, live=True)
+            ):
                 return [Proxy(grant)]
         except OSError, ValueError, TypeError, RecursionError:
             pass

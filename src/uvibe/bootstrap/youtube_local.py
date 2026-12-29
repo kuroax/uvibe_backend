@@ -50,7 +50,11 @@ from uvibe.features.media_sources.pilot_attempt import (
 )
 from uvibe.features.media_sources.scoped import Principal
 from uvibe.features.media_sources.youtube import YouTubeVideo
-from uvibe.features.media_sources.youtube_pilot import SYNTHETIC_PILOT_HOST, PilotNetworkGrant
+from uvibe.features.media_sources.youtube_pilot import (
+    SYNTHETIC_PILOT_HOST,
+    PilotNetworkGrant,
+    local_pilot_scope,
+)
 from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
 from uvibe.infrastructure.database.connections import database, translate_database_error
 from uvibe.infrastructure.multimedia.client import IsolatedMedia
@@ -70,13 +74,16 @@ class LocalSettings(Settings):
     youtube_grants: dict[str, UUID] = Field(default_factory=dict)
     youtube_controlled: bool = False
     youtube_acquisition_only: bool = False
+    youtube_live: bool = False
 
     @model_validator(mode="after")
     def validate_youtube(self) -> LocalSettings:
         if not self.trusted_jobs or self.environment != "local" or self.youtube_principal is None:
             raise ValueError("YouTube composition requires local workloads")
-        if self.youtube_grants and not self.youtube_controlled:
-            raise ValueError("local YouTube grants require controlled verification mode")
+        if self.youtube_live and (self.youtube_controlled or not self.youtube_acquisition_only):
+            raise ValueError("live YouTube requires acquisition-only mode without controlled mode")
+        if self.youtube_grants and not (self.youtube_controlled or self.youtube_live):
+            raise ValueError("local YouTube grants require an explicit acquisition mode")
         for identity in self.youtube_grants:
             YouTubeVideo(identity)
         return self
@@ -86,6 +93,7 @@ class LocalSettings(Settings):
 class LocalGuest:
     review_id: UUID
     socket: str = SOCKET
+    live: bool = False
 
     provider_method = "yt-dlp"
     runtime = "network-none-local"
@@ -120,7 +128,7 @@ class LocalGuest:
         self, grant: PilotNetworkGrant, conversion_token: UUID, boundary_id: UUID, *, job_id: UUID
     ) -> AsyncIterator[GuestReceipt]:
         if (
-            grant.destination_hosts != (SYNTHETIC_PILOT_HOST,)
+            not local_pilot_scope(grant.destination_hosts, live=self.live)
             or grant.review_id != self.review_id
             or not self.limits.compatible(grant)
         ):
@@ -184,14 +192,13 @@ class LocalPilot:
             self.ledger,
             self.quarantine,
             Principal(self.settings.youtube_principal),
-            LocalGuest(grant.review_id),
+            LocalGuest(grant.review_id, live=self.settings.youtube_live),
             self.media.prepare_media,
             PROFILE,
             authorize_execution=self.authorize_controlled_execution,
         )
 
     def authorize_controlled_execution(self, sealed: SealedInput, operation: Operation) -> bool:
-        # This composition uses the network-denied producer with synthetic media only.
         return (
             not self.settings.youtube_acquisition_only
             and self.settings.youtube_controlled
@@ -203,9 +210,9 @@ class LocalPilot:
 
     def configured(self, grant: PilotNetworkGrant) -> bool:
         return (
-            self.settings.youtube_controlled
+            (self.settings.youtube_controlled or self.settings.youtube_live)
             and self.settings.youtube_grants.get(grant.video.video_id) == grant.acquisition_id
-            and grant.destination_hosts == (SYNTHETIC_PILOT_HOST,)
+            and local_pilot_scope(grant.destination_hosts, live=self.settings.youtube_live)
         )
 
     async def submit(self, jobs: JobStore, key: str, video: YouTubeVideo) -> Job:
@@ -307,18 +314,26 @@ async def local_processor(
                 await task
 
 
-async def authorize(settings: LocalSettings, video: str, review: UUID) -> None:
+async def authorize(
+    settings: LocalSettings, video: str, review: UUID, hosts: tuple[str, ...] = ()
+) -> None:
     identity = YouTubeVideo(video)
     acquisition = settings.youtube_grants[identity.video_id]
-    if not settings.youtube_controlled or settings.youtube_principal is None:
-        raise ValueError("controlled grants require explicit enablement")
+    if settings.youtube_controlled and not hosts:
+        hosts = (SYNTHETIC_PILOT_HOST,)
+    if (
+        not (settings.youtube_controlled or settings.youtube_live)
+        or settings.youtube_principal is None
+        or not local_pilot_scope(hosts, live=settings.youtube_live)
+    ):
+        raise ValueError("unapproved local YouTube grant scope")
     now = datetime.now(UTC)
     grant = PilotNetworkGrant(
         acquisition,
         settings.youtube_principal,
         identity,
         review,
-        (SYNTHETIC_PILOT_HOST,),
+        hosts,
         PROFILE.limits.input_bytes,
         now,
         now + timedelta(minutes=10),
@@ -336,8 +351,8 @@ def main() -> None:
         healthcheck()
         return
     settings = LocalSettings()
-    if len(sys.argv) == 4 and sys.argv[1] == "authorize":
-        asyncio.run(authorize(settings, sys.argv[2], UUID(sys.argv[3])))
+    if len(sys.argv) >= 4 and sys.argv[1] == "authorize":
+        asyncio.run(authorize(settings, sys.argv[2], UUID(sys.argv[3]), tuple(sys.argv[4:])))
     elif sys.argv[1:] == ["worker"]:
         asyncio.run(worker.run(settings, processor_factory=local_processor))
     else:

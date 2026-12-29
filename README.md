@@ -1,6 +1,6 @@
 # Uvibe Backend
 
-YouTube is Uvibe’s only media provider. The intended flow is offline YouTube video identification, authorized acquisition, private quarantine, isolated multimedia processing, and delivery of a verified MP3 or MP4. The backend identifies YouTube URLs offline, accepts operator-approved local imports into private quarantine, and processes generated local fixtures. Automated provider acquisition and acquired-media execution remain disabled. The frontend has its own repository and lifecycle.
+YouTube is Uvibe’s only media provider. The intended flow is offline YouTube video identification, authorized acquisition, private quarantine, isolated multimedia processing, and delivery of a verified MP3 or MP4. The backend identifies YouTube URLs offline, accepts operator-approved local imports into private quarantine, and processes generated local fixtures. A separate local Compose overlay enables reviewed YouTube acquisition through quarantine only. The frontend has its own repository and lifecycle.
 
 The private import regression tests use synthetic operator evidence. A real YouTube Studio export still requires an approved verification. [YouTube source contract and import decision](docs/adr/0008-youtube-source-and-owned-import.md).
 
@@ -97,6 +97,28 @@ Artifacts already committed when lifecycle support is installed keep their avail
 The Linux operator command `python -m uvibe.bootstrap.owned_import` registers an approved local handoff, streams the reviewed file into quarantine, and resolves or revokes the resulting reference. It requires the separately provisioned database role and private filesystem roots described in the operator procedure. The normal Compose services have no quarantine mount or ledger credentials. [Owner verification procedure](docs/security/youtube-acquisition.md#manual-owner-verification).
 
 The controlled local YouTube overlay uses `-f compose.yaml -f compose.youtube.yaml` and runs the producer as a Unix socket service. Set `UVIBE_YOUTUBE_ACQUISITION_ONLY=true` on that overlay to keep a verified input in quarantine and end the conversion with `unsupported_media` before media execution. Controlled admission still requires a reviewed synthetic grant. [Acquisition lifecycle](docs/architecture.md#scoped-acquisition-and-private-quarantine).
+
+### Reviewed YouTube acquisition
+
+With Docker, Compose, Buildx, Make, and `python3` available, supply the database passwords from `.env.example` in your private `.env`. Keep the existing passwords when reusing a database. Supply `UVIBE_YOUTUBE_PRINCIPAL` as a UUID through `.env` or the shell and leave `UVIBE_YOUTUBE_CONTROLLED` false. Run `make dev` to build missing live images, provision an uninitialized database, apply migrations, and wait for the API and processing services to become healthy. The API health check calls `/health/ready`.
+
+`make stop` stops the `uvibe-youtube-live` project and preserves its volumes. Both commands use the same Compose configuration and image overrides. `make dev` reuses existing tags. After changing build inputs, select fresh tags through the image overrides or rebuild the configured tags.
+
+For an acquisition, use an approved individual, non-live video and one to four exact reviewed `googlevideo.com` CDN hosts. The live overlay enforces acquisition-only mode with limits of four seconds and 64 KiB of WebM/Opus audio. Use the reviewed principal UUID and set `UVIBE_YOUTUBE_GRANTS` to a JSON map from the approved case-sensitive video ID to its acquisition UUID before starting the stack. The `VIDEO_ID`, `REVIEW_UUID`, `REVIEWED_CDN_HOST`, and `APPROVED_URL` shell variables come from the same review. [Access and content review](docs/security/youtube-acquisition.md#provider-access-and-content-rights).
+
+```sh
+compose_live() {
+  docker compose --project-name uvibe-youtube-live \
+    -f compose.yaml -f compose.youtube.yaml -f compose.youtube-live.yaml --profile processing "$@"
+}
+compose_live run --rm --no-deps youtube-authorize "$VIDEO_ID" "$REVIEW_UUID" "$REVIEWED_CDN_HOST"
+curl --fail-with-body -i "http://127.0.0.1:${UVIBE_HTTP_PORT:-8000}/conversions" \
+  -H 'Content-Type: application/json' \
+  -H "Idempotency-Key: $REVIEW_UUID" \
+  --data "{\"operation\":\"extract-mp3\",\"url\":\"$APPROVED_URL\"}"
+```
+
+Use the returned job ID to inspect the corresponding `uvibe.acquisitions` row by joining `uvibe.jobs.acquisition_id` to `uvibe.acquisitions.id`. Verify `state = 'sealed'`, `source_id`, `received_bytes`, `sha256`, and `fetch_exited_at <= finished_at`. The protected file is `/quarantine/inputs/<object_id without hyphens>/input` in the Worker. Verify its length and digest there. A successfully sealed acquisition produces `unsupported_media` on the conversion and no result artifact. For a failed acquisition, inspect `uvibe.acquisitions.failure` and the `youtube-egress` service log.
 
 ## Verify changes
 

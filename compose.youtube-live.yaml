@@ -1,0 +1,98 @@
+# Apply after compose.yaml and compose.youtube.yaml in a separate project.
+name: uvibe-youtube-live
+
+x-live: &live
+  UVIBE_YOUTUBE_LIVE: "true"
+  UVIBE_YOUTUBE_ACQUISITION_ONLY: "true"
+
+x-live-runtime: &live-runtime
+  image: ${UVIBE_IMAGE:-uvibe-youtube-live-api:local}
+
+services:
+  api:
+    <<: *live-runtime
+    environment: *live
+
+  worker:
+    image: ${UVIBE_WORKER_IMAGE:-uvibe-youtube-live-worker:local}
+    environment: *live
+
+  media-executor:
+    image: ${UVIBE_EXECUTOR_IMAGE:-uvibe-youtube-live-executor:local}
+
+  maintenance: *live-runtime
+  provision: *live-runtime
+  migrate: *live-runtime
+
+  youtube-authorize:
+    <<: *live-runtime
+    environment: *live
+
+  youtube-producer:
+    build:
+      target: youtube-local-producer
+    image: ${UVIBE_YOUTUBE_LIVE_PRODUCER_IMAGE:-uvibe-youtube-live-producer:local}
+    environment:
+      UVIBE_YOUTUBE_LIVE: "true"
+    volumes:
+      - youtube-egress-ipc:/run/uvibe-egress:ro
+    depends_on:
+      youtube-egress:
+        condition: service_healthy
+
+  youtube-egress:
+    profiles: [processing]
+    build:
+      context: .
+      target: youtube-pilot-egress
+    image: ${UVIBE_YOUTUBE_EGRESS_IMAGE:-uvibe-youtube-egress:local}
+    entrypoint: [/usr/local/bin/python, /app/pilot/proxy_service.py]
+    init: true
+    restart: on-failure
+    user: "10006:10001"
+    networks: [youtube-egress]
+    ipc: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - youtube-egress-ipc:/run/uvibe-egress
+      - youtube-egress-home:/home/mitmproxy/.mitmproxy:ro
+    tmpfs:
+      - "/tmp:size=8m,nr_inodes=128,mode=0700,uid=10006,gid=10001,nosuid,nodev,noexec"
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1.0
+    pids_limit: 64
+    ulimits:
+      nofile: 128
+      core: 0
+      fsize: 4194304
+    logging:
+      driver: local
+      options:
+        max-size: "1m"
+        max-file: "1"
+        compress: "false"
+    healthcheck:
+      test: [CMD-SHELL, "test -S /run/uvibe-egress/control.sock"]
+      interval: 2s
+      timeout: 1s
+      retries: 5
+
+networks:
+  youtube-egress:
+
+volumes:
+  youtube-egress-ipc:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64k,nr_inodes=16,mode=0710,uid=10006,gid=10001,nosuid,nodev,noexec"
+  youtube-egress-home:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64k,nr_inodes=16,mode=0555,nosuid,nodev,noexec"
