@@ -257,7 +257,11 @@ class FFmpeg:
             media = parse_probe(result.stdout, info.st_size, webm=container == Container.WEBM)
             if container == Container.WEBM:
                 try:
-                    plan_pilot_webm(media, max_seconds=limits.media_seconds)
+                    plan_pilot_webm(
+                        media,
+                        max_seconds=limits.media_seconds,
+                        max_channels=limits.max_input_channels,
+                    )
                 except ProcessingFailed:
                     raise MediaInspectionError from None
             elif (
@@ -311,7 +315,12 @@ class FFmpeg:
                 raise ProcessingFailed(Failure.UNSUPPORTED) from None
             if inspected is None:
                 return False
-            if profile != Profile.from_plan(plan_pilot_webm(inspected, max_seconds=max_seconds)):
+            plan = plan_pilot_webm(
+                inspected,
+                max_seconds=max_seconds,
+                max_channels=limits.max_input_channels if limits else 1,
+            )
+            if profile != Profile.from_plan(plan):
                 raise ProcessingFailed(Failure.UNSUPPORTED)
         os.lseek(source, 0, os.SEEK_SET)
         result = await execute(

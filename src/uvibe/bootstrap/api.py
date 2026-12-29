@@ -12,7 +12,7 @@ from fastapi import status as http_status
 from fastapi.exceptions import RequestValidationError
 from starlette.responses import JSONResponse
 
-from uvibe.bootstrap.runtime import job_store
+from uvibe.bootstrap.runtime import artifact_storage, job_store
 from uvibe.config import Settings
 from uvibe.features.artifacts.storage import PrivateStorage
 from uvibe.features.conversions.application import DatabaseUnavailable, JobStore
@@ -42,7 +42,7 @@ def create_app(
         async with AsyncExitStack() as stack:
             if settings.database_password is not None:
                 pool = await stack.enter_async_context(database(settings, "uvibe_api"))
-                app.state.storage = storage or PrivateStorage(settings.storage_root)
+                app.state.storage = storage or artifact_storage(settings)
                 app.state.jobs = job_store(
                     pool,
                     Queue(),

@@ -17,7 +17,8 @@ import pytest
 from psycopg.rows import DictRow
 from pydantic import SecretStr
 
-from uvibe.bootstrap.runtime import job_store
+from uvibe.bootstrap.runtime import artifact_storage, job_store
+from uvibe.bootstrap.youtube_local import LocalSettings, compose
 from uvibe.config import Settings
 from uvibe.features.artifacts.application import Artifact
 from uvibe.features.artifacts.storage import PrivateStorage
@@ -33,11 +34,15 @@ from uvibe.features.conversions.domain import (
     Fixture,
     MediaRequest,
     Operation,
+    SealedMediaRequest,
     State,
 )
 from uvibe.features.conversions.maintenance import Maintenance
 from uvibe.features.conversions.media import Container
 from uvibe.features.conversions.persistence import PostgresJobs, one
+from uvibe.features.media_sources.youtube import validate_youtube_source
+from uvibe.features.media_sources.youtube_pilot import YouTubeAcquisitionPolicy
+from uvibe.infrastructure.database.acquisitions import PostgresAcquisitions
 from uvibe.infrastructure.database.connections import conninfo, database
 from uvibe.infrastructure.multimedia.ffmpeg import (
     FFMPEG,
@@ -46,6 +51,7 @@ from uvibe.infrastructure.multimedia.ffmpeg import (
 )
 from uvibe.infrastructure.multimedia.fixtures import open_fixture
 from uvibe.infrastructure.queue import QUEUE, Queue
+from uvibe.pilot_media import PilotProcessingProfile
 
 pytestmark = pytest.mark.skipif(
     os.getenv("UVIBE_DB_TESTS") != "1", reason="requires disposable PostgreSQL and runtime roles"
@@ -191,6 +197,7 @@ def test_role_privileges() -> None:
             "DELETE FROM uvibe.jobs",
             "UPDATE uvibe.attempts SET token = NULL",
             "INSERT INTO uvibe.artifacts DEFAULT VALUES",
+            "SELECT * FROM uvibe.acquisitions",
         ),
         "worker": (
             "CREATE TABLE uvibe_queue.forbidden(id integer)",
@@ -220,6 +227,74 @@ def test_role_privileges() -> None:
             ):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     conn.execute(statement)
+
+
+def test_youtube_policy_submission_creates_one_job_authority(tmp_path: Path) -> None:
+    async def run() -> None:
+        profile = PilotProcessingProfile.YOUTUBE_WEBM
+        config = LocalSettings(
+            environment="local",
+            trusted_jobs=True,
+            database_password=settings("api").database_password,
+            storage_root=tmp_path,
+            storage_headroom_bytes=0,
+            artifact_max_bytes=profile.limits.output_bytes,
+            youtube_principal=uuid4(),
+            youtube_live=True,
+            youtube_acquisition_policy=YouTubeAcquisitionPolicy.DIRECT_PLAYER_WEBM,
+        )
+        video = validate_youtube_source("https://youtu.be/AbC_12-DeFA?si=share")
+        same_video = validate_youtube_source(video.canonical_url)
+        other_video = validate_youtube_source("https://www.youtube.com/shorts/Def_34-GhIJ")
+        key = str(uuid4())
+        storage = artifact_storage(config)
+        async with (
+            database(config, "uvibe_api") as api_pool,
+            database(settings("worker"), "uvibe_worker") as worker_pool,
+        ):
+            jobs = job_store(api_pool, Queue(), config, storage)
+            service = compose(config, api_pool, storage)
+            first, replay = await asyncio.gather(
+                service.submit(jobs, key, video), service.submit(jobs, key, same_video)
+            )
+            assert first.id == replay.id
+            async with cancel_test_job(jobs, first.id):
+                with pytest.raises(IdempotencyConflict):
+                    await service.submit(jobs, key, other_video)
+                other_config = config.model_copy(update={"youtube_principal": uuid4()})
+                with pytest.raises(IdempotencyConflict):
+                    await compose(other_config, api_pool, storage).submit(jobs, key, video)
+                async with jobs.transaction() as conn:
+                    row = await one(
+                        conn,
+                        """SELECT t.generation, t.dispatch_id FROM uvibe.attempts t
+                           WHERE t.job_id = %s""",
+                        first.id,
+                    )
+                assert row is not None
+                dispatch = Dispatch(first.id, row["generation"], row["dispatch_id"])
+                worker_jobs = job_store(worker_pool, Queue(), config, storage)
+                attempt = await worker_jobs.claim(dispatch, uuid4())
+                assert attempt is not None and isinstance(attempt.workload, SealedMediaRequest)
+                ledger = PostgresAcquisitions(worker_pool, partial_retention_seconds=0)
+                grant = await ledger.pilot_grant(attempt.workload.acquisition_id)
+                assert grant is not None
+                assert (grant.principal_id, grant.video) == (config.youtube_principal, video)
+                assert grant.discover_cdn and grant.destination_hosts == ()
+                assert grant.processing_profile == profile
+                assert grant.max_bytes == profile.limits.input_bytes
+                boundary, producer = uuid4(), uuid4()
+                assert not await ledger.admit(
+                    grant, boundary, fetch_boundary_id=producer, conversion_token=uuid4()
+                )
+                assert await ledger.admit(
+                    grant, boundary, fetch_boundary_id=producer, conversion_token=attempt.token
+                )
+                assert await ledger.confirm_fetch_exit(producer)
+                await ledger.prepare_cleanup(boundary)
+                await ledger.release(grant.acquisition_id)
+
+    asyncio.run(run())
 
 
 def test_transactional_visibility_and_rollback() -> None:

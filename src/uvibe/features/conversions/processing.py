@@ -138,7 +138,11 @@ class TrustedProcessor:
                 if inspection is None:
                     return None
                 plan = (
-                    plan_pilot_webm(inspection, max_seconds=duration_limit)
+                    plan_pilot_webm(
+                        inspection,
+                        max_seconds=duration_limit,
+                        max_channels=limits.max_input_channels if limits else 1,
+                    )
                     if pilot_webm
                     else plan_operation(operation, inspection)
                 )

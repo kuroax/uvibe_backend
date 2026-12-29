@@ -123,6 +123,79 @@ curl --fail-with-body -i "http://127.0.0.1:${UVIBE_HTTP_PORT:-8000}/conversions"
 
 Use the returned job ID to inspect the corresponding `uvibe.acquisitions` row by joining `uvibe.jobs.acquisition_id` to `uvibe.acquisitions.id`. Verify `state = 'sealed'`, `source_id`, `received_bytes`, `sha256`, and `fetch_exited_at <= finished_at`. A discovery seal also records the SHA-256 of the exact authorized resource URL in `resource_sha256`. The protected file is `/quarantine/inputs/<object_id without hyphens>/input` in the Worker. Verify its length and digest there. A successfully sealed acquisition produces `unsupported_media` on the conversion and no result artifact. For a failed acquisition, inspect `uvibe.acquisitions.failure` and the `youtube-egress` service log.
 
+### Policy-based YouTube conversion
+
+The URL-to-MP3 composition is for a single trusted local principal. Enable it after the owner approves direct, credential-free yt-dlp access to the YouTube player endpoint and its directly signed media URLs, and confirms the permitted source scope and processing rights. Keep production activation pending until those approvals, the production media limits and the runtime capacity are established. [Access and content review](docs/security/youtube-acquisition.md#provider-access-and-content-rights).
+
+Use the private `.env` passwords described above. Run these commands from the backend checkout. Use fresh image tags for changed builds and keep the conversion project separate from the reviewed acquisition pilot. If both projects run, give them different HTTP ports.
+
+```sh
+export UVIBE_YOUTUBE_ACQUISITION_POLICY=direct-player-webm
+export UVIBE_YOUTUBE_PRINCIPAL=YOUR_LOCAL_PRINCIPAL_UUID
+export UVIBE_YOUTUBE_CONTROLLED=false
+export UVIBE_HTTP_PORT=8000
+export UVIBE_IMAGE=uvibe-youtube-live-api:youtube-convert-v1
+export UVIBE_WORKER_IMAGE=uvibe-youtube-live-worker:youtube-convert-v1
+export UVIBE_EXECUTOR_IMAGE=uvibe-youtube-live-executor:youtube-convert-v1
+export UVIBE_YOUTUBE_LIVE_PRODUCER_IMAGE=uvibe-youtube-live-producer:youtube-convert-v1
+export UVIBE_YOUTUBE_EGRESS_IMAGE=uvibe-youtube-egress:youtube-convert-v1
+
+compose_convert() {
+  docker compose --project-name uvibe-youtube-convert \
+    -f compose.yaml -f compose.youtube.yaml -f compose.youtube-live.yaml \
+    -f compose.youtube-convert.yaml --profile processing "$@"
+}
+compose_convert config --quiet
+compose_convert build api worker media-executor youtube-producer youtube-egress
+compose_convert up --no-build -d --wait db
+compose_convert run --rm --no-deps provision \
+  /app/.venv/bin/python -m uvibe.bootstrap.migrate provision --if-uninitialized
+compose_convert run --rm --no-deps migrate
+compose_convert up --no-build -d --wait api worker maintenance
+```
+
+The local profile accepts individual HTTPS watch, short-link and Shorts URLs. It selects one directly signed WebM/Opus audio stream with a declared size up to 1.25 MiB and duration up to 285 seconds. The executor accepts one 48 kHz mono or stereo Opus stream and produces mono 16 kHz, 32 kb/s MP3 up to 1.125 MiB. The acquisition ledger allows 8 MiB total including any unsettled reservations and retained seals. The producer has an 8-second child wall timeout and 4 CPU seconds. The executor uses the 15-second default processing budget for inspection, conversion, and output validation. The acquisition authority expires after ten minutes. The 285-second local ceiling comes from the existing extended executor budget. Establish supported production duration, format coverage, output quality, concurrency, and storage capacity before deploying this policy.
+
+After approval, set `VIDEO_ID_1` and `VIDEO_ID_2` to the two distinct real non-music video IDs selected for the run. Use `jq`, `ffmpeg`, and the following commands to capture each submission, terminal job status, download response, and full decode. Keep the resulting directory as the verification evidence for the run.
+
+```sh
+set -eu
+: "${VIDEO_ID_1:?Set the first approved real video ID}"
+: "${VIDEO_ID_2:?Set the second approved real video ID}"
+test "$VIDEO_ID_1" != "$VIDEO_ID_2"
+evidence=$(mktemp -d)
+base="http://127.0.0.1:${UVIBE_HTTP_PORT:-8000}"
+for video in "$VIDEO_ID_1" "$VIDEO_ID_2"; do
+  printf '%s\n' "$video" | LC_ALL=C grep -Eq '^[A-Za-z0-9_-]{11}$'
+  request=$(jq -nc --arg url "https://www.youtube.com/watch?v=$video" \
+    '{operation:"extract-mp3",url:$url}')
+  code=$(curl -sS --max-time 10 -D "$evidence/$video.submit.headers" \
+    -o "$evidence/$video.submit.json" -w '%{http_code}' \
+    -H 'Content-Type: application/json' -H "Idempotency-Key: $(uuidgen)" \
+    --data "$request" "$base/conversions")
+  test "$code" = 202
+  id=$(jq -er '.id' "$evidence/$video.submit.json")
+  for attempt in $(seq 1 90); do
+    curl -fsS --max-time 5 "$base/conversions/$id" > "$evidence/$video.job.json"
+    case $(jq -er '.state' "$evidence/$video.job.json") in
+      succeeded) break ;;
+      failed|cancelled) cat "$evidence/$video.job.json" >&2; exit 1 ;;
+    esac
+    sleep 1
+  done
+  result=$(jq -er 'select(.state == "succeeded") | .result_url' "$evidence/$video.job.json")
+  response=$(curl -sS --max-time 35 -D "$evidence/$video.download.headers" \
+    -o "$evidence/$video.mp3" -w '%{http_code} %{content_type}' "$base$result")
+  test "$response" = '200 audio/mpeg'
+  ffmpeg -v error -xerror -err_detect explode -i "$evidence/$video.mp3" \
+    -map 0:a:0 -f null - > "$evidence/$video.decode.log" 2>&1
+  printf '%s\n' 'Full audio decode passed' >> "$evidence/$video.decode.log"
+done
+printf 'Verification evidence in %s\n' "$evidence"
+```
+
+To roll back, stop the conversion project with `compose_convert stop`, then restore the prior reviewed project and image tags with its existing commands. Keep the conversion project volumes for any queued jobs, protected inputs and published results. Migration 014 is additive to the reviewed runtime, and the separate conversion database retains it.
+
 ## Verify changes
 
 ```sh

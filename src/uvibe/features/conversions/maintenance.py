@@ -9,8 +9,6 @@ from uuid import UUID
 from psycopg import AsyncConnection
 
 from uvibe.features.artifacts.application import (
-    ATTEMPT_BYTES,
-    MAX_ARTIFACT_BYTES,
     MAX_RESERVATIONS,
     Artifact,
     ArtifactInUse,
@@ -228,7 +226,7 @@ class Maintenance:
                 "job_id": row["job_id"],
                 "generation": row["generation"],
                 "artifact_id": row["artifact_id"],
-                "released_bytes": (MAX_ARTIFACT_BYTES if visible else ATTEMPT_BYTES)
+                "released_bytes": self.store.max_artifact_bytes * (1 if visible else 2)
                 if delay is None
                 else 0,
                 "storage_errno": storage_errno,
@@ -298,7 +296,7 @@ class Maintenance:
                             "UPDATE uvibe.attempts SET reserved = false WHERE dispatch_id = %s",
                             (row["dispatch_id"],),
                         )
-                        released = MAX_ARTIFACT_BYTES
+                        released = self.store.max_artifact_bytes
                 except ArtifactInUse:
                     event, delay = "artifact_deletion_waiting_for_readers", 5
                 except (OSError, InvalidArtifact) as exc:

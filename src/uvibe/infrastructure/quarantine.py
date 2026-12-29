@@ -90,6 +90,12 @@ class LocalInputs:
     boundary_id: UUID
     input_limit: int = MAX_INPUT_BYTES
 
+    def can_protect(self, size: int) -> bool:
+        space = os.fstatvfs(self.root)
+        return 0 < size <= self.input_limit and (
+            space.f_bavail * space.f_frsize >= size + 1024**2 and space.f_favail >= 4
+        )
+
     @contextmanager
     def _directory(self, object_id: UUID) -> Iterator[int]:
         with directory_fd(object_id.hex, self.root) as directory:

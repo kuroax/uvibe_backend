@@ -149,6 +149,11 @@ def migration_scripts() -> tuple[tuple[str, str, str], ...]:
             .joinpath("013_youtube_discovery.sql")
             .read_text(),
         ),
+        (
+            "business",
+            "014",
+            files("uvibe.infrastructure.database").joinpath("014_youtube_policy.sql").read_text(),
+        ),
     )
 
 

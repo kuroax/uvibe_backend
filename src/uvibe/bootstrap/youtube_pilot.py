@@ -43,6 +43,17 @@ from uvibe.infrastructure.processes import supervise_command
 from uvibe.infrastructure.quarantine import LocalInputs, LocalQuarantine
 from uvibe.pilot_media import PilotProcessingProfile
 
+_TRANSFER_FAILURES = {
+    Outcome.RESOURCE: Failure.RESOURCE,
+    Outcome.DEADLINE: Failure.DEADLINE,
+}
+_POLICY_FAILURES = _TRANSFER_FAILURES | {
+    Outcome.DENIED: Failure.PROCESS,
+    Outcome.RATE_LIMITED: Failure.RESOURCE,
+    Outcome.FAILED: Failure.PROCESS,
+    Outcome.EXIT_UNCONFIRMED: Failure.PROCESS,
+}
+
 
 class PrepareMedia(Protocol):
     async def __call__(
@@ -269,7 +280,8 @@ class YouTubePilot:
             and self.guest.runtime
             == (
                 "network-none-local"
-                if self.processing_profile == PilotProcessingProfile.LOCAL_WEBM_4S
+                if self.processing_profile
+                in {PilotProcessingProfile.LOCAL_WEBM_4S, PilotProcessingProfile.YOUTUBE_WEBM}
                 else "dedicated-linux-arm64-guest"
             )
             and self.guest.review_id == grant.review_id
@@ -300,10 +312,13 @@ class YouTubePilot:
             raise ProcessingFailed(Failure.UNSUPPORTED)
 
         with self.quarantine.access() as files:
+            policy_conversion = self.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
             sealed = await self.ledger.reference(
                 grant.acquisition_id, self.principal, files.boundary_id
             )
             if sealed is None:
+                if policy_conversion and not files.can_protect(grant.max_bytes):
+                    raise ProcessingFailed(Failure.STORAGE)
                 boundary_id = uuid4()
                 if not await self.ledger.admit(
                     grant,
@@ -312,7 +327,8 @@ class YouTubePilot:
                     conversion_token=attempt.token,
                 ):
                     raise ProcessingFailed(
-                        await self._denial(grant.acquisition_id) or Failure.UNSUPPORTED
+                        await self._denial(grant.acquisition_id)
+                        or (Failure.RESOURCE if policy_conversion else Failure.UNSUPPORTED)
                     )
                 token = await self.ledger.claim(
                     grant,
@@ -345,12 +361,10 @@ class YouTubePilot:
                         await self.ledger.fail(grant.acquisition_id, token, receipt.value)
                         if receipt == Outcome.STOPPED and not await checkpoint():
                             return None
+                        failures = _POLICY_FAILURES if policy_conversion else _TRANSFER_FAILURES
                         raise ProcessingFailed(
                             await self._denial(grant.acquisition_id)
-                            or {
-                                Outcome.RESOURCE: Failure.RESOURCE,
-                                Outcome.DEADLINE: Failure.DEADLINE,
-                            }.get(receipt, Failure.UNSUPPORTED)
+                            or failures.get(receipt, Failure.UNSUPPORTED)
                         )
                     if not await self.ledger.accept(grant, token, receipt):
                         await self.ledger.fail(grant.acquisition_id, token, "pilot_handoff_failed")
@@ -471,5 +485,7 @@ class YouTubePilot:
             return Outcome.FAILED
         except GuestExitUnconfirmed:
             return Outcome.EXIT_UNCONFIRMED
-        except AcquisitionRejected, InvalidQuarantineInput, OSError, TimeoutError:
+        except TimeoutError:
+            return Outcome.DEADLINE
+        except AcquisitionRejected, InvalidQuarantineInput, OSError:
             return Outcome.FAILED

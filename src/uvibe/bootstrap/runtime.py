@@ -8,6 +8,7 @@ from pathlib import Path
 from psycopg_pool import AsyncConnectionPool
 
 from uvibe.config import Settings
+from uvibe.features.artifacts.application import MAX_ARTIFACT_BYTES
 from uvibe.features.artifacts.storage import PrivateStorage
 from uvibe.features.conversions.application import DatabaseUnavailable
 from uvibe.features.conversions.persistence import PostgresJobs, one
@@ -18,13 +19,19 @@ logger = logging.getLogger(__name__)
 HEALTH = Path("/tmp/uvibe-runtime-health")  # noqa: S108 - private container tmpfs
 
 
+def artifact_storage(settings: Settings) -> PrivateStorage:
+    return PrivateStorage(
+        settings.storage_root, max_artifact_bytes=settings.artifact_max_bytes or MAX_ARTIFACT_BYTES
+    )
+
+
 def job_store(
     pool: AsyncConnectionPool,
     queue: Queue,
     settings: Settings,
     storage: PrivateStorage | None = None,
 ) -> PostgresJobs:
-    storage = storage or PrivateStorage(settings.storage_root)
+    storage = storage or artifact_storage(settings)
     return PostgresJobs(
         pool,
         queue,

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from dns.asyncresolver import Resolver
 from dns.exception import DNSException
+from dns.exception import Timeout as DNSTimeout
 from dns.rdatatype import RdataType
 from mitmproxy import ctx, http
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
@@ -203,6 +204,11 @@ class Proxy:
                     request.headers.pop(name, None)
             else:
                 request.headers.pop("cookie", None)
+            if (
+                route == "player"
+                and self.policy.grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
+            ):
+                request.headers["accept-encoding"] = "identity"
             flow.metadata["pilot_audio"] = resource
             flow.metadata["pilot_route"] = route
             self.authorized.add(host)
@@ -232,9 +238,15 @@ class Proxy:
             server.address = (peers[0], port)
             server.sni = host
             self.trace("upstream DNS and numeric destination approved")
-        except DNSException, OSError, ValueError, TimeoutError:
+        except (DNSException, OSError, ValueError, TimeoutError) as exc:
             server.error = "pilot upstream denied"
-            self.record_failure("local_egress_denied")
+            if isinstance(exc, (DNSTimeout, TimeoutError)) and (
+                self.policy.grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
+            ):
+                self.record_failure("provider_timeout", terminal=True)
+                self.close_attempt()
+            else:
+                self.record_failure("local_egress_denied")
             self.trace("upstream DNS or numeric destination rejected")
 
     def responseheaders(self, flow: http.HTTPFlow) -> None:
@@ -252,13 +264,18 @@ class Proxy:
             flow.response.headers.pop("set-cookie", None)
         if route is not None:
             self.trace(f"{route} upstream HTTP {status}")
+        http_failure = _HTTP_FAILURES.get(status)
+        if status in {408, 504} and (
+            self.policy.grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
+        ):
+            http_failure = "provider_timeout"
         if self.policy.closed:
             self.reject(flow)
         elif (
-            status in _HTTP_FAILURES or 300 <= status < 400 or (route == "player" and status != 200)
+            http_failure is not None or 300 <= status < 400 or (route == "player" and status != 200)
         ):
-            if status in _HTTP_FAILURES:
-                code = _HTTP_FAILURES[status]
+            if http_failure is not None:
+                code = http_failure
             elif 300 <= status < 400:
                 code = "local_redirect_denied"
             else:
@@ -266,6 +283,13 @@ class Proxy:
             self.record_failure(code, terminal=True)
             self.reject(flow)
             self.close_attempt()
+        elif route == "player" and (
+            self.policy.grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
+            and flow.response.headers.get("content-encoding", "identity") != "identity"
+        ):
+            self.record_failure(PlayerResponseCode.INVALID_RESPONSE.value, terminal=True)
+            self.close_attempt()
+            flow.kill()
         elif self.policy.grant.discover_cdn and isinstance(
             resource := flow.metadata.get("pilot_audio"), AudioResource
         ):
@@ -393,7 +417,8 @@ def load_proxy() -> list[Proxy | MissingGrant]:
                 grant = AttemptGrant.decode(source.read(HEADER_BYTES + 1))
             if (not ATTEMPT_DIR and grant.processing_profile is None) or (
                 ATTEMPT_DIR
-                and grant.processing_profile is PilotProcessingProfile.LOCAL_WEBM_4S
+                and grant.processing_profile
+                in {PilotProcessingProfile.LOCAL_WEBM_4S, PilotProcessingProfile.YOUTUBE_WEBM}
                 and local_pilot_scope(grant.hosts, live=True, discover_cdn=grant.discover_cdn)
             ):
                 return [Proxy(grant)]

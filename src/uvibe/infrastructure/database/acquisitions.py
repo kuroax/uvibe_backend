@@ -29,6 +29,7 @@ from uvibe.pilot_media import PilotProcessingProfile
 # Serialized admission, independent of the output artifact budget.
 _ADMISSION_LOCK = 8391045576241005
 _MAX_RESERVED_BYTES = 1024 * 1024
+_YOUTUBE_RESERVED_BYTES = 8 * 1024 * 1024
 _MAX_RESERVED = 128
 _MAX_OUTSTANDING = 4
 _BATCH = 16
@@ -219,6 +220,22 @@ class PostgresAcquisitions:
         return _pilot_grant(row) if row is not None else None
 
     @staticmethod
+    async def youtube_policy_acquisition(
+        conn: AsyncConnection[Any], principal: Principal, video: YouTubeVideo, existing: UUID | None
+    ) -> UUID | None:
+        result = await conn.execute(
+            "SELECT uvibe.youtube_policy_acquisition(%s, %s, %s, %s)",
+            (
+                principal.id,
+                video.video_id,
+                existing,
+                PilotProcessingProfile.YOUTUBE_WEBM.limits.input_bytes,
+            ),
+        )
+        row = await result.fetchone()
+        return row[0] if row is not None else None
+
+    @staticmethod
     async def live_pilot_grants(
         conn: AsyncConnection[Any], principal: Principal, video: YouTubeVideo, key: str
     ) -> list[PilotNetworkGrant]:
@@ -251,15 +268,19 @@ class PostgresAcquisitions:
             row = await result.fetchone()
         return str(row[0]) if row is not None and row[0] is not None else None
 
-    async def confirm_local_producer_idle(self, boundary_id: UUID) -> None:
+    async def confirm_local_producer_idle(
+        self,
+        boundary_id: UUID,
+        profile: PilotProcessingProfile = PilotProcessingProfile.LOCAL_WEBM_4S,
+    ) -> None:
         """The exclusive local Worker has joined the producer's idle barrier."""
         async with self.pool.connection() as conn:
             await conn.execute(
                 """UPDATE uvibe.acquisitions
                    SET fetch_exited_at = clock_timestamp(), fetch_reserved_bytes = 0
-                   WHERE boundary_id = %s AND processing_profile = 'local-webm-4s'
+                   WHERE boundary_id = %s AND processing_profile = %s
                      AND fetch_reserved_bytes > 0 AND fetch_exited_at IS NULL""",
-                (boundary_id,),
+                (boundary_id, profile.value),
             )
 
     async def admit(
@@ -284,11 +305,11 @@ class PostgresAcquisitions:
         reserved_bytes = max_bytes * (1 if local else 2)
         fetch_bytes = max_bytes if fetch_boundary_id is not None else 0
         profile = grant.processing_profile if isinstance(grant, PilotNetworkGrant) else None
-        reservation_limit = (
-            profile.limits.acquisition_reservation_bytes
-            if profile == PilotProcessingProfile.SYNTHETIC_WEBM_285S
-            else _MAX_RESERVED_BYTES
-        )
+        reservation_limit = _MAX_RESERVED_BYTES
+        if profile == PilotProcessingProfile.SYNTHETIC_WEBM_285S:
+            reservation_limit = profile.limits.acquisition_reservation_bytes
+        elif profile == PilotProcessingProfile.YOUTUBE_WEBM:
+            reservation_limit = _YOUTUBE_RESERVED_BYTES
         attempt_authorized = (
             f"EXISTS (SELECT 1 {_LIVE_ATTEMPT} AND t.token = %s)" if pilot else "%s::uuid IS NULL"
         )

@@ -6,6 +6,8 @@ from typing import Literal, Self
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from uvibe.pilot_media import PilotProcessingProfile
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -23,6 +25,11 @@ class Settings(BaseSettings):
     database_name: str = "uvibe"
     database_password: SecretStr | None = None
     storage_root: Path = Path("/state")
+    artifact_max_bytes: int | None = Field(
+        default=None,
+        ge=PilotProcessingProfile.LOCAL_WEBM_4S.limits.output_bytes,
+        le=PilotProcessingProfile.YOUTUBE_WEBM.limits.output_bytes,
+    )
     max_reserved_attempts: int = Field(default=128, ge=2, le=4096)
     max_reserved_bytes: int = Field(default=16 * 1024**2, ge=128 * 1024, le=512 * 1024**2)
     storage_headroom_bytes: int = Field(default=64 * 1024**2, ge=0, le=16 * 1024**3)
@@ -42,4 +49,9 @@ class Settings(BaseSettings):
             raise ValueError("trusted jobs require a database password")
         if not self.storage_root.is_absolute():
             raise ValueError("storage root must be absolute")
+        if self.artifact_max_bytes is not None:
+            if not self.trusted_jobs:
+                raise ValueError("custom artifact limits require local workloads")
+            if self.max_reserved_bytes < 2 * self.artifact_max_bytes:
+                raise ValueError("artifact storage budget must cover two copies")
         return self

@@ -269,7 +269,10 @@ def test_sensitive_url_components_are_omitted_from_logs_and_errors(
         "https://www.youtube.com/watch?v=AbC_12-DeFA",
         "HTTPS://WWW.YouTube.Com:443/watch?v=AbC_12-DeFA",
         "https://youtu.be/AbC_12-DeFA",
+        "https://youtu.be/AbC_12-DeFA?si=share&t=12s",
         "https://youtube.com/shorts/AbC_12-DeFA",
+        "https://www.youtube.com/shorts/AbC_12-DeFA?feature=shared",
+        "https://www.youtube.com/watch?v=AbC_12-DeFA&si=share",
         "https://www.youtube.com/shorts/AbC_12-DeFA",
     ],
 )
@@ -338,7 +341,8 @@ def test_youtube_watch_discards_playback_context(query: str) -> None:
         "https://youtube.com/shorts/AbC_12-DeFA/",
         "https://youtube.com/%73horts/AbC_12-DeFA",
         "https://youtu.be/AbC_12-DeFA?",
-        "https://youtu.be/AbC_12-DeFA?si=share",
+        "https://youtu.be/AbC_12-DeFA?si=share&si=duplicate",
+        "https://youtu.be/AbC_12-DeFA?v=AbC_12-DeFA",
         "https://youtu.be/extra/AbC_12-DeFA",
     ],
 )

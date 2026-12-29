@@ -18,6 +18,7 @@ from uvibe.features.conversions.media import (
 )
 from uvibe.infrastructure.multimedia.ffmpeg import require_webm_header
 from uvibe.infrastructure.multimedia.inspection import parse_probe, parse_progress
+from uvibe.pilot_media import PilotProcessingProfile
 
 
 def test_probe_maps_typed_metadata_and_tolerates_unknown_optional_values() -> None:
@@ -190,3 +191,21 @@ def test_webm_pilot_plan_requires_one_bounded_mono_opus_stream() -> None:
         with pytest.raises(ProcessingFailed) as error:
             plan_pilot_webm(candidate)
         assert error.value.failure == Failure.UNSUPPORTED
+
+
+def test_youtube_webm_plan_accepts_stereo_within_the_profile_duration() -> None:
+    limits = PilotProcessingProfile.YOUTUBE_WEBM.limits
+    stereo = Stream(0, StreamType.AUDIO, "opus", sample_rate=48000, channels=2)
+    source = Media(Container.WEBM, 60, 384 * 1024, (stereo,))
+    assert (
+        plan_pilot_webm(
+            source, max_seconds=limits.media_seconds, max_channels=limits.max_input_channels
+        ).audio
+        == stereo
+    )
+    with pytest.raises(ProcessingFailed):
+        plan_pilot_webm(
+            replace(source, duration=limits.media_seconds + 1),
+            max_seconds=limits.media_seconds,
+            max_channels=limits.max_input_channels,
+        )

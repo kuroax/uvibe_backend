@@ -62,39 +62,54 @@ def test_only_expected_video_may_request_player_metadata() -> None:
         policy.authorize("GET", "https://127.0.0.1/", b"")
 
 
-def test_discovery_binds_the_first_media_request_to_the_exact_signed_url() -> None:
+@pytest.mark.parametrize(
+    "profile", [PilotProcessingProfile.LOCAL_WEBM_4S, PilotProcessingProfile.YOUTUBE_WEBM]
+)
+def test_discovery_binds_the_first_media_request_to_the_exact_signed_url(
+    profile: PilotProcessingProfile,
+) -> None:
     current = attempt_grant()
     with pytest.raises(ValueError, match="invalid pilot limits"):
         replace(current, hosts=())
     grant = replace(
         current,
         hosts=(),
-        processing_profile=PilotProcessingProfile.LOCAL_WEBM_4S,
+        review_id=current.acquisition_id
+        if profile is PilotProcessingProfile.YOUTUBE_WEBM
+        else current.review_id,
+        processing_profile=profile,
+        max_bytes=profile.limits.input_bytes,
+        max_seconds=profile.limits.media_seconds,
         discover_cdn=True,
     )
     assert AttemptGrant.decode(grant.encode()) == grant
     policy = PilotPolicy(grant)
-    url = address(sig="signed")
-    alternate = address(id="second", sig="signed")
+    size = 120 if profile is PilotProcessingProfile.LOCAL_WEBM_4S else 70000
+    url = address(clen=str(size), sig="signed")
+    alternate = address(clen=str(size), id="second", sig="signed")
     assert not policy.permits_host(CDN)
     with pytest.raises(Denied):
         policy.authorize("GET", VIDEO.canonical_url, b"")
     policy.authorize("POST", PLAYER, json.dumps({"videoId": VIDEO.video_id}).encode())
     policy.observe_player(
         player(
-            videoDetails={"videoId": VIDEO.video_id, "isLiveContent": False, "lengthSeconds": "4"},
+            videoDetails={
+                "videoId": VIDEO.video_id,
+                "isLiveContent": False,
+                "lengthSeconds": str(grant.max_seconds),
+            },
             streamingData={
                 "adaptiveFormats": [
                     {
                         "mimeType": 'audio/webm; codecs="opus"',
                         "itag": 251,
-                        "contentLength": "120",
+                        "contentLength": str(size),
                         "url": url,
                     },
                     {
                         "mimeType": 'audio/webm; codecs="opus"',
                         "itag": 251,
-                        "contentLength": "120",
+                        "contentLength": str(size),
                         "url": alternate,
                     },
                 ]
@@ -102,7 +117,7 @@ def test_discovery_binds_the_first_media_request_to_the_exact_signed_url() -> No
         )
     )
     with pytest.raises(Denied):
-        policy.authorize("GET", address(n="changed", sig="signed"), b"")
+        policy.authorize("GET", address(clen=str(size), n="changed", sig="signed"), b"")
     resource = policy.authorize("GET", url, b"", "bytes=0-59")
     assert resource is not None and resource.resource_sha256 == discovered_resource(url)
     with pytest.raises(Denied):

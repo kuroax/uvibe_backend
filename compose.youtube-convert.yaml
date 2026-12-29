@@ -1,0 +1,40 @@
+# Apply after compose.yaml, compose.youtube.yaml and compose.youtube-live.yaml.
+name: uvibe-youtube-convert
+
+x-conversion: &conversion
+  UVIBE_YOUTUBE_ACQUISITION_POLICY: ${UVIBE_YOUTUBE_ACQUISITION_POLICY:?Set the approved YouTube acquisition policy}
+  UVIBE_YOUTUBE_ACQUISITION_ONLY: "false"
+  UVIBE_ARTIFACT_MAX_BYTES: "1179648"
+
+x-profile: &profile
+  UVIBE_YOUTUBE_PROCESSING_PROFILE: youtube-webm
+
+services:
+  api:
+    environment: *conversion
+
+  worker:
+    environment: *conversion
+
+  maintenance:
+    environment:
+      UVIBE_ARTIFACT_MAX_BYTES: "1179648"
+
+  youtube-authorize:
+    environment: *conversion
+
+  youtube-producer:
+    environment: *profile
+    tmpfs: !override
+      - "/scratch:size=2m,nr_inodes=64,mode=0711,nosuid,nodev,noexec"
+    ulimits:
+      fsize: 1310720
+
+  youtube-egress:
+    environment: *profile
+
+  media-executor:
+    command: [/usr/local/bin/python, -m, uvibe.infrastructure.multimedia.executor,
+              --processing-profile, youtube-webm]
+    tmpfs: !override
+      - "/scratch:size=2490368,nr_inodes=64,mode=0700,uid=10003,gid=10001,nosuid,nodev,noexec"

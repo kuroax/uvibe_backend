@@ -12,12 +12,14 @@ from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
 from uvibe.features.media_sources.pilot_attempt import (
+    DOWNLOAD_SECONDS,
     HEADER_BYTES,
     SOURCE_NAME,
     AttemptGrant,
     Outcome,
 )
 from uvibe.features.media_sources.youtube_pilot import discovered_resource
+from uvibe.pilot_media import PilotProcessingProfile
 
 
 class Rejected(Exception):
@@ -117,7 +119,11 @@ def acquire(
         "outtmpl": str(output),
         "format": select,
         "match_filter": match,
-        "socket_timeout": 3,
+        "socket_timeout": (
+            DOWNLOAD_SECONDS
+            if grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
+            else 3
+        ),
         "retries": 0,
         "extractor_retries": 0,
         "fragment_retries": 0,

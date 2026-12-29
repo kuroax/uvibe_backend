@@ -1,9 +1,10 @@
-"""Authority for one reviewed network acquisition of a YouTube video."""
+"""Authority for one network acquisition of a YouTube video."""
 
 import hashlib
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from enum import StrEnum
 from uuid import UUID
 
 from uvibe.features.media_sources.scoped import MAX_INPUT_BYTES, Principal
@@ -14,6 +15,10 @@ from uvibe.pilot_media import PilotProcessingProfile
 PILOT_VIDEO = YouTubeVideo("mwC_neW0v-c")
 SYNTHETIC_PILOT_HOST = "rr1---sn-test.googlevideo.com"
 CDN_HOST = re.compile(r"rr?[0-9]{1,4}---sn-[a-z0-9-]{1,63}\.googlevideo\.com")
+
+
+class YouTubeAcquisitionPolicy(StrEnum):
+    DIRECT_PLAYER_WEBM = "direct-player-webm"
 
 
 def local_pilot_scope(hosts: tuple[str, ...], *, live: bool, discover_cdn: bool = False) -> bool:
@@ -74,14 +79,23 @@ class PilotNetworkGrant:
         if (
             not 0 < self.max_bytes <= input_limit
             or (
-                self.processing_profile == PilotProcessingProfile.LOCAL_WEBM_4S
+                self.processing_profile
+                in {PilotProcessingProfile.LOCAL_WEBM_4S, PilotProcessingProfile.YOUTUBE_WEBM}
                 and self.max_bytes != input_limit
+            )
+            or (
+                self.processing_profile == PilotProcessingProfile.YOUTUBE_WEBM
+                and (not self.discover_cdn or self.review_id != self.acquisition_id)
             )
             or type(self.discover_cdn) is not bool
             or (
                 self.discover_cdn
                 and (
-                    self.processing_profile != PilotProcessingProfile.LOCAL_WEBM_4S
+                    self.processing_profile
+                    not in {
+                        PilotProcessingProfile.LOCAL_WEBM_4S,
+                        PilotProcessingProfile.YOUTUBE_WEBM,
+                    }
                     or self.destination_hosts
                 )
             )

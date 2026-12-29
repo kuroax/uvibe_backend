@@ -21,13 +21,12 @@ SOCKET = "/run/uvibe-youtube/acquire.sock"
 SOURCE_NAME = "source.webm"
 DOWNLOAD_SECONDS = 8
 RECEIPT_SECONDS = DOWNLOAD_SECONDS + 5
-PROFILE_INPUT_BYTES = 64 * 1024
-PROFILE_MEDIA_SECONDS = 4
 
 
 class Outcome(StrEnum):
     OK = "ok"
     DENIED = "provider_denied"
+    RATE_LIMITED = "provider_rate_limited"
     UNSUPPORTED = "unsupported_media"
     IDENTITY = "source_mismatch"
     RESOURCE = "resource_exhausted"
@@ -91,15 +90,28 @@ class AttemptGrant:
         if self.processing_profile == PilotProcessingProfile.SYNTHETIC_WEBM_285S:
             if self.video != PILOT_VIDEO or self.hosts != (SYNTHETIC_PILOT_HOST,):
                 raise ValueError("invalid synthetic pilot scope")
-            limits = self.processing_profile.limits
-            byte_limit, duration_limit = limits.input_bytes, limits.media_seconds
-        else:
-            byte_limit, duration_limit = PROFILE_INPUT_BYTES, PROFILE_MEDIA_SECONDS
+        limits = (self.processing_profile or PilotProcessingProfile.LOCAL_WEBM_4S).limits
         if (
             type(self.discover_cdn) is not bool
             or (
+                self.processing_profile == PilotProcessingProfile.YOUTUBE_WEBM
+                and (
+                    not self.discover_cdn
+                    or self.review_id != self.acquisition_id
+                    or self.max_bytes != limits.input_bytes
+                    or self.max_seconds != limits.media_seconds
+                )
+            )
+            or (
                 self.discover_cdn
-                and (self.processing_profile != PilotProcessingProfile.LOCAL_WEBM_4S or self.hosts)
+                and (
+                    self.processing_profile
+                    not in {
+                        PilotProcessingProfile.LOCAL_WEBM_4S,
+                        PilotProcessingProfile.YOUTUBE_WEBM,
+                    }
+                    or self.hosts
+                )
             )
             or (not self.discover_cdn and not 1 <= len(self.hosts) <= 4)
             or len(set(self.hosts)) != len(self.hosts)
@@ -108,9 +120,9 @@ class AttemptGrant:
                 for host in self.hosts
             )
             or type(self.max_bytes) is not int
-            or not 0 < self.max_bytes <= byte_limit
+            or not 0 < self.max_bytes <= limits.input_bytes
             or type(self.max_seconds) is not int
-            or not 0 < self.max_seconds <= duration_limit
+            or not 0 < self.max_seconds <= limits.media_seconds
         ):
             raise ValueError("invalid pilot limits")
 

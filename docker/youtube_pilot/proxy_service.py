@@ -8,17 +8,34 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from policy import PlayerResponseCode
 from proxy_channel import CONTROL, PROXY_HOST, PROXY_PORT, STREAM, relay
 
 from uvibe.features.media_sources.pilot_attempt import (
     HEADER_BYTES,
     RECEIPT_SECONDS,
     AttemptGrant,
+    Outcome,
     frame,
     read_frame,
 )
 from uvibe.features.media_sources.youtube_pilot import local_pilot_scope
 from uvibe.pilot_media import PilotProcessingProfile
+
+_JOB_FAILURES = {
+    "provider_rate_limited": Outcome.RATE_LIMITED,
+    "provider_timeout": Outcome.DEADLINE,
+    "provider_authentication_required": Outcome.DENIED,
+    "provider_denial_http": Outcome.DENIED,
+    PlayerResponseCode.AGE_CHECK_REQUIRED: Outcome.DENIED,
+    PlayerResponseCode.CONTENT_CHECK_REQUIRED: Outcome.DENIED,
+    PlayerResponseCode.LOGIN_REQUIRED: Outcome.DENIED,
+    PlayerResponseCode.UNPLAYABLE: Outcome.DENIED,
+    PlayerResponseCode.PROVIDER_ERROR: Outcome.DENIED,
+    PlayerResponseCode.PROVIDER_OFFLINE: Outcome.UNSUPPORTED,
+    PlayerResponseCode.NO_ELIGIBLE_AUDIO: Outcome.UNSUPPORTED,
+    PlayerResponseCode.UNSUPPORTED_DURATION: Outcome.UNSUPPORTED,
+}
 
 
 @asynccontextmanager
@@ -106,11 +123,13 @@ async def ready(root: Path, process: asyncio.subprocess.Process) -> str:
 
 
 async def run_attempt(
-    grant: AttemptGrant, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    grant: AttemptGrant,
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    profile: PilotProcessingProfile,
 ) -> None:
-    if (
-        grant.processing_profile is not PilotProcessingProfile.LOCAL_WEBM_4S
-        or not local_pilot_scope(grant.hosts, live=True, discover_cdn=grant.discover_cdn)
+    if grant.processing_profile is not profile or not local_pilot_scope(
+        grant.hosts, live=True, discover_cdn=grant.discover_cdn
     ):
         raise ValueError("invalid live egress grant")
 
@@ -126,17 +145,28 @@ async def run_attempt(
                 finished = await reader.readline() == b"finish\n" and process.returncode is None
 
         failure = root / "failure-code"
+        code = None
         if failure.is_file():
-            print(f"pilot_egress {failure.read_text(encoding='ascii').strip()}", flush=True)
+            code = failure.read_text(encoding="ascii").strip()
+            print(f"pilot_egress {code}", flush=True)
         if finished:
             claim = root / "proxy.json"
             fields = read_frame(claim.read_bytes() + b"\n") if claim.is_file() else {}
+            if (
+                not fields
+                and profile is PilotProcessingProfile.YOUTUBE_WEBM
+                and code in _JOB_FAILURES
+            ):
+                fields = {"outcome": _JOB_FAILURES[code]}
             writer.write(frame(fields))
             await writer.drain()
 
 
 async def serve() -> None:
     active = asyncio.Lock()
+    profile = PilotProcessingProfile(os.getenv("UVIBE_YOUTUBE_PROCESSING_PROFILE", "local-webm-4s"))
+    if profile not in {PilotProcessingProfile.LOCAL_WEBM_4S, PilotProcessingProfile.YOUTUBE_WEBM}:
+        raise ValueError("invalid egress profile")
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -147,7 +177,7 @@ async def serve() -> None:
                     writer.write(b"{}\n")
                     await writer.drain()
                 else:
-                    await run_attempt(AttemptGrant.decode(request), reader, writer)
+                    await run_attempt(AttemptGrant.decode(request), reader, writer, profile)
         except (OSError, ValueError, TimeoutError, TypeError, KeyError, RecursionError) as error:
             print(f"pilot_egress_session_failed {type(error).__name__}", flush=True)
         finally:

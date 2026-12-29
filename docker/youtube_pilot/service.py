@@ -37,11 +37,14 @@ IPC = Path(SOCKET)
 
 
 async def run_attempt(
-    grant: AttemptGrant, reader: asyncio.StreamReader, *, live: bool
+    grant: AttemptGrant,
+    reader: asyncio.StreamReader,
+    *,
+    live: bool,
+    profile: PilotProcessingProfile,
 ) -> tuple[dict[str, object], bytes]:
     if not local_pilot_scope(grant.hosts, live=live, discover_cdn=grant.discover_cdn) or (
-        grant.processing_profile != PilotProcessingProfile.LOCAL_WEBM_4S
-        and (live or grant.processing_profile is not None)
+        grant.processing_profile != profile and (live or grant.processing_profile is not None)
     ):
         return {"outcome": Outcome.DENIED}, b""
 
@@ -145,6 +148,12 @@ async def run_live(
             claim = read_frame(await reader.readline())
             if await reader.read(1):
                 raise ValueError("unexpected egress response")
+    if grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM and set(claim) == {
+        "outcome"
+    }:
+        outcome = Outcome(claim["outcome"])
+        if outcome in {Outcome.DENIED, Outcome.RATE_LIMITED, Outcome.UNSUPPORTED, Outcome.DEADLINE}:
+            return {"outcome": outcome}, b""
     if response["outcome"] == Outcome.OK:
         receipt = HandoffReceipt.verify(
             {key: value for key, value in response.items() if key != "outcome"}, grant
@@ -159,6 +168,12 @@ async def serve() -> None:
     # Only one trusted Worker can access this socket. Reject pipelined requests.
     active = asyncio.Lock()
     live = os.getenv("UVIBE_YOUTUBE_LIVE") == "true"
+    profile = PilotProcessingProfile(os.getenv("UVIBE_YOUTUBE_PROCESSING_PROFILE", "local-webm-4s"))
+    if profile not in {
+        PilotProcessingProfile.LOCAL_WEBM_4S,
+        PilotProcessingProfile.YOUTUBE_WEBM,
+    } or (profile is PilotProcessingProfile.YOUTUBE_WEBM and not live):
+        raise ValueError("invalid producer profile")
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -176,7 +191,7 @@ async def serve() -> None:
                     response, payload = {"outcome": Outcome.OK}, b""
                 else:
                     grant = AttemptGrant.decode(request)
-                    response, payload = await run_attempt(grant, reader, live=live)
+                    response, payload = await run_attempt(grant, reader, live=live, profile=profile)
                     response["boundary_id"] = grant.boundary_id
                 # A receipt is sent only after the child and scratch have been removed.
                 async with asyncio.timeout(1):

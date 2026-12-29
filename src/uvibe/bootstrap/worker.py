@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from psycopg_pool import AsyncConnectionPool
 
-from uvibe.bootstrap.runtime import HEALTH, healthcheck, job_store, worker_health
+from uvibe.bootstrap.runtime import HEALTH, artifact_storage, healthcheck, job_store, worker_health
 from uvibe.config import Settings
 from uvibe.features.artifacts.storage import PrivateStorage
 from uvibe.features.conversions.application import ExecuteConversion, Processor
@@ -44,7 +44,7 @@ async def run(
     ):
         raise ValueError("the worker must be the main child of init in a dedicated container")
     HEALTH.unlink(missing_ok=True)
-    storage = PrivateStorage(settings.storage_root)
+    storage = artifact_storage(settings)
     storage.initialize()
     boundary = uuid4()
 

@@ -283,17 +283,23 @@ class PostgresJobs:
     async def submit(self, key: str, workload: Workload) -> Job:
         async with self.transaction() as conn:
             await self.lock_admission(conn)
-            return await self._submit(conn, key, workload)
+            existing = await self.fetch_job(conn, key=key)
+            return await self._submit(conn, key, workload, existing)
 
     async def submit_resolved(
-        self, key: str, resolve: Callable[[AsyncConnection[Any]], Awaitable[SealedMediaRequest]]
+        self,
+        key: str,
+        resolve: Callable[[AsyncConnection[Any], Workload | None], Awaitable[SealedMediaRequest]],
     ) -> Job:
         async with self.transaction() as conn:
             await self.lock_admission(conn)
-            return await self._submit(conn, key, await resolve(conn))
+            existing = await self.fetch_job(conn, key=key)
+            workload = await resolve(conn, as_workload(existing) if existing is not None else None)
+            return await self._submit(conn, key, workload, existing)
 
-    async def _submit(self, conn: AsyncConnection[Any], key: str, workload: Workload) -> Job:
-        existing = await self.fetch_job(conn, key=key)
+    async def _submit(
+        self, conn: AsyncConnection[Any], key: str, workload: Workload, existing: DictRow | None
+    ) -> Job:
         if existing is not None:
             if as_workload(existing) != workload:
                 raise IdempotencyConflict

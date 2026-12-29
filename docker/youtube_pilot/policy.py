@@ -10,9 +10,9 @@ from urllib.parse import parse_qsl
 from uvibe.features.media_sources.pilot_attempt import AttemptGrant
 from uvibe.features.media_sources.urls import InvalidSourceURL, validate_source_url
 from uvibe.features.media_sources.youtube_pilot import CDN_HOST, discovered_resource
+from uvibe.pilot_media import PilotProcessingProfile
 
 WEB_HOST = "www.youtube.com"
-MAX_AUDIO_BYTES = 32 * 1024**2
 MAX_METADATA_BYTES = 4 * 1024**2
 MAX_REQUESTS = 24
 MAX_FORMATS = 64
@@ -45,6 +45,8 @@ class PlayerResponseCode(StrEnum):
     UNPLAYABLE = "provider_denial_unplayable"
     INVALID_VIDEO = "invalid_player_video"
     INVALID_FORMATS = "invalid_player_formats"
+    NO_ELIGIBLE_AUDIO = "no_eligible_audio"
+    UNSUPPORTED_DURATION = "unsupported_video_duration"
 
 
 _PLAYBACK_FAILURES = {
@@ -205,7 +207,11 @@ def _validated_resources(body: bytes, grant: AttemptGrant) -> tuple[AudioResourc
             or not re.fullmatch(r"[1-9][0-9]{0,8}", duration)
             or int(duration) > grant.max_seconds
         ):
-            raise PlayerResponseDenied(PlayerResponseCode.INVALID_VIDEO)
+            raise PlayerResponseDenied(
+                PlayerResponseCode.UNSUPPORTED_DURATION
+                if grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
+                else PlayerResponseCode.INVALID_VIDEO
+            )
     streaming = response.get("streamingData", {})
     formats = streaming.get("adaptiveFormats", []) if isinstance(streaming, dict) else None
     if not isinstance(formats, list) or len(formats) > MAX_FORMATS:
@@ -222,7 +228,11 @@ def _validated_resources(body: bytes, grant: AttemptGrant) -> tuple[AudioResourc
                 if not grant.discover_cdn:
                     raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS) from None
     if grant.discover_cdn and not resources:
-        raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS)
+        raise PlayerResponseDenied(
+            PlayerResponseCode.NO_ELIGIBLE_AUDIO
+            if grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
+            else PlayerResponseCode.INVALID_FORMATS
+        )
     return tuple(resources)
 
 
