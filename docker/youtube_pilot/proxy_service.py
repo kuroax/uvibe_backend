@@ -110,7 +110,7 @@ async def run_attempt(
 ) -> None:
     if (
         grant.processing_profile is not PilotProcessingProfile.LOCAL_WEBM_4S
-        or not local_pilot_scope(grant.hosts, live=True)
+        or not local_pilot_scope(grant.hosts, live=True, discover_cdn=grant.discover_cdn)
     ):
         raise ValueError("invalid live egress grant")
 

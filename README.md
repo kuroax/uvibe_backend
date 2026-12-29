@@ -104,7 +104,7 @@ With Docker, Compose, Buildx, Make, and `python3` available, supply the database
 
 `make stop` stops the `uvibe-youtube-live` project and preserves its volumes. Both commands use the same Compose configuration and image overrides. `make dev` reuses existing tags. After changing build inputs, select fresh tags through the image overrides or rebuild the configured tags.
 
-For an acquisition, use an approved individual, non-live video and one to four exact reviewed `googlevideo.com` CDN hosts. The live overlay enforces acquisition-only mode with limits of four seconds and 64 KiB of WebM/Opus audio. Set `UVIBE_YOUTUBE_PRINCIPAL` to the reviewed principal UUID. `youtube-authorize` writes the grant to PostgreSQL and prints its acquisition UUID. Register immediately before submitting because the grant expires after ten minutes. Set `REVIEWED_CDN_HOSTS` to a shell array of the exact hosts, and take `VIDEO_ID`, `REVIEW_UUID`, and `APPROVED_URL` from the same review. [Access and content review](docs/security/youtube-acquisition.md#provider-access-and-content-rights).
+For an acquisition, use an approved individual, non-live video. The live overlay enforces acquisition-only mode with limits of four seconds and 64 KiB of WebM/Opus audio. Set `UVIBE_YOUTUBE_PRINCIPAL` to the reviewed principal UUID. `youtube-authorize` writes the grant to PostgreSQL and prints its acquisition UUID. Register immediately before submitting because the grant expires after ten minutes. Take `VIDEO_ID`, `REVIEW_UUID`, and `APPROVED_URL` from the same review. Supply one to four exact reviewed CDN hosts or, if the review explicitly permits per-attempt discovery, pass `--discover-cdn` as the sole destination argument. Discovery uses the reviewed video's player metadata and requires a directly signed, eligible WebM/Opus URL. [Access and content review](docs/security/youtube-acquisition.md#provider-access-and-content-rights).
 
 ```sh
 compose_live() {
@@ -113,13 +113,15 @@ compose_live() {
 }
 compose_live run --rm --no-deps youtube-authorize \
   "$VIDEO_ID" "$REVIEW_UUID" "${REVIEWED_CDN_HOSTS[@]}"
+# For a review that explicitly approves discovery, use this registration form instead.
+# compose_live run --rm --no-deps youtube-authorize "$VIDEO_ID" "$REVIEW_UUID" --discover-cdn
 curl --fail-with-body -i "http://127.0.0.1:${UVIBE_HTTP_PORT:-8000}/conversions" \
   -H 'Content-Type: application/json' \
   -H "Idempotency-Key: $REVIEW_UUID" \
   --data "{\"operation\":\"extract-mp3\",\"url\":\"$APPROVED_URL\"}"
 ```
 
-Use the returned job ID to inspect the corresponding `uvibe.acquisitions` row by joining `uvibe.jobs.acquisition_id` to `uvibe.acquisitions.id`. Verify `state = 'sealed'`, `source_id`, `received_bytes`, `sha256`, and `fetch_exited_at <= finished_at`. The protected file is `/quarantine/inputs/<object_id without hyphens>/input` in the Worker. Verify its length and digest there. A successfully sealed acquisition produces `unsupported_media` on the conversion and no result artifact. For a failed acquisition, inspect `uvibe.acquisitions.failure` and the `youtube-egress` service log.
+Use the returned job ID to inspect the corresponding `uvibe.acquisitions` row by joining `uvibe.jobs.acquisition_id` to `uvibe.acquisitions.id`. Verify `state = 'sealed'`, `source_id`, `received_bytes`, `sha256`, and `fetch_exited_at <= finished_at`. A discovery seal also records the SHA-256 of the exact authorized resource URL in `resource_sha256`. The protected file is `/quarantine/inputs/<object_id without hyphens>/input` in the Worker. Verify its length and digest there. A successfully sealed acquisition produces `unsupported_media` on the conversion and no result artifact. For a failed acquisition, inspect `uvibe.acquisitions.failure` and the `youtube-egress` service log.
 
 ## Verify changes
 
@@ -138,6 +140,8 @@ docker buildx build --load --tag uvibe-durable-check:local .
 docker buildx build --load --target worker --tag uvibe-multimedia-check:local .
 docker buildx build --load --target executor --tag uvibe-executor-check:local .
 docker buildx build --load --target verification --tag uvibe-durable-tests:local .
+docker buildx build --load --target youtube-local-verification --tag uvibe-youtube-verification:local .
+docker buildx build --load --target youtube-pilot-egress --tag uvibe-youtube-egress:local .
 docker buildx build --load --target fetch --tag uvibe-fetch-check:local .
 docker buildx build --load --target yt-dlp-evaluation --tag uvibe-yt-dlp-evaluation:local .
 UVIBE_CONTAINER_TESTS=1 uv run --locked pytest -s tests/integration/test_durable_containers.py

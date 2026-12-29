@@ -94,6 +94,7 @@ class GuestReceipt:
     size: int
     sha256: str
     stream: BinaryIO = field(repr=False)
+    resource_sha256: str | None = None
 
 
 class GuestStopped(AcquisitionRejected):
@@ -454,7 +455,7 @@ class YouTubePilot:
                     return Outcome.FAILED
                 if (
                     received.video != grant.video
-                    or not grant.permits_origin(received.origin)
+                    or not grant.permits_origin(received.origin, received.resource_sha256)
                     or not 0 < received.duration <= limits.media_seconds
                     or not 0 < received.size <= limits.input_bytes
                     or not re.fullmatch(r"[0-9a-f]{64}", received.sha256)
@@ -463,7 +464,7 @@ class YouTubePilot:
                 size, sha256 = await files.protect_import(
                     token, chunks(received.stream), received.size, received.sha256
                 )
-                return Receipt(received.origin, size, sha256)
+                return Receipt(received.origin, size, sha256, received.resource_sha256)
         except GuestStopped as exc:
             if await self.ledger.confirm_fetch_exit(boundary_id):
                 return exc.outcome

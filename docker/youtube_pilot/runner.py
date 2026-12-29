@@ -22,7 +22,7 @@ def main() -> None:
     proxy = os.getenv("UVIBE_PILOT_PROXY", "")
     restrict_socket_families(extraction=True, loopback_proxy=bool(proxy))
     try:
-        if not local_pilot_scope(grant.hosts, live=bool(proxy)):
+        if not local_pilot_scope(grant.hosts, live=bool(proxy), discover_cdn=grant.discover_cdn):
             raise Rejected(Outcome.DENIED)
         if proxy:
             result = acquire(grant, workspace, proxy)

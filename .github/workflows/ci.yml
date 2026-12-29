@@ -71,13 +71,16 @@ jobs:
           docker buildx build --load --target verification --tag uvibe-durable-tests:local .
           docker buildx build --load --target youtube-local-verification \
             --tag uvibe-youtube-verification:local .
+          docker buildx build --load --target youtube-pilot-egress \
+            --tag uvibe-youtube-egress:local .
           docker buildx build --load --target fetch --tag uvibe-fetch-check:local .
           docker buildx build --load --target yt-dlp-evaluation --tag uvibe-yt-dlp-evaluation:local .
       - name: Record built image identities
         run: |
           docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{json .RepoDigests}}' \
             uvibe-durable-check:local uvibe-multimedia-check:local uvibe-executor-check:local \
-            uvibe-fetch-check:local uvibe-yt-dlp-evaluation:local uvibe-youtube-verification:local
+            uvibe-fetch-check:local uvibe-yt-dlp-evaluation:local uvibe-youtube-verification:local \
+            uvibe-youtube-egress:local
       - name: Verify durable processing and artifact storage on PostgreSQL and Docker
         env:
           UVIBE_CONTAINER_TESTS: "1"

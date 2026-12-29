@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -14,6 +15,8 @@ from policy import (
 
 from uvibe.features.media_sources.pilot_attempt import AttemptGrant
 from uvibe.features.media_sources.youtube import YouTubeVideo
+from uvibe.features.media_sources.youtube_pilot import discovered_resource
+from uvibe.pilot_media import PilotProcessingProfile
 
 VIDEO = YouTubeVideo("ControlledA")
 CDN = "rr2---sn-example.googlevideo.com"
@@ -57,6 +60,54 @@ def test_only_expected_video_may_request_player_metadata() -> None:
         policy.authorize("GET", VIDEO.canonical_url + "&v=other", b"")
     with pytest.raises(Denied):
         policy.authorize("GET", "https://127.0.0.1/", b"")
+
+
+def test_discovery_binds_the_first_media_request_to_the_exact_signed_url() -> None:
+    current = attempt_grant()
+    with pytest.raises(ValueError, match="invalid pilot limits"):
+        replace(current, hosts=())
+    grant = replace(
+        current,
+        hosts=(),
+        processing_profile=PilotProcessingProfile.LOCAL_WEBM_4S,
+        discover_cdn=True,
+    )
+    assert AttemptGrant.decode(grant.encode()) == grant
+    policy = PilotPolicy(grant)
+    url = address(sig="signed")
+    alternate = address(id="second", sig="signed")
+    assert not policy.permits_host(CDN)
+    with pytest.raises(Denied):
+        policy.authorize("GET", VIDEO.canonical_url, b"")
+    policy.authorize("POST", PLAYER, json.dumps({"videoId": VIDEO.video_id}).encode())
+    policy.observe_player(
+        player(
+            videoDetails={"videoId": VIDEO.video_id, "isLiveContent": False, "lengthSeconds": "4"},
+            streamingData={
+                "adaptiveFormats": [
+                    {
+                        "mimeType": 'audio/webm; codecs="opus"',
+                        "itag": 251,
+                        "contentLength": "120",
+                        "url": url,
+                    },
+                    {
+                        "mimeType": 'audio/webm; codecs="opus"',
+                        "itag": 251,
+                        "contentLength": "120",
+                        "url": alternate,
+                    },
+                ]
+            },
+        )
+    )
+    with pytest.raises(Denied):
+        policy.authorize("GET", address(n="changed", sig="signed"), b"")
+    resource = policy.authorize("GET", url, b"", "bytes=0-59")
+    assert resource is not None and resource.resource_sha256 == discovered_resource(url)
+    with pytest.raises(Denied):
+        policy.authorize("GET", alternate, b"", "bytes=60-119")
+    assert policy.authorize("GET", url, b"", "bytes=60-119") == resource
 
 
 def test_cdn_request_requires_matching_provider_resource_and_range() -> None:

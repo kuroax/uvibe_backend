@@ -17,6 +17,7 @@ from uvibe.features.media_sources.pilot_attempt import (
     AttemptGrant,
     Outcome,
 )
+from uvibe.features.media_sources.youtube_pilot import discovered_resource
 
 
 class Rejected(Exception):
@@ -63,11 +64,16 @@ def check_audio(info: dict[str, Any], grant: AttemptGrant) -> str:
     url = urlsplit(info["url"])
     if (
         url.scheme != "https"
-        or url.netloc not in grant.hosts
+        or (not grant.discover_cdn and url.netloc not in grant.hosts)
         or url.path != "/videoplayback"
         or url.fragment
     ):
         raise Rejected(Outcome.DENIED)
+    if grant.discover_cdn:
+        try:
+            discovered_resource(info["url"])
+        except ValueError:
+            raise Rejected(Outcome.DENIED) from None
     return f"https://{url.netloc}"
 
 
@@ -98,6 +104,9 @@ def acquire(
             return
         raise Rejected(rejected)
 
+    youtube = {"skip": ["dash", "hls"]}
+    if grant.discover_cdn:
+        youtube["player_skip"] = ["webpage", "configs", "js", "initial_data"]
     options = {
         "allowed_extractors": ["youtube"],
         "logger": Log(),
@@ -125,7 +134,7 @@ def acquire(
         "enable_file_urls": False,
         "allow_unplayable_formats": False,
         "postprocessors": [],
-        "extractor_args": {"youtube": {"skip": ["dash", "hls"]}},
+        "extractor_args": {"youtube": youtube},
     }
     try:
         with YoutubeDL(options, auto_init=setup is None) as downloader:
@@ -155,7 +164,7 @@ def acquire(
         "duration": result["duration"],
         "size": size,
         "sha256": digest,
-    }
+    } | ({"resource_sha256": discovered_resource(result["url"])} if grant.discover_cdn else {})
 
 
 def main() -> None:

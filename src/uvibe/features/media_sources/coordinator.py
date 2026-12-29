@@ -30,6 +30,7 @@ class Receipt:
     final_origin: str
     size: int
     sha256: str
+    resource_sha256: str | None = None
 
 
 class Transfer(Protocol):

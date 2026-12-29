@@ -15,11 +15,18 @@ from uvibe.features.media_sources.pilot_attempt import Outcome, frame
 from uvibe.pilot_media import PilotProcessingProfile
 
 
-@pytest.mark.parametrize("egress", ["matching", "missing", "wrong_boundary", "wrong_digest"])
+@pytest.mark.parametrize(
+    "egress", ["matching", "missing", "wrong_boundary", "wrong_digest", "wrong_resource"]
+)
 def test_live_producer_requires_egress_claim_after_child_exit(
     egress: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    grant = replace(attempt_grant(CDN), processing_profile=PilotProcessingProfile.LOCAL_WEBM_4S)
+    grant = replace(
+        attempt_grant(CDN),
+        hosts=(),
+        processing_profile=PilotProcessingProfile.LOCAL_WEBM_4S,
+        discover_cdn=True,
+    )
     audio = b"audio from the reviewed attempt"
     digest = hashlib.sha256(audio).hexdigest()
     claim: dict[str, object] = {
@@ -27,6 +34,7 @@ def test_live_producer_requires_egress_claim_after_child_exit(
         "origin": CDN,
         "size": len(audio),
         "sha256": digest,
+        "resource_sha256": "b" * 64,
     }
     if egress == "missing":
         claim = {}
@@ -34,6 +42,8 @@ def test_live_producer_requires_egress_claim_after_child_exit(
         claim["sha256"] = "0" * 64
     elif egress == "wrong_boundary":
         claim["boundary_id"] = grant.job_id
+    elif egress == "wrong_resource":
+        claim["resource_sha256"] = "a" * 64
     child_exited = False
 
     async def check() -> None:
@@ -64,6 +74,7 @@ def test_live_producer_requires_egress_claim_after_child_exit(
                 "duration": 1,
                 "size": len(audio),
                 "sha256": digest,
+                "resource_sha256": "b" * 64,
             }, audio
 
         @asynccontextmanager

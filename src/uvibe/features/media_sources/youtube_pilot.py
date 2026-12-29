@@ -1,12 +1,13 @@
 """Authority for one reviewed network acquisition of a YouTube video."""
 
+import hashlib
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID
 
 from uvibe.features.media_sources.scoped import MAX_INPUT_BYTES, Principal
-from uvibe.features.media_sources.urls import normalize_hostname
+from uvibe.features.media_sources.urls import normalize_hostname, validate_source_url
 from uvibe.features.media_sources.youtube import YouTubeVideo
 from uvibe.pilot_media import PilotProcessingProfile
 
@@ -15,12 +16,38 @@ SYNTHETIC_PILOT_HOST = "rr1---sn-test.googlevideo.com"
 CDN_HOST = re.compile(r"rr?[0-9]{1,4}---sn-[a-z0-9-]{1,63}\.googlevideo\.com")
 
 
-def local_pilot_scope(hosts: tuple[str, ...], *, live: bool) -> bool:
+def local_pilot_scope(hosts: tuple[str, ...], *, live: bool, discover_cdn: bool = False) -> bool:
+    if discover_cdn:
+        return live and not hosts
     if live:
         return bool(hosts) and all(
             host != SYNTHETIC_PILOT_HOST and CDN_HOST.fullmatch(host) for host in hosts
         )
     return hosts == (SYNTHETIC_PILOT_HOST,)
+
+
+def discovery_receipt(origin: str, resource_sha256: str | None) -> bool:
+    host = origin.removeprefix("https://")
+    return (
+        origin.startswith("https://")
+        and host != SYNTHETIC_PILOT_HOST
+        and CDN_HOST.fullmatch(host) is not None
+        and isinstance(resource_sha256, str)
+        and re.fullmatch(r"[0-9a-f]{64}", resource_sha256) is not None
+    )
+
+
+def discovered_resource(url: str) -> str:
+    source = validate_source_url(url)
+    if (
+        source.hostname == SYNTHETIC_PILOT_HOST
+        or not CDN_HOST.fullmatch(source.hostname)
+        or source.path != "/videoplayback"
+        or not source.query
+        or url != f"https://{source.hostname}{source.path}?{source.query}"
+    ):
+        raise ValueError("invalid discovered audio URL")
+    return hashlib.sha256(url.encode("ascii")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +61,7 @@ class PilotNetworkGrant:
     valid_from: datetime
     valid_until: datetime
     processing_profile: PilotProcessingProfile | None = None
+    discover_cdn: bool = False
 
     def __post_init__(self) -> None:
         input_limit = MAX_INPUT_BYTES
@@ -49,7 +77,15 @@ class PilotNetworkGrant:
                 self.processing_profile == PilotProcessingProfile.LOCAL_WEBM_4S
                 and self.max_bytes != input_limit
             )
-            or not 1 <= len(self.destination_hosts) <= 4
+            or type(self.discover_cdn) is not bool
+            or (
+                self.discover_cdn
+                and (
+                    self.processing_profile != PilotProcessingProfile.LOCAL_WEBM_4S
+                    or self.destination_hosts
+                )
+            )
+            or (not self.discover_cdn and not 1 <= len(self.destination_hosts) <= 4)
             or len(set(self.destination_hosts)) != len(self.destination_hosts)
             or any(
                 host != normalize_hostname(host) or not host.endswith(".googlevideo.com")
@@ -64,5 +100,9 @@ class PilotNetworkGrant:
     def authorizes(self, principal: Principal, video: YouTubeVideo) -> bool:
         return self.principal_id == principal.id and self.video == video
 
-    def permits_origin(self, origin: str) -> bool:
-        return any(origin == f"https://{host}" for host in self.destination_hosts)
+    def permits_origin(self, origin: str, resource_sha256: str | None = None) -> bool:
+        if self.discover_cdn:
+            return discovery_receipt(origin, resource_sha256)
+        return resource_sha256 is None and any(
+            origin == f"https://{host}" for host in self.destination_hosts
+        )

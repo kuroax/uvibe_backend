@@ -23,6 +23,7 @@ from tests.fixtures import youtube_handoff_limits as long_media
 from tests.fixtures.controlled_converter import MAX_MP3_BYTES
 from tests.fixtures.controlled_mp3_conversion import URL as CONTROLLED_MP3_URL
 from tests.fixtures.youtube_conversion import URL as YOUTUBE_URL
+from tests.fixtures.youtube_live_fixture import CDN, FIXTURE_IP, WEB
 
 pytestmark = pytest.mark.skipif(
     os.getenv("UVIBE_CONTAINER_TESTS") != "1",
@@ -232,6 +233,7 @@ def disposable_project(home: Path) -> Iterator[Project]:
             "Applied business 010",
             "Applied business 011",
             "Applied business 012",
+            "Applied business 013",
         ]
         eventually(lambda: sandbox.http("/health/ready")[0], lambda code: code == 200)
         code, data = sandbox.http("/conversions", method="POST", key="pending-storage-audit")
@@ -474,6 +476,7 @@ def test_existing_schema_upgrade_preserves_retained_artifacts(project: Project) 
         "Applied business 010",
         "Applied business 011",
         "Applied business 012",
+        "Applied business 013",
     ]
     assert not project.compose(*command)
     assert project.sql(r"""
@@ -1748,6 +1751,200 @@ def test_live_youtube_grant_admission(fault_project: Project) -> None:
     )
     assert not project.identifier("worker")
     assert not project.identifier("youtube-producer")
+
+
+def test_live_youtube_cdn_discovery(fault_project: Project, tmp_path: Path) -> None:
+    project = fault_project
+    project.env.update(UVIBE_YOUTUBE_PRINCIPAL=str(uuid4()), UVIBE_YOUTUBE_CONTROLLED="false")
+    project.env.pop("UVIBE_YOUTUBE_GRANTS", None)
+    tls = tmp_path / "tls"
+    tls.mkdir(mode=0o755)
+    key, cert = tls / "key.pem", tls / "cert.pem"
+    subprocess.run(  # noqa: S603 - Fixed offline fixture certificate command.
+        [
+            "openssl",
+            "req",
+            "-new",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            f"/CN={WEB}",
+            "-addext",
+            f"subjectAltName=DNS:{WEB},DNS:{CDN}",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    key.chmod(0o444)
+    fixture = ROOT / "tests/fixtures/youtube_live_fixture.py"
+    producer_image = os.getenv("UVIBE_YOUTUBE_PRODUCER_IMAGE", "uvibe-youtube-verification:local")
+    overlay = tmp_path / "discovery.json"
+    overlay.write_text(
+        json.dumps(
+            {
+                "networks": {
+                    "youtube-egress": {
+                        "internal": True,
+                        "ipam": {"config": [{"subnet": "93.184.216.0/29"}]},
+                        "driver_opts": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"},
+                    }
+                },
+                "services": {
+                    "fixture-upstream": {
+                        "image": producer_image,
+                        "entrypoint": ["/usr/local/bin/python", "/fixture.py", "upstream"],
+                        "environment": {"PYTHONPATH": "/app/fetch-libs"},
+                        "volumes": [f"{fixture}:/fixture.py:ro", f"{tls}:/fixture-tls:ro"],
+                        "networks": {"youtube-egress": {"ipv4_address": FIXTURE_IP}},
+                        "read_only": True,
+                        "user": "10005:10005",
+                        "cap_drop": ["ALL"],
+                        "mem_limit": "96m",
+                        "pids_limit": 16,
+                        "security_opt": ["no-new-privileges:true"],
+                        "sysctls": {"net.ipv4.ip_unprivileged_port_start": 0},
+                    },
+                    "youtube-egress": {
+                        "entrypoint": ["/usr/local/bin/python", "/fixture.py", "egress"],
+                        "dns": [FIXTURE_IP],
+                        "volumes": [
+                            f"{fixture}:/fixture.py:ro",
+                            f"{cert}:/fixture-tls/cert.pem:ro",
+                        ],
+                    },
+                    "youtube-producer": {
+                        "image": producer_image,
+                        "volumes": [
+                            f"{fixture}:/app/pilot/runner.py:ro",
+                            f"{ROOT / 'docker/youtube_pilot/runner.py'}:/verification/runner.py:ro",
+                        ],
+                    },
+                    "media-executor": {
+                        "command": ["/usr/local/bin/python", "/fixture.py", "executor"],
+                        "volumes": [f"{fixture}:/fixture.py:ro"],
+                    },
+                },
+            }
+        )
+    )
+    project.overlays = (
+        "-f",
+        "compose.yaml",
+        "-f",
+        "compose.youtube.yaml",
+        "-f",
+        "compose.youtube-live.yaml",
+        "-f",
+        str(overlay),
+    )
+    config = json.loads(project.compose("config", "--format", "json"))
+    assert config["networks"]["youtube-egress"]["internal"] is True
+    for service in ("youtube-egress", "fixture-upstream"):
+        assert set(config["services"][service]["networks"]) == {"youtube-egress"}
+    assert config["services"]["youtube-producer"]["network_mode"] == "none"
+    project.compose("up", "--no-build", "--pull", "never", "-d", "fixture-upstream")
+
+    def upstream_events() -> list[str]:
+        return project.docker(
+            "logs", project.identifier("fixture-upstream"), merge_output=True
+        ).splitlines()
+
+    eventually(upstream_events, lambda lines: lines == ["fixture ready"])
+    project.compose("up", "--no-build", "--pull", "never", "-d", "--wait", "api", "worker")
+
+    def media(video: str) -> dict[str, str]:
+        return {"operation": "extract-mp3", "url": f"https://youtu.be/{video}"}
+
+    assert (
+        project.http("/conversions", method="POST", key="missing", media=media("NotGranted1"))[0]
+        == 503
+    )
+    assert project.sql("SELECT count(*) FROM uvibe.jobs") == "0"
+    assert upstream_events() == ["fixture ready"]
+
+    events = ["fixture ready"]
+    for video, destination, sealed in (
+        ("Discover001", "--discover-cdn", True),
+        ("Mismatch001", "--discover-cdn", False),
+        ("Rejected001", "--discover-cdn", False),
+        ("Allowlist01", CDN, True),
+    ):
+        acquisition_id = UUID(
+            project.compose(
+                "run",
+                "--rm",
+                "--no-deps",
+                "--pull",
+                "never",
+                "youtube-authorize",
+                video,
+                str(uuid4()),
+                destination,
+            )
+        )
+        job = project.submit(video, media(video))
+        assert (
+            eventually(lambda job=job: project.state(job), lambda state: state == "failed")
+            == "failed"
+        )
+        status, body = project.http(f"/conversions/{job}")
+        assert status == 200 and json.loads(body)["failure"] == "unsupported_media"
+        row = project.sql(
+            "SELECT a.source_id, a.state, a.received_bytes, a.sha256, a.resource_sha256, "
+            "a.object_id, a.fetch_exited_at <= a.finished_at, a.final_origin, a.failure, "
+            "cardinality(a.destination_hosts) "
+            "FROM uvibe.acquisitions a JOIN uvibe.jobs j ON j.acquisition_id = a.id "
+            f"WHERE j.id = '{job}' AND a.id = '{acquisition_id}'"
+        ).split("|")
+        events.append(f"player {video}")
+        assert row[0] == video and row[9] == ("0" if destination == "--discover-cdn" else "1")
+        if sealed:
+            assert row[1] == "sealed" and row[6:9] == ["t", f"https://{CDN}", ""]
+            audio = base64.b64decode(
+                project.compose(
+                    "exec", "-T", "worker", "base64", f"/quarantine/inputs/{UUID(row[5]).hex}/input"
+                )
+            )
+            assert int(row[2]) == len(audio) and row[3] == hashlib.sha256(audio).hexdigest()
+            fixture_digest = project.compose(
+                "exec", "-T", "fixture-upstream", "sha256sum", "/opt/uvibe/youtube/tone-a.webm"
+            ).split()[0]
+            assert row[3] == fixture_digest
+            if destination == "--discover-cdn":
+                resource = (
+                    f"https://{CDN}/videoplayback?id={video}&itag=251&clen={len(audio)}"
+                    "&sparams=id%2Citag%2Cclen&sig=synthetic-signature"
+                )
+                assert row[4] == hashlib.sha256(resource.encode()).hexdigest()
+            else:
+                assert row[4] == ""
+            events.append(f"media {video}")
+            print(
+                f"{video}: HTTP 202, {row[2]} bytes, SHA-256 {row[3]}, "
+                f"resource {row[4] or 'exact allowlist'}, exit before seal"
+            )
+        else:
+            assert row[1:8] == ["stopped", "", "", "", "", "t", ""]
+            print(f"{video}: {row[8]}, no media request or seal")
+        assert upstream_events() == events
+        assert project.http(f"/conversions/{job}/result")[0] == 409
+    logs = project.compose("logs", "--no-log-prefix", "youtube-egress")
+    assert "pilot_egress invalid_player_video" in logs
+    assert "pilot_egress local_egress_denied" in logs
+    assert "executor called" not in project.docker(
+        "logs", project.identifier("media-executor"), merge_output=True
+    )
+    assert project.sql("SELECT count(*) FROM uvibe.artifacts") == "0"
 
 
 def test_local_youtube_runtime(fault_project: Project) -> None:

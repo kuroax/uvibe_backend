@@ -158,6 +158,8 @@ class Proxy:
             self.reject(flow)
             self.record_failure("local_egress_denied")
             self.trace("CONNECT rejected by destination policy")
+            if self.policy.grant.discover_cdn:
+                self.close_attempt()
 
     def request(self, flow: http.HTTPFlow) -> None:
         request = flow.request
@@ -212,6 +214,8 @@ class Proxy:
             self.reject(flow)
             self.record_failure("local_egress_denied")
             self.trace(f"{route} request rejected by application policy")
+            if self.policy.grant.discover_cdn:
+                self.close_attempt()
 
     async def server_connect(self, data: ServerConnectionHookData) -> None:
         server = data.server
@@ -262,6 +266,18 @@ class Proxy:
             self.record_failure(code, terminal=True)
             self.reject(flow)
             self.close_attempt()
+        elif self.policy.grant.discover_cdn and isinstance(
+            resource := flow.metadata.get("pilot_audio"), AudioResource
+        ):
+            length = flow.response.headers.get("content-length", "")
+            if (
+                status not in {200, 206}
+                or re.fullmatch(r"[1-9][0-9]{0,8}", length) is None
+                or int(length) > resource.byte_count - self.bytes
+            ):
+                self.record_failure("unexpected_media_response", terminal=True)
+                self.close_attempt()
+                flow.kill()
 
     def response(self, flow: http.HTTPFlow) -> None:
         if flow.metadata.get("pilot_rejected"):
@@ -313,7 +329,12 @@ class Proxy:
                                 "origin": resource.host,
                                 "size": self.bytes,
                                 "sha256": self.digest.hexdigest(),
-                            },
+                            }
+                            | (
+                                {"resource_sha256": resource.resource_sha256}
+                                if self.policy.grant.discover_cdn
+                                else {}
+                            ),
                             claim,
                         )
             elif is_player:
@@ -336,6 +357,8 @@ class Proxy:
             else:
                 self.record_failure("unexpected_media_response")
                 self.trace("upstream response rejected by application policy")
+                if self.policy.grant.discover_cdn:
+                    self.close_attempt()
 
     def error(self, flow: http.HTTPFlow) -> None:
         route = flow.metadata.get("pilot_route")
@@ -371,7 +394,7 @@ def load_proxy() -> list[Proxy | MissingGrant]:
             if (not ATTEMPT_DIR and grant.processing_profile is None) or (
                 ATTEMPT_DIR
                 and grant.processing_profile is PilotProcessingProfile.LOCAL_WEBM_4S
-                and local_pilot_scope(grant.hosts, live=True)
+                and local_pilot_scope(grant.hosts, live=True, discover_cdn=grant.discover_cdn)
             ):
                 return [Proxy(grant)]
         except OSError, ValueError, TypeError, RecursionError:

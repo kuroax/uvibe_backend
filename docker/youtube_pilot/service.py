@@ -39,7 +39,7 @@ IPC = Path(SOCKET)
 async def run_attempt(
     grant: AttemptGrant, reader: asyncio.StreamReader, *, live: bool
 ) -> tuple[dict[str, object], bytes]:
-    if not local_pilot_scope(grant.hosts, live=live) or (
+    if not local_pilot_scope(grant.hosts, live=live, discover_cdn=grant.discover_cdn) or (
         grant.processing_profile != PilotProcessingProfile.LOCAL_WEBM_4S
         and (live or grant.processing_profile is not None)
     ):

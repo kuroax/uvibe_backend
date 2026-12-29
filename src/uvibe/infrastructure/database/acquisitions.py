@@ -40,7 +40,7 @@ _SEAL_COLUMNS = """
 """
 _PILOT_COLUMNS = """
     a.id, a.principal_id, a.source_id, a.network_review_id, a.destination_hosts,
-    a.max_bytes, a.valid_from, a.valid_until, a.processing_profile
+    a.max_bytes, a.valid_from, a.valid_until, a.processing_profile, a.discover_cdn
 """
 _AUTHORIZED = """
     revoked_at IS NULL AND valid_from <= clock_timestamp() AND valid_until > clock_timestamp()
@@ -70,6 +70,7 @@ def _pilot_grant(row: tuple[Any, ...]) -> PilotNetworkGrant:
         row[6],
         row[7],
         PilotProcessingProfile(row[8]) if row[8] is not None else None,
+        row[9],
     )
 
 
@@ -187,8 +188,9 @@ class PostgresAcquisitions:
             await conn.execute(
                 """INSERT INTO uvibe.acquisitions (
                        id, principal_id, provider_id, source_id, destination_hosts, operation,
-                       max_bytes, valid_from, valid_until, network_review_id, processing_profile
-                   ) VALUES (%s, %s, 'youtube', %s, %s, 'quarantine', %s, %s, %s, %s, %s)""",
+                       max_bytes, valid_from, valid_until, network_review_id, processing_profile,
+                       discover_cdn
+                   ) VALUES (%s, %s, 'youtube', %s, %s, 'quarantine', %s, %s, %s, %s, %s, %s)""",
                 (
                     grant.acquisition_id,
                     grant.principal_id,
@@ -201,6 +203,7 @@ class PostgresAcquisitions:
                     grant.processing_profile.value
                     if grant.processing_profile is not None
                     else None,
+                    grant.discover_cdn,
                 ),
             )
 
@@ -310,7 +313,7 @@ class PostgresAcquisitions:
                         fetch_reserved_bytes = CASE WHEN %s::uuid IS NULL THEN 0 ELSE max_bytes END
                     WHERE id = %s AND principal_id = %s AND state = 'granted' AND {_AUTHORIZED}
                       AND (export_mechanism IS NOT NULL) = %s AND max_bytes = %s
-                      AND (network_review_id IS NOT NULL) = %s
+                      AND (network_review_id IS NOT NULL) = %s AND discover_cdn = %s
                       AND (network_review_id IS NULL OR
                            (network_review_id = %s AND source_id = %s))
                       AND processing_profile IS NOT DISTINCT FROM %s
@@ -328,6 +331,7 @@ class PostgresAcquisitions:
                     local,
                     max_bytes,
                     pilot,
+                    isinstance(grant, PilotNetworkGrant) and grant.discover_cdn,
                     grant.review_id if isinstance(grant, PilotNetworkGrant) else None,
                     grant.video.video_id if isinstance(grant, PilotNetworkGrant) else None,
                     profile.value if profile is not None else None,
@@ -357,7 +361,8 @@ class PostgresAcquisitions:
                     WHERE id = %s AND principal_id = %s AND boundary_id = %s
                       AND state = 'pending' AND {_AUTHORIZED}
                       AND (export_mechanism IS NOT NULL) = %s
-                      AND (network_review_id IS NOT NULL) = %s AND {attempt_authorized}
+                      AND (network_review_id IS NOT NULL) = %s AND discover_cdn = %s
+                      AND {attempt_authorized}
                       AND (network_review_id IS NULL OR
                            (network_review_id = %s AND source_id = %s AND max_bytes = %s))
                       AND processing_profile IS NOT DISTINCT FROM %s
@@ -373,6 +378,7 @@ class PostgresAcquisitions:
                     boundary_id,
                     isinstance(grant, ImportGrant),
                     pilot,
+                    isinstance(grant, PilotNetworkGrant) and grant.discover_cdn,
                     grant.review_id if isinstance(grant, PilotNetworkGrant) else None,
                     grant.video.video_id if isinstance(grant, PilotNetworkGrant) else None,
                     grant.max_bytes if isinstance(grant, PilotNetworkGrant) else None,
@@ -411,7 +417,18 @@ class PostgresAcquisitions:
     async def accept(
         self, grant: AcquisitionGrant | PilotNetworkGrant, token: UUID, receipt: Receipt
     ) -> bool:
-        return await self._accept(grant, token, receipt.size, receipt.sha256, receipt.final_origin)
+        if isinstance(grant, PilotNetworkGrant) and not grant.permits_origin(
+            receipt.final_origin, receipt.resource_sha256
+        ):
+            return False
+        return await self._accept(
+            grant,
+            token,
+            receipt.size,
+            receipt.sha256,
+            receipt.final_origin,
+            receipt.resource_sha256,
+        )
 
     async def accept_import(self, grant: ImportGrant, token: UUID, received: ImportedBytes) -> bool:
         return await self._accept(grant, token, received.size, received.sha256, None)
@@ -423,6 +440,7 @@ class PostgresAcquisitions:
         size: int,
         sha256: str,
         final_origin: str | None,
+        resource_sha256: str | None = None,
     ) -> bool:
         local = isinstance(grant, ImportGrant)
         pilot = isinstance(grant, PilotNetworkGrant)
@@ -444,14 +462,15 @@ class PostgresAcquisitions:
             result = await conn.execute(
                 f"""UPDATE uvibe.acquisitions
                     SET state = 'sealed', object_id = token, final_origin = %s,
-                        received_bytes = %s, sha256 = %s, finished_at = clock_timestamp(),
+                        received_bytes = %s, sha256 = %s, resource_sha256 = %s,
+                        finished_at = clock_timestamp(),
                         expires_at = clock_timestamp() + make_interval(secs => %s),
                         check_at = clock_timestamp(), reserved_bytes = %s
                     WHERE id = %s AND principal_id = %s AND token = %s AND state = 'transferring'
                       AND attempt_until > clock_timestamp() AND {_AUTHORIZED}
                       AND %s BETWEEN 1 AND max_bytes
                       AND (export_mechanism IS NOT NULL) = %s
-                      AND (network_review_id IS NOT NULL) = %s
+                      AND (network_review_id IS NOT NULL) = %s AND discover_cdn = %s
                       AND processing_profile IS NOT DISTINCT FROM %s
                       AND (network_review_id IS NULL OR (
                           network_review_id = %s AND fetch_exited_at IS NOT NULL
@@ -460,6 +479,7 @@ class PostgresAcquisitions:
                       ))
                       AND ((export_mechanism IS NOT NULL AND source_id = %s AND review_id = %s
                             AND expected_bytes = %s AND expected_sha256 = %s)
+                           OR (discover_cdn AND %s::text IS NOT NULL)
                            OR EXISTS (SELECT 1 FROM unnest(destination_hosts) AS host
                                       WHERE %s = 'https://' || host))
                 """,  # noqa: S608
@@ -467,6 +487,7 @@ class PostgresAcquisitions:
                     final_origin,
                     size,
                     sha256,
+                    resource_sha256,
                     self.sealed_retention_seconds,
                     size,
                     grant.acquisition_id,
@@ -475,6 +496,7 @@ class PostgresAcquisitions:
                     size,
                     local,
                     pilot,
+                    isinstance(grant, PilotNetworkGrant) and grant.discover_cdn,
                     profile.value if profile is not None else None,
                     grant.review_id if isinstance(grant, PilotNetworkGrant) else None,
                     grant.video.video_id if isinstance(grant, PilotNetworkGrant) else None,
@@ -483,6 +505,7 @@ class PostgresAcquisitions:
                     grant.evidence.review_id if isinstance(grant, ImportGrant) else None,
                     size,
                     sha256,
+                    resource_sha256,
                     final_origin,
                 ),
             )

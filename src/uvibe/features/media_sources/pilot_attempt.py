@@ -9,7 +9,11 @@ from uuid import UUID
 
 from uvibe.features.media_sources.urls import normalize_hostname
 from uvibe.features.media_sources.youtube import YouTubeVideo
-from uvibe.features.media_sources.youtube_pilot import PILOT_VIDEO, SYNTHETIC_PILOT_HOST
+from uvibe.features.media_sources.youtube_pilot import (
+    PILOT_VIDEO,
+    SYNTHETIC_PILOT_HOST,
+    discovery_receipt,
+)
 from uvibe.pilot_media import PilotProcessingProfile
 
 HEADER_BYTES = 4096
@@ -66,6 +70,7 @@ class AttemptGrant:
     max_bytes: int
     max_seconds: int
     processing_profile: PilotProcessingProfile | None = None
+    discover_cdn: bool = False
 
     @property
     def video(self) -> YouTubeVideo:
@@ -91,7 +96,12 @@ class AttemptGrant:
         else:
             byte_limit, duration_limit = PROFILE_INPUT_BYTES, PROFILE_MEDIA_SECONDS
         if (
-            not 1 <= len(self.hosts) <= 4
+            type(self.discover_cdn) is not bool
+            or (
+                self.discover_cdn
+                and (self.processing_profile != PilotProcessingProfile.LOCAL_WEBM_4S or self.hosts)
+            )
+            or (not self.discover_cdn and not 1 <= len(self.hosts) <= 4)
             or len(set(self.hosts)) != len(self.hosts)
             or any(
                 host != normalize_hostname(host) or not host.endswith(".googlevideo.com")
@@ -105,10 +115,13 @@ class AttemptGrant:
             raise ValueError("invalid pilot limits")
 
     def encode(self) -> bytes:
-        return frame(asdict(self))
+        fields = asdict(self)
+        if not self.discover_cdn:
+            fields.pop("discover_cdn")
+        return frame(fields)
 
-    def binding(self) -> dict[str, str | None]:
-        return {
+    def binding(self) -> dict[str, str | bool | None]:
+        fields: dict[str, str | bool | None] = {
             "acquisition_id": self.acquisition_id,
             "principal_id": self.principal_id,
             "review_id": self.review_id,
@@ -118,6 +131,9 @@ class AttemptGrant:
             "video_id": self.video_id,
             "processing_profile": self.processing_profile,
         }
+        if self.discover_cdn:
+            fields["discover_cdn"] = True
+        return fields
 
     @classmethod
     def decode(cls, encoded: bytes) -> Self:
@@ -142,26 +158,44 @@ class HandoffReceipt:
     duration: float
     size: int
     sha256: str
+    resource_sha256: str | None = None
 
     def matches_egress(self, claim: dict[str, Any], grant: AttemptGrant) -> bool:
-        return type(claim.get("size")) is int and claim == grant.binding() | {
+        expected = grant.binding() | {
             "origin": self.origin.removeprefix("https://"),
             "size": self.size,
             "sha256": self.sha256,
         }
+        if grant.discover_cdn:
+            expected["resource_sha256"] = self.resource_sha256
+        return (
+            type(claim.get("size")) is int
+            and (not grant.discover_cdn or claim.get("discover_cdn") is True)
+            and claim == expected
+        )
 
     @classmethod
     def verify(cls, fields: dict[str, Any], grant: AttemptGrant) -> Self:
         binding = grant.binding()
-        if set(fields) != binding.keys() | {"origin", "duration", "size", "sha256"}:
+        expected = binding.keys() | {"origin", "duration", "size", "sha256"}
+        if grant.discover_cdn:
+            expected.add("resource_sha256")
+        if set(fields) != expected:
             raise HandoffRejected(Outcome.FAILED)
-        if any(fields[key] != expected for key, expected in binding.items()):
+        if any(fields[key] != value for key, value in binding.items()) or (
+            grant.discover_cdn and fields["discover_cdn"] is not True
+        ):
             raise HandoffRejected(Outcome.IDENTITY)
         origin, duration = fields["origin"], fields["duration"]
         size, digest = fields["size"], fields["sha256"]
+        resource = fields.get("resource_sha256")
         if (
             not isinstance(origin, str)
-            or origin not in {f"https://{host}" for host in grant.hosts}
+            or not (
+                discovery_receipt(origin, resource)
+                if grant.discover_cdn
+                else origin in {f"https://{host}" for host in grant.hosts}
+            )
             or type(duration) not in (int, float)
             or not 0 < duration <= grant.max_seconds
             or type(size) is not int
@@ -170,4 +204,4 @@ class HandoffReceipt:
             or not re.fullmatch(r"[0-9a-f]{64}", digest)
         ):
             raise HandoffRejected(Outcome.FAILED)
-        return cls(origin, duration, size, digest)
+        return cls(origin, duration, size, digest, resource)

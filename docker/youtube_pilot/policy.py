@@ -9,7 +9,7 @@ from urllib.parse import parse_qsl
 
 from uvibe.features.media_sources.pilot_attempt import AttemptGrant
 from uvibe.features.media_sources.urls import InvalidSourceURL, validate_source_url
-from uvibe.features.media_sources.youtube_pilot import CDN_HOST
+from uvibe.features.media_sources.youtube_pilot import CDN_HOST, discovered_resource
 
 WEB_HOST = "www.youtube.com"
 MAX_AUDIO_BYTES = 32 * 1024**2
@@ -97,13 +97,17 @@ class AudioResource:
     byte_count: int
     fields: dict[str, str] = field(repr=False)
     signature: str | None = None
+    resource_sha256: str | None = None
 
-    def permits(self, fields: dict[str, str], requested_range: str) -> bool:
-        mutable = ({"n"} if "n" in self.fields else set()) | (
+    def permits(
+        self, fields: dict[str, str], requested_range: str, fingerprint: str | None
+    ) -> bool:
+        mutable = ({"n"} if "n" in self.fields and self.resource_sha256 is None else set()) | (
             {self.signature} if self.signature else set()
         )
         if (
-            set(fields) != set(self.fields) | mutable
+            self.resource_sha256 != fingerprint
+            or set(fields) != set(self.fields) | mutable
             or any(not _TOKEN.fullmatch(fields[key]) for key in mutable)
             or any(fields[key] != value for key, value in self.fields.items() if key not in mutable)
         ):
@@ -120,6 +124,11 @@ class AudioResource:
 def _resource(entry: dict[str, Any], grant: AttemptGrant) -> AudioResource:
     url = entry.get("url")
     signature = None
+    fingerprint = None
+    if grant.discover_cdn:
+        if not isinstance(url, str) or entry.get("signatureCipher") or entry.get("drmFamilies"):
+            raise Denied("discovery requires a direct non-DRM audio URL")
+        fingerprint = discovered_resource(url)
     if url is None:
         encoded_cipher = entry["signatureCipher"]
         if not isinstance(encoded_cipher, str):
@@ -151,11 +160,11 @@ def _resource(entry: dict[str, Any], grant: AttemptGrant) -> AudioResource:
         or fields.get("itag") != itag
         or fields.get("clen") != str(size)
         or not 0 < size <= grant.max_bytes
-        or candidate.hostname not in grant.hosts
+        or (not grant.discover_cdn and candidate.hostname not in grant.hosts)
         or (signature and signature in fields)
     ):
         raise Denied("invalid audio resource")
-    return AudioResource(candidate.hostname, size, fields, signature)
+    return AudioResource(candidate.hostname, size, fields, signature, fingerprint)
 
 
 def _validated_resources(body: bytes, grant: AttemptGrant) -> tuple[AudioResource, ...]:
@@ -189,6 +198,14 @@ def _validated_resources(body: bytes, grant: AttemptGrant) -> tuple[AudioResourc
         or details.get("isLiveContent") is not False
     ):
         raise PlayerResponseDenied(PlayerResponseCode.INVALID_VIDEO)
+    if grant.discover_cdn:
+        duration = details.get("lengthSeconds")
+        if (
+            not isinstance(duration, str)
+            or not re.fullmatch(r"[1-9][0-9]{0,8}", duration)
+            or int(duration) > grant.max_seconds
+        ):
+            raise PlayerResponseDenied(PlayerResponseCode.INVALID_VIDEO)
     streaming = response.get("streamingData", {})
     formats = streaming.get("adaptiveFormats", []) if isinstance(streaming, dict) else None
     if not isinstance(formats, list) or len(formats) > MAX_FORMATS:
@@ -202,7 +219,10 @@ def _validated_resources(body: bytes, grant: AttemptGrant) -> tuple[AudioResourc
             try:
                 resources.append(_resource(entry, grant))
             except KeyError, TypeError, ValueError:
-                raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS) from None
+                if not grant.discover_cdn:
+                    raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS) from None
+    if grant.discover_cdn and not resources:
+        raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS)
     return tuple(resources)
 
 
@@ -210,7 +230,7 @@ class PilotPolicy:
     def __init__(self, grant: AttemptGrant) -> None:
         self.grant = grant
         self.resources: tuple[AudioResource, ...] = ()
-        self.selected: tuple[str, dict[str, str]] | None = None
+        self.selected: tuple[str, dict[str, str], str | None] | None = None
         self.requests = 0
         self.closed = False
 
@@ -220,9 +240,13 @@ class PilotPolicy:
         self.selected = None
 
     def permits_host(self, host: str) -> bool:
-        return not self.closed and (
-            host == WEB_HOST or any(resource.host == host for resource in self.resources)
-        )
+        if self.closed:
+            return False
+        if host == WEB_HOST:
+            return True
+        if self.grant.discover_cdn and self.selected is not None:
+            return host == self.selected[0]
+        return any(resource.host == host for resource in self.resources)
 
     def authorize(
         self, method: str, url: str, body: bytes, requested_range: str = ""
@@ -240,7 +264,7 @@ class PilotPolicy:
         if candidate.hostname == WEB_HOST:
             if requested_range:
                 raise Denied("range on metadata request")
-            if method == "GET" and not body:
+            if not self.grant.discover_cdn and method == "GET" and not body:
                 if (
                     candidate.path == "/watch"
                     and fields.get("v") == self.grant.video_id
@@ -261,11 +285,12 @@ class PilotPolicy:
             ):
                 return None
         if method == "GET" and candidate.path == "/videoplayback" and not body:
-            key = (candidate.hostname, fields)
+            fingerprint = discovered_resource(url) if self.grant.discover_cdn else None
+            key = (candidate.hostname, fields, fingerprint)
             if self.selected is None or self.selected == key:
                 for resource in self.resources:
                     if resource.host == candidate.hostname and resource.permits(
-                        fields, requested_range
+                        fields, requested_range, fingerprint
                     ):
                         self.selected = key
                         return resource
@@ -279,5 +304,6 @@ class PilotPolicy:
         except PlayerResponseDenied:
             self.close()
             raise
-        self.resources += resources
+        if not self.grant.discover_cdn or not self.resources:
+            self.resources += resources
         return PlayerResponseCode.OK

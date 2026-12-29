@@ -132,7 +132,9 @@ class LocalGuest:
         self, grant: PilotNetworkGrant, conversion_token: UUID, boundary_id: UUID, *, job_id: UUID
     ) -> AsyncIterator[GuestReceipt]:
         if (
-            not local_pilot_scope(grant.destination_hosts, live=self.live)
+            not local_pilot_scope(
+                grant.destination_hosts, live=self.live, discover_cdn=grant.discover_cdn
+            )
             or grant.review_id != self.review_id
             or not self.limits.compatible(grant)
         ):
@@ -149,6 +151,7 @@ class LocalGuest:
             self.limits.input_bytes,
             self.limits.media_seconds,
             grant.processing_profile,
+            grant.discover_cdn,
         )
         try:
             async with self.connection(request.encode()) as reader:
@@ -177,6 +180,7 @@ class LocalGuest:
                 receipt.size,
                 receipt.sha256,
                 source,
+                receipt.resource_sha256,
             )
 
 
@@ -219,7 +223,11 @@ class LocalPilot:
                 self.settings.youtube_controlled
                 and self.settings.youtube_grants.get(grant.video.video_id) == grant.acquisition_id
             )
-        ) and local_pilot_scope(grant.destination_hosts, live=self.settings.youtube_live)
+        ) and local_pilot_scope(
+            grant.destination_hosts,
+            live=self.settings.youtube_live,
+            discover_cdn=grant.discover_cdn,
+        )
 
     async def live_workload(
         self, key: str, video: YouTubeVideo, conn: AsyncConnection[Any]
@@ -341,15 +349,20 @@ async def local_processor(
 
 
 async def authorize(
-    settings: LocalSettings, video: str, review: UUID, hosts: tuple[str, ...] = ()
+    settings: LocalSettings,
+    video: str,
+    review: UUID,
+    hosts: tuple[str, ...] = (),
+    *,
+    discover_cdn: bool = False,
 ) -> UUID:
     identity = YouTubeVideo(video)
-    if settings.youtube_controlled and not hosts:
+    if settings.youtube_controlled and not hosts and not discover_cdn:
         hosts = (SYNTHETIC_PILOT_HOST,)
     if (
         not (settings.youtube_controlled or settings.youtube_live)
         or settings.youtube_principal is None
-        or not local_pilot_scope(hosts, live=settings.youtube_live)
+        or not local_pilot_scope(hosts, live=settings.youtube_live, discover_cdn=discover_cdn)
     ):
         raise ValueError("unapproved local YouTube grant scope")
     now = datetime.now(UTC)
@@ -363,6 +376,7 @@ async def authorize(
         now,
         now + timedelta(minutes=10),
         PROFILE,
+        discover_cdn,
     )
     async with database(settings, "uvibe_migrator") as pool:
         async with pool.connection() as conn:
@@ -378,8 +392,16 @@ def main() -> None:
         return
     settings = LocalSettings()
     if len(sys.argv) >= 4 and sys.argv[1] == "authorize":
+        destinations = tuple(sys.argv[4:])
+        discover_cdn = destinations == ("--discover-cdn",)
         acquisition = asyncio.run(
-            authorize(settings, sys.argv[2], UUID(sys.argv[3]), tuple(sys.argv[4:]))
+            authorize(
+                settings,
+                sys.argv[2],
+                UUID(sys.argv[3]),
+                () if discover_cdn else destinations,
+                discover_cdn=discover_cdn,
+            )
         )
         if settings.youtube_live:
             print(acquisition)
