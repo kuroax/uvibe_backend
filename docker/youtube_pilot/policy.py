@@ -274,6 +274,16 @@ class PilotPolicy:
         if candidate.hostname == WEB_HOST:
             if requested_range:
                 raise Denied("range on metadata request")
+            if (
+                self.grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
+                and self.requests == 1
+                and method == "GET"
+                and not body
+                and candidate.path == "/watch"
+                # The pinned extractor sends these fields on its initial watch request.
+                and fields == {"v": self.grant.video_id, "bpctr": "9999999999", "has_verified": "1"}
+            ):
+                return None
             if not self.grant.discover_cdn and method == "GET" and not body:
                 if (
                     candidate.path == "/watch"

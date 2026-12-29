@@ -21,12 +21,28 @@ from uvibe.pilot_media import PilotProcessingProfile
 VIDEO = YouTubeVideo("ControlledA")
 CDN = "rr2---sn-example.googlevideo.com"
 PLAYER = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+WATCH_QUERY = "&bpctr=9999999999&has_verified=1"
 FIELDS = {"id": "opaque", "itag": "251", "clen": "120", "sparams": "id,itag,clen", "n": "short"}
 
 
 def attempt_grant(*hosts: str) -> AttemptGrant:
     identities = tuple(str(uuid4()) for _ in range(6))
     return AttemptGrant(*identities, VIDEO.video_id, hosts or (CDN,), 65536, 4)
+
+
+def discovery_grant(profile: PilotProcessingProfile) -> AttemptGrant:
+    current = attempt_grant()
+    return replace(
+        current,
+        hosts=(),
+        review_id=current.acquisition_id
+        if profile is PilotProcessingProfile.YOUTUBE_WEBM
+        else current.review_id,
+        processing_profile=profile,
+        max_bytes=profile.limits.input_bytes,
+        max_seconds=profile.limits.media_seconds,
+        discover_cdn=True,
+    )
 
 
 def address(host: str = CDN, **changes: str) -> str:
@@ -62,6 +78,52 @@ def test_only_expected_video_may_request_player_metadata() -> None:
         policy.authorize("GET", "https://127.0.0.1/", b"")
 
 
+def test_direct_watch_bootstrap_is_bound_to_the_grant_and_first_request() -> None:
+    grant = replace(discovery_grant(PilotProcessingProfile.YOUTUBE_WEBM), video_id="ControlledB")
+    policy = PilotPolicy(grant)
+    watch = grant.video.canonical_url + WATCH_QUERY
+    assert policy.authorize("GET", watch, b"") is None
+    assert not policy.permits_host(CDN)
+    with pytest.raises(Denied):
+        policy.authorize("GET", watch, b"")
+
+    policy = PilotPolicy(grant)
+    policy.authorize("POST", PLAYER, json.dumps({"videoId": grant.video_id}).encode())
+    with pytest.raises(Denied):
+        policy.authorize("GET", watch, b"")
+
+
+@pytest.mark.parametrize(
+    "query",
+    (
+        "v=ControlledB&bpctr=9999999999&has_verified=1",
+        "v=controlledA&bpctr=9999999999&has_verified=1",
+        "v=ControlledA&v=ControlledA&bpctr=9999999999&has_verified=1",
+        "v=ControlledA&bpctr=9999999999&has_verified=1&pp=extra",
+        "v=ControlledA&bpctr=123&has_verified=1",
+        "v=ControlledA&bpctr=9999999999&has_verified=0",
+        "v=ControlledA&bpctr=9999999999",
+        "v=ControlledA&has_verified=1",
+    ),
+)
+def test_direct_watch_bootstrap_rejects_unreviewed_query(query: str) -> None:
+    policy = PilotPolicy(discovery_grant(PilotProcessingProfile.YOUTUBE_WEBM))
+    with pytest.raises(Denied):
+        policy.authorize("GET", f"https://{WEB_HOST}/watch?{query}", b"")
+
+
+@pytest.mark.parametrize(
+    ("method", "body", "requested_range"),
+    (("POST", b"", ""), ("GET", b"body", ""), ("GET", b"", "bytes=0-9")),
+)
+def test_direct_watch_bootstrap_rejects_method_body_or_range(
+    method: str, body: bytes, requested_range: str
+) -> None:
+    policy = PilotPolicy(discovery_grant(PilotProcessingProfile.YOUTUBE_WEBM))
+    with pytest.raises(Denied):
+        policy.authorize(method, VIDEO.canonical_url + WATCH_QUERY, body, requested_range)
+
+
 @pytest.mark.parametrize(
     "profile", [PilotProcessingProfile.LOCAL_WEBM_4S, PilotProcessingProfile.YOUTUBE_WEBM]
 )
@@ -71,17 +133,7 @@ def test_discovery_binds_the_first_media_request_to_the_exact_signed_url(
     current = attempt_grant()
     with pytest.raises(ValueError, match="invalid pilot limits"):
         replace(current, hosts=())
-    grant = replace(
-        current,
-        hosts=(),
-        review_id=current.acquisition_id
-        if profile is PilotProcessingProfile.YOUTUBE_WEBM
-        else current.review_id,
-        processing_profile=profile,
-        max_bytes=profile.limits.input_bytes,
-        max_seconds=profile.limits.media_seconds,
-        discover_cdn=True,
-    )
+    grant = discovery_grant(profile)
     assert AttemptGrant.decode(grant.encode()) == grant
     policy = PilotPolicy(grant)
     size = 120 if profile is PilotProcessingProfile.LOCAL_WEBM_4S else 70000

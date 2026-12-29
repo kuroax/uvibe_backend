@@ -125,7 +125,7 @@ Use the returned job ID to inspect the corresponding `uvibe.acquisitions` row by
 
 ### Policy-based YouTube conversion
 
-The URL-to-MP3 composition is for a single trusted local principal. Enable it after the owner approves direct, credential-free yt-dlp access to the YouTube player endpoint and its directly signed media URLs, and confirms the permitted source scope and processing rights. Keep production activation pending until those approvals, the production media limits and the runtime capacity are established. [Access and content review](docs/security/youtube-acquisition.md#provider-access-and-content-rights).
+The URL-to-MP3 composition is for a single trusted local principal. Enable it after the owner approves direct, credential-free yt-dlp access to the submitted video's watch page, the YouTube player endpoint and its directly signed media URLs, and confirms the permitted source scope and processing rights. Keep production activation pending until those approvals, the production media limits and the runtime capacity are established. [Access and content review](docs/security/youtube-acquisition.md#provider-access-and-content-rights).
 
 Use the private `.env` passwords described above. Run these commands from the backend checkout. Use fresh image tags for changed builds and keep the conversion project separate from the reviewed acquisition pilot. If both projects run, give them different HTTP ports.
 

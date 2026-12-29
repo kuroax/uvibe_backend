@@ -96,7 +96,10 @@ class Proxy:
         self.bytes = 0
         self.digest = hashlib.sha256()
         self.tracing = os.environ.get("UVIBE_PILOT_TRACE") == "1"
-        self.authenticated = os.environ.get("UVIBE_PILOT_AUTH") == "1"
+        self.authenticated = (
+            grant.processing_profile is not PilotProcessingProfile.YOUTUBE_WEBM
+            and os.environ.get("UVIBE_PILOT_AUTH") == "1"
+        )
         self.events = 0
         self.failure_recorded = False
         self.terminal_failure = False
@@ -166,8 +169,11 @@ class Proxy:
         request = flow.request
         host = request.host
         path = request.path.partition("?")[0]
+        direct_player = self.policy.grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
         if host == WEB_HOST and path == "/youtubei/v1/player":
             route = "player"
+        elif direct_player and host == WEB_HOST and path == "/watch":
+            route = "watch"
         else:
             route = "media" if host != WEB_HOST else "page or player asset"
         try:
@@ -204,10 +210,7 @@ class Proxy:
                     request.headers.pop(name, None)
             else:
                 request.headers.pop("cookie", None)
-            if (
-                route == "player"
-                and self.policy.grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
-            ):
+            if direct_player and route in {"player", "watch"}:
                 request.headers["accept-encoding"] = "identity"
             flow.metadata["pilot_audio"] = resource
             flow.metadata["pilot_route"] = route
@@ -253,9 +256,15 @@ class Proxy:
         if flow.metadata.get("pilot_rejected"):
             return
         route = flow.metadata.get("pilot_route")
+        is_metadata = route in {"player", "watch"}
+        invalid_response = (
+            "invalid_watch_response"
+            if route == "watch"
+            else PlayerResponseCode.INVALID_RESPONSE.value
+        )
         if flow.response is None:
-            if route == "player":
-                self.record_failure(PlayerResponseCode.INVALID_RESPONSE.value, terminal=True)
+            if is_metadata:
+                self.record_failure(invalid_response, terminal=True)
                 self.close_attempt()
             flow.kill()
             return
@@ -271,23 +280,31 @@ class Proxy:
             http_failure = "provider_timeout"
         if self.policy.closed:
             self.reject(flow)
-        elif (
-            http_failure is not None or 300 <= status < 400 or (route == "player" and status != 200)
-        ):
+        elif http_failure is not None or 300 <= status < 400 or (is_metadata and status != 200):
             if http_failure is not None:
                 code = http_failure
             elif 300 <= status < 400:
                 code = "local_redirect_denied"
             else:
-                code = PlayerResponseCode.INVALID_RESPONSE.value
+                code = invalid_response
             self.record_failure(code, terminal=True)
             self.reject(flow)
             self.close_attempt()
-        elif route == "player" and (
+        elif is_metadata and (
             self.policy.grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
-            and flow.response.headers.get("content-encoding", "identity") != "identity"
+            and (
+                flow.response.headers.get("content-encoding", "identity") != "identity"
+                or (
+                    route == "watch"
+                    and flow.response.headers.get("content-type", "")
+                    .partition(";")[0]
+                    .strip()
+                    .lower()
+                    != "text/html"
+                )
+            )
         ):
-            self.record_failure(PlayerResponseCode.INVALID_RESPONSE.value, terminal=True)
+            self.record_failure(invalid_response, terminal=True)
             self.close_attempt()
             flow.kill()
         elif self.policy.grant.discover_cdn and isinstance(
@@ -306,16 +323,26 @@ class Proxy:
     def response(self, flow: http.HTTPFlow) -> None:
         if flow.metadata.get("pilot_rejected"):
             return
-        is_player = flow.metadata.get("pilot_route") == "player"
+        route = flow.metadata.get("pilot_route")
+        is_player = route == "player"
         response = flow.response
         if response is None:
             if is_player:
                 self.record_failure(PlayerResponseCode.INVALID_RESPONSE.value, terminal=True)
                 self.close_attempt()
+            elif route == "watch":
+                self.record_failure("invalid_watch_response", terminal=True)
+                self.close_attempt()
             flow.kill()
             return
         if self.policy.closed:
             self.reject(flow)
+            return
+        if route == "watch":
+            if not 0 < len(response.raw_content or b"") <= MAX_METADATA_BYTES:
+                self.record_failure("invalid_watch_response", terminal=True)
+                self.reject(flow)
+                self.close_attempt()
             return
         try:
             resource = flow.metadata.get("pilot_audio")
@@ -386,7 +413,7 @@ class Proxy:
 
     def error(self, flow: http.HTTPFlow) -> None:
         route = flow.metadata.get("pilot_route")
-        if route == "player":
+        if route in {"player", "watch"}:
             self.close_attempt()
         if route is not None:
             self.record_failure("upstream_transport_failure")

@@ -6,8 +6,19 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
-from policy import WEB_HOST, AudioResource
-from test_policy import VIDEO, attempt_grant
+from policy import MAX_METADATA_BYTES, WEB_HOST, AudioResource
+from test_policy import (
+    CDN,
+    VIDEO,
+    WATCH_QUERY,
+    address,
+    attempt_grant,
+    audio_format,
+    discovery_grant,
+    player,
+)
+
+from uvibe.pilot_media import PilotProcessingProfile
 
 
 @pytest.fixture
@@ -28,6 +39,18 @@ def egress(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Any, list[s
     claim = tmp_path / "proxy.json"
     monkeypatch.setitem(proxy.close_attempt.__globals__, "CLAIM", claim)
     monkeypatch.setitem(proxy.close_attempt.__globals__, "FAILURE", tmp_path / "failure-code")
+    return proxy, events, claim
+
+
+@pytest.fixture
+def direct_egress(
+    egress: tuple[Any, list[str], Path], monkeypatch: pytest.MonkeyPatch
+) -> tuple[Any, list[str], Path]:
+    reviewed_proxy, events, claim = egress
+    monkeypatch.setenv("UVIBE_PILOT_AUTH", "1")
+    proxy = type(reviewed_proxy)(discovery_grant(PilotProcessingProfile.YOUTUBE_WEBM))
+    proxy.trace = events.append
+    proxy.tracing = True
     return proxy, events, claim
 
 
@@ -123,6 +146,76 @@ def session_request(
     return SimpleNamespace(
         request=request, client_conn=SimpleNamespace(sni=host), metadata={}, response=None
     )
+
+
+@pytest.mark.parametrize("status", ("OK", "LOGIN_REQUIRED"))
+def test_watch_does_not_grant_media_and_player_remains_authoritative(
+    direct_egress: tuple[Any, list[str], Path], status: str
+) -> None:
+    proxy, _, claim = direct_egress
+    watch = session_request(f"/watch?v={VIDEO.video_id}{WATCH_QUERY}")
+    watch.request.headers.pop("authorization")
+    proxy.request(watch)
+    assert watch.response is None
+    assert "cookie" not in watch.request.headers
+    assert watch.request.headers["accept-encoding"] == "identity"
+
+    fields = {
+        "videoDetails": {"videoId": VIDEO.video_id, "isLiveContent": False, "lengthSeconds": "60"},
+        "streamingData": {
+            "adaptiveFormats": [audio_format(url=address(sig="signed"), signatureCipher=None)]
+        },
+    }
+    html = b"<script>var ytInitialPlayerResponse = " + player(**fields) + b";</script>"
+    watch.response = SimpleNamespace(
+        status_code=200, headers={"content-type": "text/html; charset=utf-8"}, raw_content=html
+    )
+    proxy.responseheaders(watch)
+    proxy.response(watch)
+    assert watch.response.status_code == 200 and watch.response.raw_content == html
+    assert not proxy.policy.permits_host(CDN) and not claim.exists()
+
+    metadata = session_request()
+    metadata.request.headers.clear()
+    proxy.request(metadata)
+    body = player(**fields, playabilityStatus={"status": status})
+    metadata.response = SimpleNamespace(status_code=200, headers={}, content=body, raw_content=body)
+    proxy.responseheaders(metadata)
+    proxy.response(metadata)
+    if status == "OK":
+        assert proxy.policy.permits_host(CDN)
+        assert proxy.policy.authorize("GET", address(sig="signed"), b"") is not None
+    else:
+        assert metadata.response.status_code == 403 and proxy.policy.closed
+        assert not proxy.policy.permits_host(CDN)
+        assert claim.with_name("failure-code").read_text() == "provider_denial_login_required\n"
+
+
+@pytest.mark.parametrize(
+    ("headers", "body_size"),
+    (
+        ({"content-type": "text/html"}, MAX_METADATA_BYTES + 1),
+        ({"content-type": "text/html", "content-encoding": "gzip"}, 1),
+        ({"content-type": "audio/webm"}, 1),
+    ),
+)
+def test_watch_requires_bounded_identity_html(
+    direct_egress: tuple[Any, list[str], Path], headers: dict[str, str], body_size: int
+) -> None:
+    proxy, _, claim = direct_egress
+    watch = session_request(f"/watch?v={VIDEO.video_id}{WATCH_QUERY}")
+    watch.request.headers.clear()
+    proxy.request(watch)
+    watch.response = SimpleNamespace(status_code=200, headers=headers, raw_content=b"x" * body_size)
+    killed = []
+    watch.kill = lambda: killed.append(True)
+    proxy.responseheaders(watch)
+    if not killed:
+        proxy.response(watch)
+        assert watch.response.status_code == 403
+    assert proxy.policy.closed
+    assert not proxy.policy.permits_host(CDN) and not claim.exists()
+    assert claim.with_name("failure-code").read_text() == "invalid_watch_response\n"
 
 
 def test_only_the_granted_player_request_can_carry_session_headers(

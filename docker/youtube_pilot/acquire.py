@@ -108,7 +108,10 @@ def acquire(
 
     youtube = {"skip": ["dash", "hls"]}
     if grant.discover_cdn:
-        youtube["player_skip"] = ["webpage", "configs", "js", "initial_data"]
+        player_skip = ["webpage", "configs", "js", "initial_data"]
+        if grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM:
+            player_skip.remove("webpage")
+        youtube["player_skip"] = player_skip
     options = {
         "allowed_extractors": ["youtube"],
         "logger": Log(),
