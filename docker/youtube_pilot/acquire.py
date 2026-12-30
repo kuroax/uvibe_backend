@@ -126,7 +126,7 @@ def acquire(
         "outtmpl": str(output),
         "format": select,
         "match_filter": match,
-        "socket_timeout": 8
+        "socket_timeout": 12
         if grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
         else 3,
         "retries": 0,

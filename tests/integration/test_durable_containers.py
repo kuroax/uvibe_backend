@@ -1801,6 +1801,7 @@ def start_live_youtube_fixture(project: Project, tmp_path: Path, *, convert: boo
     )
     key.chmod(0o444)
     fixture = ROOT / "tests/fixtures/youtube_live_fixture.py"
+    runner = ROOT / "docker/youtube_pilot/runner.py"
     producer_image = os.getenv("UVIBE_YOUTUBE_PRODUCER_IMAGE", "uvibe-youtube-verification:local")
     overlay = tmp_path / "discovery.json"
     overlay.write_text(
@@ -1836,13 +1837,17 @@ def start_live_youtube_fixture(project: Project, tmp_path: Path, *, convert: boo
                             f"{cert}:/fixture-tls/cert.pem:ro",
                         ],
                     },
-                    "youtube-producer": {
-                        "image": producer_image,
-                        "volumes": [
-                            f"{fixture}:/app/pilot/runner.py:ro",
-                            f"{ROOT / 'docker/youtube_pilot/runner.py'}:/verification/runner.py:ro",
-                        ],
-                    },
+                    "youtube-producer": (
+                        {"image": os.getenv("UVIBE_YOUTUBE_LIVE_PRODUCER_IMAGE", producer_image)}
+                        if convert
+                        else {
+                            "image": producer_image,
+                            "volumes": [
+                                f"{fixture}:/app/pilot/runner.py:ro",
+                                f"{runner}:/verification/runner.py:ro",
+                            ],
+                        }
+                    ),
                     **(
                         {}
                         if convert
@@ -1983,7 +1988,8 @@ def test_youtube_webm_deadline_and_verified_exit(fault_project: Project, tmp_pat
         return project.sql(
             "SELECT a.state, a.failure, a.reserved_bytes, a.fetch_reserved_bytes, "
             "a.fetch_exited_at <= COALESCE(a.deleted_at, a.finished_at), "
-            "a.fetch_boundary_id, a.received_bytes "
+            "a.fetch_boundary_id, a.received_bytes, "
+            "EXTRACT(EPOCH FROM a.finished_at - a.started_at) "
             "FROM uvibe.acquisitions a JOIN uvibe.jobs j ON j.acquisition_id = a.id "
             f"WHERE j.id = '{job}';"
         ).split("|")
@@ -2014,7 +2020,7 @@ def test_youtube_webm_deadline_and_verified_exit(fault_project: Project, tmp_pat
             if terminal == "failed"
             else acquisition(job)
         )
-        state, failure, reserved, fetch_reserved, verified, boundary_id, received = row
+        state, failure, reserved, fetch_reserved, verified, boundary_id, received, elapsed = row
         producer_log = project.compose("logs", "--no-log-prefix", "youtube-producer")
         egress_log = project.compose("logs", "--no-log-prefix", "youtube-egress")
         assert verified == "t" and fetch_reserved == "0", (
@@ -2066,7 +2072,8 @@ def test_youtube_webm_deadline_and_verified_exit(fault_project: Project, tmp_pat
                 if line.startswith(f"fixture_chunk {video} ")
             ]
             assert len(chunks) == 7
-            assert chunks[0] < started + 8_000_000_000 < chunks[-1]
+            assert media_start <= chunks[0] < chunks[-1]
+            assert 9_000_000_000 <= media_end - media_start < 10_000_000_000
             assert chunks[-1] <= media_end <= exited < deadline
             assert all(
                 later - earlier < 2_000_000_000
@@ -2074,7 +2081,10 @@ def test_youtube_webm_deadline_and_verified_exit(fault_project: Project, tmp_pat
             )
             assert fields["reason"] == "exit"
             assert state == "sealed" and failure == "" and int(received) == size > 0
-            assert project.http(f"/conversions/{job}/result")[0] == 200
+            assert 0 < float(elapsed) < 15
+            code, headers, payload = project.http_response(f"/conversions/{job}/result")
+            assert code == 200 and headers["content-type"] == "audio/mpeg"
+            assert decode_mp3(project, payload) == "mp3,16000,1"
         else:
             assert state == "stopped" and reserved == "0" and received == ""
             assert ("media", "body_complete") not in timings
@@ -2097,9 +2107,28 @@ def test_youtube_webm_deadline_and_verified_exit(fault_project: Project, tmp_pat
             video,
             elapsed_ms,
             f"producer_exit_ms={(exited - started) // 1_000_000}",
+            f"acquisition_seconds={elapsed}",
             fields["reason"],
             flush=True,
         )
+
+
+def decode_mp3(project: Project, payload: bytes) -> str:
+    return project.docker(
+        "exec",
+        "-i",
+        project.identifier("media-executor"),
+        "python",
+        "-c",
+        "import base64, subprocess, sys;"
+        "body=base64.b64decode(sys.stdin.buffer.read());"
+        "subprocess.run(['/usr/bin/ffprobe','-v','error','-show_entries',"
+        "'stream=codec_name,sample_rate,channels','-of','csv=p=0','-i','pipe:0'],"
+        "input=body,check=True);"
+        "subprocess.run(['/usr/bin/ffmpeg','-v','error','-xerror','-i','pipe:0',"
+        "'-f','null','-'],input=body,check=True)",
+        stdin=base64.b64encode(payload).decode(),
+    )
 
 
 def test_local_youtube_runtime(fault_project: Project) -> None:
@@ -2197,21 +2226,7 @@ def test_local_youtube_runtime(fault_project: Project) -> None:
         ).split("|")
         assert row[0] == video and row[3:] == ["t", "succeeded", result_digest, str(len(payload))]
         results[video] = (row[1], result_digest)
-        probe = project.docker(
-            "exec",
-            "-i",
-            executor,
-            "python",
-            "-c",
-            "import base64, subprocess, sys;"
-            "body=base64.b64decode(sys.stdin.buffer.read());"
-            "subprocess.run(['/usr/bin/ffprobe','-v','error','-show_entries',"
-            "'stream=codec_name,sample_rate,channels','-of','csv=p=0','-i','pipe:0'],"
-            "input=body,check=True);"
-            "subprocess.run(['/usr/bin/ffmpeg','-v','error','-xerror','-i','pipe:0',"
-            "'-f','null','-'],input=body,check=True)",
-            stdin=base64.b64encode(payload).decode(),
-        )
+        probe = decode_mp3(project, payload)
         assert probe == "mp3,16000,1"
         print(
             json.dumps(

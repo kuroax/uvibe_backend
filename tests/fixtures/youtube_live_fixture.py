@@ -62,7 +62,7 @@ def upstream() -> None:
                     start = len(audio) * index // 7
                     end = len(audio) * (index + 1) // 7
                     if index:
-                        sleep(1.1)
+                        sleep(1.55)
                     self.wfile.write(audio[start:end])
                     print(f"fixture_chunk {video} {monotonic_ns()} {end}", flush=True)
             else:
@@ -74,19 +74,21 @@ def upstream() -> None:
                     self.connection.shutdown(socket.SHUT_WR)
 
         def do_POST(self) -> None:
-            if self.path != PLAYER or self.headers["Host"] != WEB:
+            if urlsplit(self.path).path != PLAYER or self.headers["Host"] != WEB:
                 self.send_error(404)
                 return
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             video = request["videoId"]
             print(f"player {video}", flush=True)
             if video in {SLOW_VIDEO, STALL_VIDEO}:
-                sleep(4.5 if video == STALL_VIDEO else 1.25)
+                sleep(4.5 if video == STALL_VIDEO else 0.95)
             payload = {
                 "playabilityStatus": {"status": "OK"},
                 "videoDetails": {
                     "videoId": "Different01" if video == "Mismatch001" else video,
+                    "title": "Synthetic individual video",
                     "isLiveContent": False,
+                    "isLive": False,
                     "lengthSeconds": "1",
                 },
                 "streamingData": {
@@ -109,7 +111,7 @@ def upstream() -> None:
                 video = parse_qs(url.query)["v"][0]
                 if video in TIMED_VIDEOS:
                     if video != ABORT_VIDEO:
-                        sleep(3.6 if video == STALL_VIDEO else 1.25)
+                        sleep(3.6 if video == STALL_VIDEO else 0.95)
                     self.send_body("text/html", b"<html>Synthetic watch page</html>")
                     return
             if url.path != "/videoplayback" or self.headers["Host"] != CDN:
