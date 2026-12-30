@@ -2060,7 +2060,7 @@ def test_youtube_webm_stream_and_verified_exit(fault_project: Project, tmp_path:
             _lease_remaining,
             job_state,
         ) = row
-        assert job_state == terminal and 74.99 <= float(attempt_seconds) <= 75.01
+        assert job_state == terminal and 194.99 <= float(attempt_seconds) <= 195.01
         producer_log = project.compose("logs", "--no-log-prefix", "youtube-producer")
         egress_log = project.compose("logs", "--no-log-prefix", "youtube-egress")
         assert verified == "t" and fetch_reserved == "0", (
@@ -2082,7 +2082,7 @@ def test_youtube_webm_stream_and_verified_exit(fault_project: Project, tmp_path:
         started = int(fields["started_ns"])
         deadline = int(fields["deadline_ns"])
         exited = int(fields["exited_ns"])
-        assert deadline - started == 60_000_000_000
+        assert deadline - started == 180_000_000_000
 
         assert "synthetic-signature" not in egress_log
         assert "Synthetic watch page" not in egress_log

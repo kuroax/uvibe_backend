@@ -143,8 +143,8 @@ def test_direct_player_sends_the_issued_grant_limit(
 @pytest.mark.parametrize(
     ("profile", "seconds", "compatible"),
     (
-        (PilotProcessingProfile.YOUTUBE_WEBM, 60, True),
-        (PilotProcessingProfile.YOUTUBE_WEBM, 61, False),
+        (PilotProcessingProfile.YOUTUBE_WEBM, 180, True),
+        (PilotProcessingProfile.YOUTUBE_WEBM, 181, False),
         (PilotProcessingProfile.LOCAL_WEBM_4S, 19, True),
         (PilotProcessingProfile.LOCAL_WEBM_4S, 20, False),
         (PilotProcessingProfile.SYNTHETIC_WEBM_285S, 19, True),
