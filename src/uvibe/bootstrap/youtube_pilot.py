@@ -28,6 +28,7 @@ from uvibe.features.media_sources.coordinator import InvalidQuarantineInput, Rec
 from uvibe.features.media_sources.pilot_attempt import (
     HEADER_BYTES,
     YOUTUBE_WEBM_HANDOFF_SECONDS,
+    YOUTUBE_WEBM_PRODUCER_WALL_SECONDS,
     AttemptGrant,
     HandoffReceipt,
     HandoffRejected,
@@ -81,13 +82,18 @@ class PilotLimits:
     def compatible(self, grant: PilotNetworkGrant) -> bool:
         if grant.processing_profile is not None:
             limits = grant.processing_profile.limits
+            max_download_seconds = (
+                YOUTUBE_WEBM_PRODUCER_WALL_SECONDS
+                if grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
+                else 19
+            )
             return (
                 (self.container, self.codec) == ("webm", "opus")
                 and self.input_bytes == limits.input_bytes
                 and grant.processing_profile.permits_grant_size(grant.max_bytes)
                 and self.output_bytes == limits.output_bytes
                 and self.media_seconds == limits.media_seconds
-                and 0 < self.download_seconds < 20
+                and 0 < self.download_seconds <= max_download_seconds
             )
         return (
             (self.container, self.codec) in {("mp4", "aac"), ("webm", "opus")}

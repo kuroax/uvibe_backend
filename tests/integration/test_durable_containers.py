@@ -25,8 +25,10 @@ from tests.fixtures.controlled_mp3_conversion import URL as CONTROLLED_MP3_URL
 from tests.fixtures.youtube_conversion import URL as YOUTUBE_URL
 from tests.fixtures.youtube_live_fixture import (
     ABORT_VIDEO,
+    CANCEL_VIDEO,
     CDN,
     FIXTURE_IP,
+    OVERSIZE_VIDEO,
     SLOW_VIDEO,
     STALL_VIDEO,
     WEB,
@@ -1769,7 +1771,9 @@ def start_live_youtube_fixture(project: Project, tmp_path: Path, *, convert: boo
     project.env.pop("UVIBE_YOUTUBE_GRANTS", None)
     if convert:
         project.env.update(
-            UVIBE_YOUTUBE_ACQUISITION_POLICY="direct-player-webm", UVIBE_MAX_ATTEMPTS="1"
+            UVIBE_YOUTUBE_ACQUISITION_POLICY="direct-player-webm",
+            UVIBE_MAX_ATTEMPTS="1",
+            UVIBE_LEASE_SECONDS="20",
         )
     tls = tmp_path / "tls"
     tls.mkdir(mode=0o755)
@@ -1837,17 +1841,17 @@ def start_live_youtube_fixture(project: Project, tmp_path: Path, *, convert: boo
                             f"{cert}:/fixture-tls/cert.pem:ro",
                         ],
                     },
-                    "youtube-producer": (
-                        {"image": os.getenv("UVIBE_YOUTUBE_LIVE_PRODUCER_IMAGE", producer_image)}
-                        if convert
-                        else {
-                            "image": producer_image,
-                            "volumes": [
-                                f"{fixture}:/app/pilot/runner.py:ro",
-                                f"{runner}:/verification/runner.py:ro",
-                            ],
-                        }
-                    ),
+                    "youtube-producer": {
+                        "image": (
+                            os.getenv("UVIBE_YOUTUBE_LIVE_PRODUCER_IMAGE", producer_image)
+                            if convert
+                            else producer_image
+                        ),
+                        "volumes": [
+                            f"{fixture}:/app/pilot/runner.py:ro",
+                            f"{runner}:/verification/runner.py:ro",
+                        ],
+                    },
                     **(
                         {}
                         if convert
@@ -1980,7 +1984,7 @@ def test_live_youtube_cdn_discovery(fault_project: Project, tmp_path: Path) -> N
     assert project.sql("SELECT count(*) FROM uvibe.artifacts") == "0"
 
 
-def test_youtube_webm_deadline_and_verified_exit(fault_project: Project, tmp_path: Path) -> None:
+def test_youtube_webm_stream_and_verified_exit(fault_project: Project, tmp_path: Path) -> None:
     project = fault_project
     start_live_youtube_fixture(project, tmp_path, convert=True)
 
@@ -1989,24 +1993,44 @@ def test_youtube_webm_deadline_and_verified_exit(fault_project: Project, tmp_pat
             "SELECT a.state, a.failure, a.reserved_bytes, a.fetch_reserved_bytes, "
             "a.fetch_exited_at <= COALESCE(a.deleted_at, a.finished_at), "
             "a.fetch_boundary_id, a.received_bytes, "
-            "EXTRACT(EPOCH FROM a.finished_at - a.started_at) "
+            "EXTRACT(EPOCH FROM a.finished_at - a.started_at), a.sha256, a.object_id, "
+            "EXTRACT(EPOCH FROM a.attempt_until - a.started_at), "
+            "EXTRACT(EPOCH FROM statement_timestamp() - a.started_at), "
+            "EXTRACT(EPOCH FROM j.next_check_at - statement_timestamp()), j.state "
             "FROM uvibe.acquisitions a JOIN uvibe.jobs j ON j.acquisition_id = a.id "
             f"WHERE j.id = '{job}';"
         ).split("|")
 
     for video, terminal in (
         (ABORT_VIDEO, "failed"),
+        (OVERSIZE_VIDEO, "failed"),
         (STALL_VIDEO, "failed"),
+        (CANCEL_VIDEO, "cancelled"),
         (SLOW_VIDEO, "succeeded"),
     ):
         job = project.submit(
             video, {"operation": "extract-mp3", "url": f"https://youtu.be/{video}"}
         )
-        if video == STALL_VIDEO:
+        if video in {STALL_VIDEO, CANCEL_VIDEO, SLOW_VIDEO}:
             held = eventually(
                 lambda job=job: acquisition(job), lambda row: row[0] == "transferring"
             )
             assert held[2:5] == ["5242880", "2621440", ""]
+        if video in {CANCEL_VIDEO, SLOW_VIDEO}:
+            # Observe the same claimed job after its former acquisition fence and initial lease.
+            time.sleep(31)
+            active = acquisition(job)
+            assert active[0] == "transferring" and active[2:5] == ["5242880", "2621440", ""]
+            assert float(active[11]) > 30 and 15 < float(active[12]) <= 20
+            assert active[13] == "running"
+            print(
+                f"{video} acquisition_age_seconds={active[11]} "
+                f"lease_remaining_seconds={active[12]}",
+                flush=True,
+            )
+        if video == CANCEL_VIDEO:
+            code, body = project.http(f"/conversions/{job}/cancel", method="POST")
+            assert code == 200 and json.loads(body)["state"] == "cancelled"
         assert (
             eventually(
                 lambda job=job: project.state(job),
@@ -2017,10 +2041,26 @@ def test_youtube_webm_deadline_and_verified_exit(fault_project: Project, tmp_pat
         )
         row = (
             eventually(lambda job=job: acquisition(job), lambda row: row[2:4] == ["0", "0"])
-            if terminal == "failed"
+            if terminal != "succeeded"
             else acquisition(job)
         )
-        state, failure, reserved, fetch_reserved, verified, boundary_id, received, elapsed = row
+        (
+            state,
+            failure,
+            reserved,
+            fetch_reserved,
+            verified,
+            boundary_id,
+            received,
+            elapsed,
+            digest,
+            object_id,
+            attempt_seconds,
+            _age,
+            _lease_remaining,
+            job_state,
+        ) = row
+        assert job_state == terminal and 74.99 <= float(attempt_seconds) <= 75.01
         producer_log = project.compose("logs", "--no-log-prefix", "youtube-producer")
         egress_log = project.compose("logs", "--no-log-prefix", "youtube-egress")
         assert verified == "t" and fetch_reserved == "0", (
@@ -2042,7 +2082,7 @@ def test_youtube_webm_deadline_and_verified_exit(fault_project: Project, tmp_pat
         started = int(fields["started_ns"])
         deadline = int(fields["deadline_ns"])
         exited = int(fields["exited_ns"])
-        assert deadline - started == 15_000_000_000
+        assert deadline - started == 60_000_000_000
 
         assert "synthetic-signature" not in egress_log
         assert "Synthetic watch page" not in egress_log
@@ -2065,38 +2105,64 @@ def test_youtube_webm_deadline_and_verified_exit(fault_project: Project, tmp_pat
 
         if video == SLOW_VIDEO:
             media_end, size = timings["media", "body_complete"]
+            first_received = timings["media", "first_chunk_received"][0]
+            first_forwarded = timings["media", "first_chunk_forwarded"][0]
+            last_received = timings["media", "last_chunk_received"][0]
+            last_forwarded = timings["media", "last_chunk_forwarded"][0]
             fixture_log = project.docker("logs", project.identifier("fixture-upstream"))
             chunks = [
                 int(line.split()[2])
                 for line in fixture_log.splitlines()
                 if line.startswith(f"fixture_chunk {video} ")
             ]
-            assert len(chunks) == 7
-            assert media_start <= chunks[0] < chunks[-1]
-            assert 9_000_000_000 <= media_end - media_start < 10_000_000_000
-            assert chunks[-1] <= media_end <= exited < deadline
+            assert len(chunks) == 12
+            assert media_start <= chunks[0] <= first_received <= first_forwarded
+            assert first_forwarded < chunks[1]
+            assert 30_000_000_000 < last_received - first_received
+            assert chunks[-1] <= last_received <= last_forwarded <= media_end <= exited < deadline
             assert all(
-                later - earlier < 2_000_000_000
+                later - earlier < 5_000_000_000
                 for earlier, later in zip(chunks, chunks[1:], strict=False)
             )
             assert fields["reason"] == "exit"
             assert state == "sealed" and failure == "" and int(received) == size > 0
-            assert 0 < float(elapsed) < 15
+            assert (
+                digest
+                == project.docker(
+                    "exec",
+                    project.identifier("fixture-upstream"),
+                    "sha256sum",
+                    "/opt/uvibe/youtube/tone-a.webm",
+                ).split()[0]
+            )
+            assert object_id and 30 < float(elapsed) < 72
             code, headers, payload = project.http_response(f"/conversions/{job}/result")
             assert code == 200 and headers["content-type"] == "audio/mpeg"
             assert decode_mp3(project, payload) == "mp3,16000,1"
         else:
-            assert state == "stopped" and reserved == "0" and received == ""
+            assert state == "stopped" and reserved == "0" and received == digest == object_id == ""
             assert ("media", "body_complete") not in timings
+            first, first_bytes = timings["media", "first_chunk_forwarded"]
             assert project.http(f"/conversions/{job}/result")[0] == 409
             if video == STALL_VIDEO:
-                assert fields["reason"] == "deadline" and failure == "deadline_exceeded"
-                assert media_headers < deadline <= timings["media", "client_closed"][0]
+                close = timings["media", "client_closed"][0]
+                assert fields["reason"] == "exit" and failure == "acquisition_failed"
+                assert first_bytes == 32 and timings["media", "last_chunk_forwarded"] == (first, 32)
+                assert 11_000_000_000 <= close - first < 14_000_000_000 and exited < deadline
                 assert ("media", "transport_error") not in timings
+            elif video == CANCEL_VIDEO:
+                assert fields["reason"] == failure == "authority_lost"
+                last, last_count = timings["media", "last_chunk_forwarded"]
+                assert first < last <= timings["media", "client_closed"][0]
+                assert last_count > first_bytes and exited < deadline
+            elif video == OVERSIZE_VIDEO:
+                assert fields["reason"] == "exit" and failure == "acquisition_failed"
+                assert first_bytes == 32 and exited < deadline
+                assert "pilot_egress unexpected_media_response" in egress_log
             else:
                 error = timings["media", "transport_error"][0]
                 assert fields["reason"] == "exit" and failure == "acquisition_failed"
-                assert media_headers <= error <= exited < deadline
+                assert first_bytes == 32 and media_headers <= error <= exited < deadline
                 assert ("media", "client_closed") not in timings
 
         elapsed_ms = {

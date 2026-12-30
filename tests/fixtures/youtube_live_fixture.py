@@ -21,7 +21,9 @@ TLS = Path("/fixture-tls")
 SLOW_VIDEO = "SlowWebM001"
 STALL_VIDEO = "StallWebM01"
 ABORT_VIDEO = "AbortWebM01"
-TIMED_VIDEOS = {SLOW_VIDEO, STALL_VIDEO, ABORT_VIDEO}
+OVERSIZE_VIDEO = "BigWebM0001"
+CANCEL_VIDEO = "CancelWebM1"
+TIMED_VIDEOS = {SLOW_VIDEO, STALL_VIDEO, ABORT_VIDEO, OVERSIZE_VIDEO, CANCEL_VIDEO}
 
 
 def upstream() -> None:
@@ -56,13 +58,26 @@ def upstream() -> None:
             self.wfile.write(body)
 
         def send_timed_audio(self, video: str) -> None:
+            if video == OVERSIZE_VIDEO:
+                self.protocol_version = "HTTP/1.1"
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/webm")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for chunk in (audio[:32], audio[32:] + b"excess"):
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                    print(f"fixture_chunk {video} {monotonic_ns()} {len(chunk)}", flush=True)
+                # The proxy must stop on excess data without waiting for a terminator.
+                Event().wait(18)
+                return
             self.send_headers("audio/webm", len(audio))
-            if video == SLOW_VIDEO:
-                for index in range(7):
-                    start = len(audio) * index // 7
-                    end = len(audio) * (index + 1) // 7
+            if video in {SLOW_VIDEO, CANCEL_VIDEO}:
+                for index in range(12):
+                    start = len(audio) * index // 12
+                    end = len(audio) * (index + 1) // 12
                     if index:
-                        sleep(1.55)
+                        sleep(3.2)
                     self.wfile.write(audio[start:end])
                     print(f"fixture_chunk {video} {monotonic_ns()} {end}", flush=True)
             else:
@@ -80,8 +95,8 @@ def upstream() -> None:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             video = request["videoId"]
             print(f"player {video}", flush=True)
-            if video in {SLOW_VIDEO, STALL_VIDEO}:
-                sleep(4.5 if video == STALL_VIDEO else 0.95)
+            if video in {SLOW_VIDEO, CANCEL_VIDEO}:
+                sleep(0.1)
             payload = {
                 "playabilityStatus": {"status": "OK"},
                 "videoDetails": {
@@ -110,8 +125,8 @@ def upstream() -> None:
             if url.path == "/watch" and self.headers["Host"] == WEB:
                 video = parse_qs(url.query)["v"][0]
                 if video in TIMED_VIDEOS:
-                    if video != ABORT_VIDEO:
-                        sleep(3.6 if video == STALL_VIDEO else 0.95)
+                    if video in {SLOW_VIDEO, CANCEL_VIDEO}:
+                        sleep(0.1)
                     self.send_body("text/html", b"<html>Synthetic watch page</html>")
                     return
             if url.path != "/videoplayback" or self.headers["Host"] != CDN:

@@ -96,6 +96,8 @@ class Proxy:
         self.authorized: set[str] = set()
         self.bytes = 0
         self.digest = hashlib.sha256()
+        self.media_flow: str | None = None
+        self.last_media_chunk: tuple[int, int] | None = None
         self.tracing = os.environ.get("UVIBE_PILOT_TRACE") == "1"
         self.authenticated = (
             grant.processing_profile is not PilotProcessingProfile.YOUTUBE_WEBM
@@ -114,13 +116,17 @@ class Proxy:
             except OSError:
                 ctx.master.shutdown()
 
-    def timing(self, flow: http.HTTPFlow, phase: str, value: int = 0) -> None:
+    def timing(
+        self, flow: http.HTTPFlow, phase: str, value: int = 0, *, stamp: int | None = None
+    ) -> None:
         route = flow.metadata.get("pilot_route")
         if (
             self.policy.grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
             and route in ("watch", "player", "media")
         ):
-            self.trace(f"timing {route} {phase} {monotonic_ns()} {value}")
+            self.trace(
+                f"timing {route} {phase} {monotonic_ns() if stamp is None else stamp} {value}"
+            )
 
     def record_failure(self, code: str, *, terminal: bool = False) -> None:
         if not self.tracing or self.terminal_failure or (self.failure_recorded and not terminal):
@@ -154,6 +160,9 @@ class Proxy:
             or options.connection_strategy != "lazy"
             or list(options.mode) != ["regular"]
             or not options.body_size_limit
+            or options.stream_large_bodies
+            or options.store_streamed_bodies
+            or not options.validate_inbound_headers
             or options.save_stream_file
             or options.flow_detail != 0
             or options.proxy_debug
@@ -221,6 +230,10 @@ class Proxy:
                 request.headers.pop("cookie", None)
             if direct_player and route in {"player", "watch"}:
                 request.headers["accept-encoding"] = "identity"
+            if direct_player and isinstance(resource, AudioResource):
+                if self.media_flow is not None:
+                    raise Denied("direct media request already authorized")
+                self.media_flow = flow.id
             flow.metadata["pilot_audio"] = resource
             flow.metadata["pilot_route"] = route
             self.authorized.add(host)
@@ -318,6 +331,10 @@ class Proxy:
             self.record_failure(invalid_response, terminal=True)
             self.close_attempt()
             flow.kill()
+        elif self.media_flow is not None and flow.id == self.media_flow:
+            resource = flow.metadata["pilot_audio"]
+            if not self.start_media_stream(flow, flow.response, resource):
+                self.fail_media_stream(flow)
         elif self.policy.grant.discover_cdn and isinstance(
             resource := flow.metadata.get("pilot_audio"), AudioResource
         ):
@@ -330,6 +347,67 @@ class Proxy:
                 self.record_failure("unexpected_media_response", terminal=True)
                 self.close_attempt()
                 flow.kill()
+
+    def start_media_stream(
+        self, flow: http.HTTPFlow, response: http.Response, resource: AudioResource
+    ) -> bool:
+        headers = response.headers
+        length = headers.get("content-length")
+        transfer = headers.get("transfer-encoding")
+        framed = (
+            length == str(resource.byte_count)
+            if transfer is None
+            else transfer.lower() == "chunked" and length is None
+        )
+        if (
+            response.status_code not in {200, 206}
+            or headers.get("content-type", "").partition(";")[0] != "audio/webm"
+            or headers.get("content-encoding", "identity") != "identity"
+            or not framed
+            or (
+                response.status_code == 206
+                and headers.get("content-range")
+                != f"bytes 0-{resource.byte_count - 1}/{resource.byte_count}"
+            )
+        ):
+            return False
+
+        def forward(chunk: bytes) -> bytes | tuple[()]:
+            # Mitmproxy calls the stream callback with empty bytes at end of message.
+            if not chunk:
+                return ()
+            received = monotonic_ns()
+            end = self.bytes + len(chunk)
+            if self.policy.closed or end > resource.byte_count:
+                self.fail_media_stream(flow)
+                # Killing a flow alone is delayed until the response hook. Shut down
+                # this attempt's proxy to close both legs even if the origin stalls.
+                ctx.master.shutdown()
+                return ()
+            first = self.bytes == 0
+            self.digest.update(chunk)
+            self.bytes = end
+            forwarded = monotonic_ns()
+            self.last_media_chunk = (received, forwarded)
+            if first:
+                self.timing(flow, "first_chunk_received", end, stamp=received)
+                self.timing(flow, "first_chunk_forwarded", end, stamp=forwarded)
+            return chunk
+
+        response.stream = forward
+        return True
+
+    def fail_media_stream(self, flow: http.HTTPFlow) -> None:
+        self.record_failure("unexpected_media_response", terminal=True)
+        self.close_attempt()
+        if flow.killable:
+            flow.kill()
+
+    def report_media_progress(self, flow: http.HTTPFlow) -> None:
+        if self.last_media_chunk is not None:
+            received, forwarded = self.last_media_chunk
+            self.timing(flow, "last_chunk_received", self.bytes, stamp=received)
+            self.timing(flow, "last_chunk_forwarded", self.bytes, stamp=forwarded)
 
     def response(self, flow: http.HTTPFlow) -> None:
         if flow.metadata.get("pilot_rejected"):
@@ -345,6 +423,19 @@ class Proxy:
                 self.record_failure("invalid_watch_response", terminal=True)
                 self.close_attempt()
             flow.kill()
+            return
+        if self.media_flow is not None and flow.id == self.media_flow:
+            resource = flow.metadata["pilot_audio"]
+            self.report_media_progress(flow)
+            if self.policy.closed or self.bytes != resource.byte_count or response.trailers:
+                self.fail_media_stream(flow)
+                return
+            try:
+                self.write_claim(resource)
+            except OSError:
+                self.fail_media_stream(flow)
+                return
+            self.timing(flow, "body_complete", self.bytes)
             return
         self.timing(flow, "body_complete", len(response.raw_content or b""))
         if self.policy.closed:
@@ -385,21 +476,7 @@ class Proxy:
                 self.digest.update(content)
                 self.bytes = end
                 if self.bytes == resource.byte_count:
-                    with CLAIM.open("x") as claim:
-                        json.dump(
-                            {
-                                **self.policy.grant.binding(),
-                                "origin": resource.host,
-                                "size": self.bytes,
-                                "sha256": self.digest.hexdigest(),
-                            }
-                            | (
-                                {"resource_sha256": resource.resource_sha256}
-                                if self.policy.grant.discover_cdn
-                                else {}
-                            ),
-                            claim,
-                        )
+                    self.write_claim(resource)
             elif is_player:
                 if response.status_code != 200:
                     raise PlayerResponseDenied(PlayerResponseCode.INVALID_RESPONSE)
@@ -425,9 +502,29 @@ class Proxy:
                 if self.policy.grant.discover_cdn:
                     self.close_attempt()
 
+    def write_claim(self, resource: AudioResource) -> None:
+        with CLAIM.open("x") as claim:
+            json.dump(
+                {
+                    **self.policy.grant.binding(),
+                    "origin": resource.host,
+                    "size": self.bytes,
+                    "sha256": self.digest.hexdigest(),
+                }
+                | (
+                    {"resource_sha256": resource.resource_sha256}
+                    if self.policy.grant.discover_cdn
+                    else {}
+                ),
+                claim,
+            )
+
     def error(self, flow: http.HTTPFlow) -> None:
         route = flow.metadata.get("pilot_route")
-        if route in {"player", "watch"}:
+        if self.media_flow is not None and flow.id == self.media_flow:
+            self.report_media_progress(flow)
+            self.close_attempt()
+        elif route in {"player", "watch"}:
             self.close_attempt()
         if route is not None:
             if (

@@ -21,11 +21,14 @@ SOCKET = "/run/uvibe-youtube/acquire.sock"
 SOURCE_NAME = "source.webm"
 DEFAULT_PRODUCER_WALL_SECONDS = 8
 DEFAULT_HANDOFF_SECONDS = DEFAULT_PRODUCER_WALL_SECONDS + 5
-YOUTUBE_WEBM_HANDOFF_SECONDS = 27
+YOUTUBE_WEBM_PRODUCER_WALL_SECONDS = 60
+YOUTUBE_WEBM_HANDOFF_SECONDS = 72
 
 
 def producer_wall_seconds(profile: PilotProcessingProfile | None) -> int:
-    return 15 if profile is PilotProcessingProfile.YOUTUBE_WEBM else DEFAULT_PRODUCER_WALL_SECONDS
+    if profile is PilotProcessingProfile.YOUTUBE_WEBM:
+        return YOUTUBE_WEBM_PRODUCER_WALL_SECONDS
+    return DEFAULT_PRODUCER_WALL_SECONDS
 
 
 class Outcome(StrEnum):

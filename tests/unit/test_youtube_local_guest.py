@@ -12,7 +12,11 @@ from uvibe.bootstrap.youtube_local import PROFILE, LocalGuest
 from uvibe.bootstrap.youtube_pilot import GuestStopped
 from uvibe.features.media_sources.pilot_attempt import AttemptGrant, Outcome, frame
 from uvibe.features.media_sources.youtube import YouTubeVideo
-from uvibe.features.media_sources.youtube_pilot import SYNTHETIC_PILOT_HOST, PilotNetworkGrant
+from uvibe.features.media_sources.youtube_pilot import (
+    PILOT_VIDEO,
+    SYNTHETIC_PILOT_HOST,
+    PilotNetworkGrant,
+)
 from uvibe.pilot_media import PilotProcessingProfile
 
 
@@ -134,3 +138,31 @@ def test_direct_player_sends_the_issued_grant_limit(
         assert exc.value.outcome is Outcome.DENIED
 
     asyncio.run(download())
+
+
+@pytest.mark.parametrize(
+    ("profile", "seconds", "compatible"),
+    (
+        (PilotProcessingProfile.YOUTUBE_WEBM, 60, True),
+        (PilotProcessingProfile.YOUTUBE_WEBM, 61, False),
+        (PilotProcessingProfile.LOCAL_WEBM_4S, 19, True),
+        (PilotProcessingProfile.LOCAL_WEBM_4S, 20, False),
+        (PilotProcessingProfile.SYNTHETIC_WEBM_285S, 19, True),
+        (PilotProcessingProfile.SYNTHETIC_WEBM_285S, 20, False),
+    ),
+)
+def test_pilot_download_limit_is_profile_specific(
+    grant: PilotNetworkGrant, profile: PilotProcessingProfile, seconds: int, *, compatible: bool
+) -> None:
+    direct = profile is PilotProcessingProfile.YOUTUBE_WEBM
+    grant = replace(
+        grant,
+        processing_profile=profile,
+        max_bytes=profile.limits.input_bytes,
+        video=PILOT_VIDEO if profile is PilotProcessingProfile.SYNTHETIC_WEBM_285S else grant.video,
+        review_id=grant.acquisition_id if direct else grant.review_id,
+        destination_hosts=() if direct else grant.destination_hosts,
+        discover_cdn=direct,
+    )
+    limits = LocalGuest(grant.review_id, processing_profile=profile).limits
+    assert replace(limits, download_seconds=seconds).compatible(grant) is compatible

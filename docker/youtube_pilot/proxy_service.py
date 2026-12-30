@@ -15,6 +15,7 @@ from proxy_channel import CONTROL, PROXY_HOST, PROXY_PORT, STREAM, relay
 from uvibe.features.media_sources.pilot_attempt import (
     DEFAULT_HANDOFF_SECONDS,
     HEADER_BYTES,
+    YOUTUBE_WEBM_HANDOFF_SECONDS,
     AttemptGrant,
     Outcome,
     frame,
@@ -23,9 +24,11 @@ from uvibe.features.media_sources.pilot_attempt import (
 from uvibe.features.media_sources.youtube_pilot import local_pilot_scope
 from uvibe.pilot_media import PilotProcessingProfile
 
-_YOUTUBE_WEBM_SESSION_SECONDS = 25  # Proxy startup, child execution and both process exits.
+# Allow for proxy startup, child execution and both exits, with time left for Worker validation.
+_YOUTUBE_WEBM_SESSION_SECONDS = YOUTUBE_WEBM_HANDOFF_SECONDS - 2
 _TIMING = re.compile(
-    r"timing (watch|player|media) (request|headers|body_complete|client_closed|transport_error)"
+    r"timing (watch|player|media) (request|headers|body_complete|client_closed|transport_error"
+    r"|(?:first|last)_chunk_(?:received|forwarded))"
     r" [0-9]{1,20} [0-9]{1,8}"
 )
 
@@ -157,7 +160,8 @@ async def run_attempt(
                 async with relay(proxy_connection, unix=STREAM):
                     writer.write(frame({"ca": ca}))
                     await writer.drain()
-                    finished = await reader.readline() == b"finish\n" and process.returncode is None
+                    finished = await reader.readline() == b"finish\n"
+                    proxy_running_at_finish = process.returncode is None
         finally:
             if profile is PilotProcessingProfile.YOUTUBE_WEBM:
                 report_timing(root, grant)
@@ -176,7 +180,11 @@ async def run_attempt(
                             break
         if finished:
             claim = root / "proxy.json"
-            fields = read_frame(claim.read_bytes() + b"\n") if claim.is_file() else {}
+            fields = (
+                read_frame(claim.read_bytes() + b"\n")
+                if proxy_running_at_finish and claim.is_file()
+                else {}
+            )
             if (
                 not fields
                 and profile is PilotProcessingProfile.YOUTUBE_WEBM

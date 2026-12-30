@@ -1,3 +1,4 @@
+import hashlib
 import json
 import runpy
 import sys
@@ -72,6 +73,9 @@ def test_readiness_marker_requires_valid_proxy_options(
             connection_strategy="lazy",
             mode=["regular"],
             body_size_limit="32m",
+            stream_large_bodies=None,
+            store_streamed_bodies=False,
+            validate_inbound_headers=True,
             save_stream_file="",
             flow_detail=0,
             proxy_debug=False,
@@ -168,19 +172,26 @@ def test_watch_does_not_grant_media_and_player_remains_authoritative(
     }
     html = b"<script>var ytInitialPlayerResponse = " + player(**fields) + b";</script>"
     watch.response = SimpleNamespace(
-        status_code=200, headers={"content-type": "text/html; charset=utf-8"}, raw_content=html
+        status_code=200,
+        headers={"content-type": "text/html; charset=utf-8"},
+        raw_content=html,
+        stream=False,
     )
     proxy.responseheaders(watch)
     proxy.response(watch)
     assert watch.response.status_code == 200 and watch.response.raw_content == html
+    assert not watch.response.stream
     assert not proxy.policy.permits_host(CDN) and not claim.exists()
 
     metadata = session_request()
     metadata.request.headers.clear()
     proxy.request(metadata)
     body = player(**fields, playabilityStatus={"status": status})
-    metadata.response = SimpleNamespace(status_code=200, headers={}, content=body, raw_content=body)
+    metadata.response = SimpleNamespace(
+        status_code=200, headers={}, content=body, raw_content=body, stream=False
+    )
     proxy.responseheaders(metadata)
+    assert not metadata.response.stream
     proxy.response(metadata)
     if status == "OK":
         assert proxy.policy.permits_host(CDN)
@@ -189,6 +200,89 @@ def test_watch_does_not_grant_media_and_player_remains_authoritative(
         assert metadata.response.status_code == 403 and proxy.policy.closed
         assert not proxy.policy.permits_host(CDN)
         assert claim.with_name("failure-code").read_text() == "provider_denial_login_required\n"
+
+
+def direct_media(proxy: Any, headers: dict[str, str]) -> SimpleNamespace:
+    url = address(sig="signed")
+    proxy.policy.observe_player(
+        player(
+            videoDetails={
+                "videoId": VIDEO.video_id,
+                "isLiveContent": False,
+                "lengthSeconds": "60",
+            },
+            streamingData={"adaptiveFormats": [audio_format(url=url, signatureCipher=None)]},
+        )
+    )
+    media = session_request(url.partition(CDN)[2], host=CDN)
+    media.id = "media-flow"
+    media.request.headers.clear()
+    proxy.request(media)
+    assert media.response is None
+    media.killable = True
+    media.kill = lambda: setattr(media, "killable", False)
+    media.response = SimpleNamespace(
+        status_code=200,
+        headers={"content-type": "audio/webm", **headers},
+        stream=False,
+        trailers=None,
+    )
+    proxy.responseheaders(media)
+    return media
+
+
+@pytest.mark.parametrize("framing", ({"content-length": "120"}, {"transfer-encoding": "chunked"}))
+def test_direct_media_claim_requires_complete_bounded_stream(
+    direct_egress: tuple[Any, list[str], Path], framing: dict[str, str]
+) -> None:
+    proxy, _, claim = direct_egress
+    media = direct_media(proxy, framing)
+    chunks = (b"a" * 60, b"b" * 60)
+    for chunk in chunks:
+        assert media.response.stream(chunk) == chunk
+        assert not claim.exists()
+    assert media.response.stream(b"") == ()
+    assert not claim.exists()
+
+    proxy.response(media)
+    receipt = json.loads(claim.read_bytes())
+    assert receipt["size"] == 120
+    assert receipt["sha256"] == hashlib.sha256(b"".join(chunks)).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "fault", ("oversized", "truncated", "disconnect", "trailers", "header_length")
+)
+def test_failed_media_stream_cannot_claim_input(
+    direct_egress: tuple[Any, list[str], Path], monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    proxy, events, claim = direct_egress
+    ctx = SimpleNamespace(master=SimpleNamespace(shutdown=lambda: events.append("shutdown")))
+    monkeypatch.setitem(proxy.close_attempt.__globals__, "ctx", ctx)
+    media = direct_media(
+        proxy,
+        {"content-length": "121"} if fault == "header_length" else {"transfer-encoding": "chunked"},
+    )
+    if fault == "header_length":
+        assert not media.response.stream and not media.killable
+    else:
+        assert media.response.stream(b"a") == b"a"
+        if fault == "oversized":
+            assert media.response.stream(b"b" * 120) == ()
+            assert "shutdown" in events and proxy.bytes == 1
+        elif fault == "disconnect":
+            media.error = SimpleNamespace(msg="Client disconnected.")
+            proxy.error(media)
+            progress = [event.split()[-1] for event in events if "last_chunk_forwarded" in event]
+            assert progress == ["1"]
+        else:
+            if fault == "trailers":
+                assert media.response.stream(b"b" * 119) == b"b" * 119
+                media.response.trailers = {"x-extra": "value"}
+            assert media.response.stream(b"") == ()
+            proxy.response(media)
+
+    assert proxy.policy.closed and not claim.exists()
 
 
 @pytest.mark.parametrize(
