@@ -50,14 +50,15 @@ from uvibe.features.media_sources import SealedInput
 from uvibe.features.media_sources.acquisition import AcquisitionRejected
 from uvibe.features.media_sources.coordinator import AcquisitionCoordinator
 from uvibe.features.media_sources.pilot_attempt import (
-    DOWNLOAD_SECONDS,
+    DEFAULT_HANDOFF_SECONDS,
     HEADER_BYTES,
-    RECEIPT_SECONDS,
     SOCKET,
+    YOUTUBE_WEBM_HANDOFF_SECONDS,
     AttemptGrant,
     HandoffReceipt,
     HandoffRejected,
     Outcome,
+    producer_wall_seconds,
     read_frame,
 )
 from uvibe.features.media_sources.scoped import Principal
@@ -137,7 +138,7 @@ class LocalGuest:
             limits.input_bytes,
             limits.output_bytes,
             limits.media_seconds,
-            DOWNLOAD_SECONDS,
+            producer_wall_seconds(self.processing_profile),
         )
 
     @asynccontextmanager
@@ -153,7 +154,12 @@ class LocalGuest:
                 await writer.wait_closed()
 
     async def barrier(self) -> None:
-        async with asyncio.timeout(RECEIPT_SECONDS), self.connection(b"barrier\n") as reader:
+        timeout = (
+            YOUTUBE_WEBM_HANDOFF_SECONDS
+            if self.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
+            else DEFAULT_HANDOFF_SECONDS
+        )
+        async with asyncio.timeout(timeout), self.connection(b"barrier\n") as reader:
             if read_frame(await reader.readline()) != {"outcome": Outcome.OK}:
                 raise ValueError("invalid producer barrier")
 
@@ -349,7 +355,9 @@ class LocalPilot:
                 try:
                     # One Worker owns this volume. The barrier joins any child left by
                     # its previous connection before cleanup can release reservations.
-                    await LocalGuest(UUID(int=0)).barrier()
+                    await LocalGuest(
+                        UUID(int=0), processing_profile=self.settings.processing_profile
+                    ).barrier()
                     async with translate_database_error():
                         with self.quarantine.access() as files:
                             await self.ledger.confirm_local_producer_idle(

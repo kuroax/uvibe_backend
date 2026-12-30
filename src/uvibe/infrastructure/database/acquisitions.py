@@ -15,6 +15,7 @@ from uvibe.features.media_sources.owned import (
     ImportGrant,
     LocalExportReceipt,
 )
+from uvibe.features.media_sources.pilot_attempt import YOUTUBE_WEBM_HANDOFF_SECONDS
 from uvibe.features.media_sources.scoped import (
     AcquisitionGrant,
     Principal,
@@ -374,11 +375,17 @@ class PostgresAcquisitions:
         pilot = isinstance(grant, PilotNetworkGrant)
         profile = grant.processing_profile if isinstance(grant, PilotNetworkGrant) else None
         attempt_authorized = _PILOT_ACTIVE if pilot else "true"
+        # Keep database authority through receipt validation and the final ledger update.
+        attempt_seconds = (
+            YOUTUBE_WEBM_HANDOFF_SECONDS + 3
+            if profile is PilotProcessingProfile.YOUTUBE_WEBM
+            else 20
+        )
         async with self.pool.connection() as conn:
             update = await conn.execute(
                 f"""UPDATE uvibe.acquisitions
                     SET state = 'transferring', token = %s, started_at = clock_timestamp(),
-                        attempt_until = clock_timestamp() + interval '20 seconds'
+                        attempt_until = clock_timestamp() + make_interval(secs => %s)
                     WHERE id = %s AND principal_id = %s AND boundary_id = %s
                       AND state = 'pending' AND {_AUTHORIZED}
                       AND (export_mechanism IS NOT NULL) = %s
@@ -394,6 +401,7 @@ class PostgresAcquisitions:
                 """,  # noqa: S608
                 (
                     token,
+                    attempt_seconds,
                     grant.acquisition_id,
                     grant.principal_id,
                     boundary_id,

@@ -19,8 +19,13 @@ from uvibe.pilot_media import PilotProcessingProfile
 HEADER_BYTES = 4096
 SOCKET = "/run/uvibe-youtube/acquire.sock"
 SOURCE_NAME = "source.webm"
-DOWNLOAD_SECONDS = 8
-RECEIPT_SECONDS = DOWNLOAD_SECONDS + 5
+DEFAULT_PRODUCER_WALL_SECONDS = 8
+DEFAULT_HANDOFF_SECONDS = DEFAULT_PRODUCER_WALL_SECONDS + 5
+YOUTUBE_WEBM_HANDOFF_SECONDS = 27
+
+
+def producer_wall_seconds(profile: PilotProcessingProfile | None) -> int:
+    return 15 if profile is PilotProcessingProfile.YOUTUBE_WEBM else DEFAULT_PRODUCER_WALL_SECONDS
 
 
 class Outcome(StrEnum):

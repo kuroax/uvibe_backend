@@ -23,7 +23,14 @@ from tests.fixtures import youtube_handoff_limits as long_media
 from tests.fixtures.controlled_converter import MAX_MP3_BYTES
 from tests.fixtures.controlled_mp3_conversion import URL as CONTROLLED_MP3_URL
 from tests.fixtures.youtube_conversion import URL as YOUTUBE_URL
-from tests.fixtures.youtube_live_fixture import CDN, FIXTURE_IP, WEB
+from tests.fixtures.youtube_live_fixture import (
+    ABORT_VIDEO,
+    CDN,
+    FIXTURE_IP,
+    SLOW_VIDEO,
+    STALL_VIDEO,
+    WEB,
+)
 
 pytestmark = pytest.mark.skipif(
     os.getenv("UVIBE_CONTAINER_TESTS") != "1",
@@ -1757,10 +1764,13 @@ def test_live_youtube_grant_admission(fault_project: Project) -> None:
     assert not project.identifier("youtube-producer")
 
 
-def test_live_youtube_cdn_discovery(fault_project: Project, tmp_path: Path) -> None:
-    project = fault_project
+def start_live_youtube_fixture(project: Project, tmp_path: Path, *, convert: bool = False) -> None:
     project.env.update(UVIBE_YOUTUBE_PRINCIPAL=str(uuid4()), UVIBE_YOUTUBE_CONTROLLED="false")
     project.env.pop("UVIBE_YOUTUBE_GRANTS", None)
+    if convert:
+        project.env.update(
+            UVIBE_YOUTUBE_ACQUISITION_POLICY="direct-player-webm", UVIBE_MAX_ATTEMPTS="1"
+        )
     tls = tmp_path / "tls"
     tls.mkdir(mode=0o755)
     key, cert = tls / "key.pem", tls / "cert.pem"
@@ -1833,10 +1843,16 @@ def test_live_youtube_cdn_discovery(fault_project: Project, tmp_path: Path) -> N
                             f"{ROOT / 'docker/youtube_pilot/runner.py'}:/verification/runner.py:ro",
                         ],
                     },
-                    "media-executor": {
-                        "command": ["/usr/local/bin/python", "/fixture.py", "executor"],
-                        "volumes": [f"{fixture}:/fixture.py:ro"],
-                    },
+                    **(
+                        {}
+                        if convert
+                        else {
+                            "media-executor": {
+                                "command": ["/usr/local/bin/python", "/fixture.py", "executor"],
+                                "volumes": [f"{fixture}:/fixture.py:ro"],
+                            },
+                        }
+                    ),
                 },
             }
         )
@@ -1848,6 +1864,7 @@ def test_live_youtube_cdn_discovery(fault_project: Project, tmp_path: Path) -> N
         "compose.youtube.yaml",
         "-f",
         "compose.youtube-live.yaml",
+        *(("-f", "compose.youtube-convert.yaml") if convert else ()),
         "-f",
         str(overlay),
     )
@@ -1857,14 +1874,21 @@ def test_live_youtube_cdn_discovery(fault_project: Project, tmp_path: Path) -> N
         assert set(config["services"][service]["networks"]) == {"youtube-egress"}
     assert config["services"]["youtube-producer"]["network_mode"] == "none"
     project.compose("up", "--no-build", "--pull", "never", "-d", "fixture-upstream")
+    eventually(
+        lambda: project.docker("logs", project.identifier("fixture-upstream")),
+        lambda output: output == "fixture ready",
+    )
+    project.compose("up", "--no-build", "--pull", "never", "-d", "--wait", "api", "worker")
+
+
+def test_live_youtube_cdn_discovery(fault_project: Project, tmp_path: Path) -> None:
+    project = fault_project
+    start_live_youtube_fixture(project, tmp_path)
 
     def upstream_events() -> list[str]:
         return project.docker(
             "logs", project.identifier("fixture-upstream"), merge_output=True
         ).splitlines()
-
-    eventually(upstream_events, lambda lines: lines == ["fixture ready"])
-    project.compose("up", "--no-build", "--pull", "never", "-d", "--wait", "api", "worker")
 
     def media(video: str) -> dict[str, str]:
         return {"operation": "extract-mp3", "url": f"https://youtu.be/{video}"}
@@ -1949,6 +1973,133 @@ def test_live_youtube_cdn_discovery(fault_project: Project, tmp_path: Path) -> N
         "logs", project.identifier("media-executor"), merge_output=True
     )
     assert project.sql("SELECT count(*) FROM uvibe.artifacts") == "0"
+
+
+def test_youtube_webm_deadline_and_verified_exit(fault_project: Project, tmp_path: Path) -> None:
+    project = fault_project
+    start_live_youtube_fixture(project, tmp_path, convert=True)
+
+    def acquisition(job: UUID) -> list[str]:
+        return project.sql(
+            "SELECT a.state, a.failure, a.reserved_bytes, a.fetch_reserved_bytes, "
+            "a.fetch_exited_at <= COALESCE(a.deleted_at, a.finished_at), "
+            "a.fetch_boundary_id, a.received_bytes "
+            "FROM uvibe.acquisitions a JOIN uvibe.jobs j ON j.acquisition_id = a.id "
+            f"WHERE j.id = '{job}';"
+        ).split("|")
+
+    for video, terminal in (
+        (ABORT_VIDEO, "failed"),
+        (STALL_VIDEO, "failed"),
+        (SLOW_VIDEO, "succeeded"),
+    ):
+        job = project.submit(
+            video, {"operation": "extract-mp3", "url": f"https://youtu.be/{video}"}
+        )
+        if video == STALL_VIDEO:
+            held = eventually(
+                lambda job=job: acquisition(job), lambda row: row[0] == "transferring"
+            )
+            assert held[2:5] == ["5242880", "2621440", ""]
+        assert (
+            eventually(
+                lambda job=job: project.state(job),
+                lambda state, terminal=terminal: state == terminal,
+                30,
+            )
+            == terminal
+        )
+        row = (
+            eventually(lambda job=job: acquisition(job), lambda row: row[2:4] == ["0", "0"])
+            if terminal == "failed"
+            else acquisition(job)
+        )
+        state, failure, reserved, fetch_reserved, verified, boundary_id, received = row
+        producer_log = project.compose("logs", "--no-log-prefix", "youtube-producer")
+        egress_log = project.compose("logs", "--no-log-prefix", "youtube-egress")
+        assert verified == "t" and fetch_reserved == "0", (
+            video,
+            row,
+            producer_log,
+            egress_log,
+        )
+        assert (
+            project.docker("exec", project.identifier("youtube-producer"), "ls", "/scratch") == ""
+        )
+
+        (producer_timing,) = (
+            line
+            for line in producer_log.splitlines()
+            if line.startswith(f"producer_timing boundary_id={boundary_id} ")
+        )
+        fields = dict(field.split("=", 1) for field in producer_timing.split()[1:])
+        started = int(fields["started_ns"])
+        deadline = int(fields["deadline_ns"])
+        exited = int(fields["exited_ns"])
+        assert deadline - started == 15_000_000_000
+
+        assert "synthetic-signature" not in egress_log
+        assert "Synthetic watch page" not in egress_log
+        timings: dict[tuple[str, str], tuple[int, int]] = {}
+        for line in egress_log.splitlines():
+            if line.startswith("pilot_egress_timing ") and line.endswith(
+                f"boundary_id={boundary_id}"
+            ):
+                _, route, phase, stamp, value, _ = line.split()
+                timings[route, phase] = (int(stamp), int(value))
+        watch_start = timings["watch", "request"][0]
+        watch_end = timings["watch", "body_complete"][0]
+        player_start = timings["player", "request"][0]
+        player_end = timings["player", "body_complete"][0]
+        media_start = timings["media", "request"][0]
+        media_headers, status = timings["media", "headers"]
+        assert status == 200
+        assert started <= watch_start <= watch_end <= player_start <= player_end
+        assert player_end <= media_start <= media_headers
+
+        if video == SLOW_VIDEO:
+            media_end, size = timings["media", "body_complete"]
+            fixture_log = project.docker("logs", project.identifier("fixture-upstream"))
+            chunks = [
+                int(line.split()[2])
+                for line in fixture_log.splitlines()
+                if line.startswith(f"fixture_chunk {video} ")
+            ]
+            assert len(chunks) == 7
+            assert chunks[0] < started + 8_000_000_000 < chunks[-1]
+            assert chunks[-1] <= media_end <= exited < deadline
+            assert all(
+                later - earlier < 2_000_000_000
+                for earlier, later in zip(chunks, chunks[1:], strict=False)
+            )
+            assert fields["reason"] == "exit"
+            assert state == "sealed" and failure == "" and int(received) == size > 0
+            assert project.http(f"/conversions/{job}/result")[0] == 200
+        else:
+            assert state == "stopped" and reserved == "0" and received == ""
+            assert ("media", "body_complete") not in timings
+            assert project.http(f"/conversions/{job}/result")[0] == 409
+            if video == STALL_VIDEO:
+                assert fields["reason"] == "deadline" and failure == "deadline_exceeded"
+                assert media_headers < deadline <= timings["media", "client_closed"][0]
+                assert ("media", "transport_error") not in timings
+            else:
+                error = timings["media", "transport_error"][0]
+                assert fields["reason"] == "exit" and failure == "acquisition_failed"
+                assert media_headers <= error <= exited < deadline
+                assert ("media", "client_closed") not in timings
+
+        elapsed_ms = {
+            f"{route}.{phase}": (stamp - started) // 1_000_000
+            for (route, phase), (stamp, _) in timings.items()
+        }
+        print(
+            video,
+            elapsed_ms,
+            f"producer_exit_ms={(exited - started) // 1_000_000}",
+            fields["reason"],
+            flush=True,
+        )
 
 
 def test_local_youtube_runtime(fault_project: Project) -> None:

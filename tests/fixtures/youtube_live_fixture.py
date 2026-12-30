@@ -9,7 +9,8 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import BaseRequestHandler, UDPServer
-from threading import Thread
+from threading import Event, Thread
+from time import monotonic_ns, sleep
 from urllib.parse import parse_qs, urlsplit
 
 CDN = "rr1---sn-discovery-fixture.googlevideo.com"
@@ -17,6 +18,10 @@ WEB = "www.youtube.com"
 FIXTURE_IP = "93.184.216.3"
 PLAYER = "/youtubei/v1/player"
 TLS = Path("/fixture-tls")
+SLOW_VIDEO = "SlowWebM001"
+STALL_VIDEO = "StallWebM01"
+ABORT_VIDEO = "AbortWebM01"
+TIMED_VIDEOS = {SLOW_VIDEO, STALL_VIDEO, ABORT_VIDEO}
 
 
 def upstream() -> None:
@@ -40,12 +45,33 @@ def upstream() -> None:
         def log_message(self, _format: str, *args: object) -> None:
             pass
 
-        def send_body(self, kind: str, body: bytes) -> None:
+        def send_headers(self, kind: str, size: int) -> None:
             self.send_response(200)
             self.send_header("Content-Type", kind)
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(size))
             self.end_headers()
+
+        def send_body(self, kind: str, body: bytes) -> None:
+            self.send_headers(kind, len(body))
             self.wfile.write(body)
+
+        def send_timed_audio(self, video: str) -> None:
+            self.send_headers("audio/webm", len(audio))
+            if video == SLOW_VIDEO:
+                for index in range(7):
+                    start = len(audio) * index // 7
+                    end = len(audio) * (index + 1) // 7
+                    if index:
+                        sleep(1.1)
+                    self.wfile.write(audio[start:end])
+                    print(f"fixture_chunk {video} {monotonic_ns()} {end}", flush=True)
+            else:
+                self.wfile.write(audio[:32])
+                print(f"fixture_chunk {video} {monotonic_ns()} 32", flush=True)
+                if video == STALL_VIDEO:
+                    Event().wait(18)
+                else:
+                    self.connection.shutdown(socket.SHUT_WR)
 
         def do_POST(self) -> None:
             if self.path != PLAYER or self.headers["Host"] != WEB:
@@ -54,6 +80,8 @@ def upstream() -> None:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             video = request["videoId"]
             print(f"player {video}", flush=True)
+            if video in {SLOW_VIDEO, STALL_VIDEO}:
+                sleep(4.5 if video == STALL_VIDEO else 1.25)
             payload = {
                 "playabilityStatus": {"status": "OK"},
                 "videoDetails": {
@@ -77,11 +105,22 @@ def upstream() -> None:
 
         def do_GET(self) -> None:
             url = urlsplit(self.path)
+            if url.path == "/watch" and self.headers["Host"] == WEB:
+                video = parse_qs(url.query)["v"][0]
+                if video in TIMED_VIDEOS:
+                    if video != ABORT_VIDEO:
+                        sleep(3.6 if video == STALL_VIDEO else 1.25)
+                    self.send_body("text/html", b"<html>Synthetic watch page</html>")
+                    return
             if url.path != "/videoplayback" or self.headers["Host"] != CDN:
                 self.send_error(404)
                 return
-            print(f"media {parse_qs(url.query)['id'][0]}", flush=True)
-            self.send_body("audio/webm", audio)
+            video = parse_qs(url.query)["id"][0]
+            print(f"media {video}", flush=True)
+            if video in TIMED_VIDEOS:
+                self.send_timed_audio(video)
+            else:
+                self.send_body("audio/webm", audio)
 
     with (
         UDPServer((FIXTURE_IP, 53), DNS) as dns,
@@ -110,6 +149,8 @@ def producer() -> None:
 
         def _real_extract(self, url: str) -> dict[str, object]:
             video = self._match_id(url)
+            if video in TIMED_VIDEOS:
+                self._download_webpage(url + "&bpctr=9999999999&has_verified=1", video)
             response = self._download_json(
                 f"https://{WEB}{PLAYER}",
                 video,

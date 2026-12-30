@@ -27,6 +27,7 @@ from uvibe.features.media_sources.acquisition import AcquisitionRejected
 from uvibe.features.media_sources.coordinator import InvalidQuarantineInput, Receipt
 from uvibe.features.media_sources.pilot_attempt import (
     HEADER_BYTES,
+    YOUTUBE_WEBM_HANDOFF_SECONDS,
     AttemptGrant,
     HandoffReceipt,
     HandoffRejected,
@@ -457,9 +458,14 @@ class YouTubePilot:
             raise AcquisitionRejected("pilot_attempt_lost")
 
         limits = self.guest.limits
+        handoff_seconds = (
+            YOUTUBE_WEBM_HANDOFF_SECONDS
+            if self.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
+            else limits.download_seconds + 5
+        )
         try:
             async with (
-                asyncio.timeout(limits.download_seconds + 5),
+                asyncio.timeout(handoff_seconds),
                 self.guest.download(
                     grant, attempt.token, boundary_id, job_id=attempt.dispatch.job_id
                 ) as received,

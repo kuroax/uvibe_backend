@@ -3,6 +3,7 @@
 import asyncio
 import fcntl
 import os
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -12,8 +13,8 @@ from policy import FORMAT_SUMMARY, PlayerResponseCode
 from proxy_channel import CONTROL, PROXY_HOST, PROXY_PORT, STREAM, relay
 
 from uvibe.features.media_sources.pilot_attempt import (
+    DEFAULT_HANDOFF_SECONDS,
     HEADER_BYTES,
-    RECEIPT_SECONDS,
     AttemptGrant,
     Outcome,
     frame,
@@ -21,6 +22,12 @@ from uvibe.features.media_sources.pilot_attempt import (
 )
 from uvibe.features.media_sources.youtube_pilot import local_pilot_scope
 from uvibe.pilot_media import PilotProcessingProfile
+
+_YOUTUBE_WEBM_SESSION_SECONDS = 25  # Proxy startup, child execution and both process exits.
+_TIMING = re.compile(
+    r"timing (watch|player|media) (request|headers|body_complete|client_closed|transport_error)"
+    r" [0-9]{1,20} [0-9]{1,8}"
+)
 
 _JOB_FAILURES = {
     "provider_rate_limited": Outcome.RATE_LIMITED,
@@ -122,6 +129,13 @@ async def ready(root: Path, process: asyncio.subprocess.Process) -> str:
     raise OSError("policy proxy exited before readiness")
 
 
+def report_timing(root: Path, grant: AttemptGrant) -> None:
+    with suppress(OSError), (root / "events").open(encoding="ascii", errors="replace") as trace:
+        for event in trace.read(16384).splitlines()[:64]:
+            if _TIMING.fullmatch(event):
+                print(f"pilot_egress_{event} boundary_id={grant.boundary_id}", flush=True)
+
+
 async def run_attempt(
     grant: AttemptGrant,
     reader: asyncio.StreamReader,
@@ -136,13 +150,17 @@ async def run_attempt(
     with TemporaryDirectory(prefix="egress-", dir="/tmp") as name:  # noqa: S108 - private tmpfs
         root = Path(name)
         (root / "grant").write_bytes(grant.encode())
-        async with policy_process(root) as process:
-            async with asyncio.timeout(2.5):
-                ca = await ready(root, process)
-            async with relay(proxy_connection, unix=STREAM):
-                writer.write(frame({"ca": ca}))
-                await writer.drain()
-                finished = await reader.readline() == b"finish\n" and process.returncode is None
+        try:
+            async with policy_process(root) as process:
+                async with asyncio.timeout(2.5):
+                    ca = await ready(root, process)
+                async with relay(proxy_connection, unix=STREAM):
+                    writer.write(frame({"ca": ca}))
+                    await writer.drain()
+                    finished = await reader.readline() == b"finish\n" and process.returncode is None
+        finally:
+            if profile is PilotProcessingProfile.YOUTUBE_WEBM:
+                report_timing(root, grant)
 
         failure = root / "failure-code"
         code = None
@@ -174,10 +192,15 @@ async def serve() -> None:
     profile = PilotProcessingProfile(os.getenv("UVIBE_YOUTUBE_PROCESSING_PROFILE", "local-webm-4s"))
     if profile not in {PilotProcessingProfile.LOCAL_WEBM_4S, PilotProcessingProfile.YOUTUBE_WEBM}:
         raise ValueError("invalid egress profile")
+    session_seconds = (
+        _YOUTUBE_WEBM_SESSION_SECONDS
+        if profile is PilotProcessingProfile.YOUTUBE_WEBM
+        else DEFAULT_HANDOFF_SECONDS
+    )
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            async with active, asyncio.timeout(RECEIPT_SECONDS):
+            async with active, asyncio.timeout(session_seconds):
                 async with asyncio.timeout(1):
                     request = await reader.readline()
                 if request == b"barrier\n":

@@ -6,6 +6,7 @@ import json
 import os
 import re
 from pathlib import Path
+from time import monotonic_ns
 
 from dns.asyncresolver import Resolver
 from dns.exception import DNSException
@@ -113,6 +114,14 @@ class Proxy:
             except OSError:
                 ctx.master.shutdown()
 
+    def timing(self, flow: http.HTTPFlow, phase: str, value: int = 0) -> None:
+        route = flow.metadata.get("pilot_route")
+        if (
+            self.policy.grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
+            and route in ("watch", "player", "media")
+        ):
+            self.trace(f"timing {route} {phase} {monotonic_ns()} {value}")
+
     def record_failure(self, code: str, *, terminal: bool = False) -> None:
         if not self.tracing or self.terminal_failure or (self.failure_recorded and not terminal):
             return
@@ -216,6 +225,7 @@ class Proxy:
             flow.metadata["pilot_route"] = route
             self.authorized.add(host)
             self.trace(f"{route} request approved")
+            self.timing(flow, "request")
         except KeyError, TypeError, ValueError, RecursionError:
             if self.authenticated:
                 for name in _SESSION_HEADERS:
@@ -273,6 +283,7 @@ class Proxy:
             flow.response.headers.pop("set-cookie", None)
         if route is not None:
             self.trace(f"{route} upstream HTTP {status}")
+            self.timing(flow, "headers", status)
         http_failure = _HTTP_FAILURES.get(status)
         if status in {408, 504} and (
             self.policy.grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
@@ -335,6 +346,7 @@ class Proxy:
                 self.close_attempt()
             flow.kill()
             return
+        self.timing(flow, "body_complete", len(response.raw_content or b""))
         if self.policy.closed:
             self.reject(flow)
             return
@@ -418,8 +430,17 @@ class Proxy:
         if route in {"player", "watch"}:
             self.close_attempt()
         if route is not None:
-            self.record_failure("upstream_transport_failure")
-            self.trace("upstream transport failed")
+            if (
+                self.policy.grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
+                and flow.error is not None
+                and flow.error.msg == "Client disconnected."
+            ):
+                self.timing(flow, "client_closed")
+                self.record_failure("client_connection_closed")
+            else:
+                self.timing(flow, "transport_error")
+                self.record_failure("upstream_transport_failure")
+                self.trace("upstream transport failed")
 
     @staticmethod
     def reject(flow: http.HTTPFlow) -> None:

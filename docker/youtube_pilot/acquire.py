@@ -12,7 +12,6 @@ from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
 from uvibe.features.media_sources.pilot_attempt import (
-    DOWNLOAD_SECONDS,
     HEADER_BYTES,
     SOURCE_NAME,
     AttemptGrant,
@@ -127,11 +126,9 @@ def acquire(
         "outtmpl": str(output),
         "format": select,
         "match_filter": match,
-        "socket_timeout": (
-            DOWNLOAD_SECONDS
-            if grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
-            else 3
-        ),
+        "socket_timeout": 8
+        if grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
+        else 3,
         "retries": 0,
         "extractor_retries": 0,
         "fragment_retries": 0,

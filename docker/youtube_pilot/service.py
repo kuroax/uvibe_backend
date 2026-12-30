@@ -13,11 +13,11 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic_ns
 
 from proxy_channel import PROXY_HOST, STREAM, control, relay
 
 from uvibe.features.media_sources.pilot_attempt import (
-    DOWNLOAD_SECONDS,
     HEADER_BYTES,
     SOCKET,
     SOURCE_NAME,
@@ -26,6 +26,7 @@ from uvibe.features.media_sources.pilot_attempt import (
     HandoffRejected,
     Outcome,
     frame,
+    producer_wall_seconds,
     read_frame,
 )
 from uvibe.features.media_sources.youtube_pilot import local_pilot_scope
@@ -84,14 +85,23 @@ async def run_child(
     }
     if proxy is not None:
         environment.update(UVIBE_PILOT_PROXY=proxy, SSL_CERT_FILE=str(workspace / "proxy-ca.pem"))
+    wall_seconds = producer_wall_seconds(grant.processing_profile)
+    started_ns = monotonic_ns()
     result = await supervise_command(
         (sys.executable, "/app/pilot/runner.py", str(workspace)),
         (),
         connected,
-        DOWNLOAD_SECONDS,
+        wall_seconds,
         stdout_limit=HEADER_BYTES,
         environment=environment,
     )
+    if grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM:
+        print(
+            f"producer_timing boundary_id={grant.boundary_id} started_ns={started_ns} "
+            f"deadline_ns={started_ns + wall_seconds * 1_000_000_000} "
+            f"exited_ns={monotonic_ns()} reason={result.reason}",
+            flush=True,
+        )
     if result.reason == "authority_lost":
         return {"outcome": Outcome.STOPPED}, b""
     if result.reason == "deadline":
@@ -142,7 +152,8 @@ async def run_live(
             response, payload = await run_child(
                 grant, workspace, connected, proxy=f"http://{PROXY_HOST}:{port}"
             )
-        async with asyncio.timeout(2):
+        finish_seconds = 3 if grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM else 2
+        async with asyncio.timeout(finish_seconds):
             writer.write(b"finish\n")
             await writer.drain()
             claim = read_frame(await reader.readline())
