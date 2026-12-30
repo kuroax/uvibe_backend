@@ -98,7 +98,7 @@ class AttemptGrant:
                 and (
                     not self.discover_cdn
                     or self.review_id != self.acquisition_id
-                    or self.max_bytes != limits.input_bytes
+                    or not self.processing_profile.permits_grant_size(self.max_bytes)
                     or self.max_seconds != limits.media_seconds
                 )
             )

@@ -154,7 +154,7 @@ compose_convert run --rm --no-deps migrate
 compose_convert up --no-build -d --wait api worker maintenance
 ```
 
-The local profile accepts individual HTTPS watch, short-link and Shorts URLs. It selects one directly signed WebM/Opus audio stream with a declared size up to 1.25 MiB and duration up to 285 seconds. The executor accepts one 48 kHz mono or stereo Opus stream and produces mono 16 kHz, 32 kb/s MP3 up to 1.125 MiB. The acquisition ledger allows 8 MiB total including any unsettled reservations and retained seals. The producer has an 8-second child wall timeout and 4 CPU seconds. The executor uses the 15-second default processing budget for inspection, conversion, and output validation. The acquisition authority expires after ten minutes. The 285-second local ceiling comes from the existing extended executor budget. Establish supported production duration, format coverage, output quality, concurrency, and storage capacity before deploying this policy.
+The local profile accepts individual HTTPS watch, short-link and Shorts URLs. It selects one directly signed WebM/Opus audio stream with a declared size up to 2.5 MiB (2,621,440 bytes) and duration up to 285 seconds. The executor accepts one 48 kHz mono or stereo Opus stream and produces mono 16 kHz, 32 kb/s MP3 up to 1.125 MiB. The acquisition ledger allows 8 MiB total including any unsettled reservations and retained seals. A new maximum-size attempt reserves 7.5 MiB before download and can start only if the ledger has room for that reservation. The producer has an 8-second child wall timeout and 4 CPU seconds. The executor uses the 15-second default processing budget for inspection, conversion, and output validation. The acquisition authority expires after ten minutes. The 285-second local ceiling comes from the existing extended executor budget. Establish supported production duration, format coverage, output quality, concurrency, and storage capacity before deploying this policy.
 
 After approval, set `VIDEO_ID_1` and `VIDEO_ID_2` to the two distinct real non-music video IDs selected for the run. Use `jq`, `ffmpeg`, and the following commands to capture each submission, terminal job status, download response, and full decode. Keep the resulting directory as the verification evidence for the run.
 
@@ -194,7 +194,9 @@ done
 printf 'Verification evidence in %s\n' "$evidence"
 ```
 
-To roll back, stop the conversion project with `compose_convert stop`, then restore the prior reviewed project and image tags with its existing commands. Keep the conversion project volumes for any queued jobs, protected inputs and published results. Migration 014 is additive to the reviewed runtime, and the separate conversion database retains it.
+For an existing conversion project, stop API admission, stop the processing services, run `compose_convert run --rm --no-deps --pull never migrate` with the updated API image, and recreate the processing services and API together using the updated images and Compose files. Keep PostgreSQL and the volumes for queued jobs, protected inputs and published results. Migration 015 preserves existing grants at their issued byte limit and replays still resolve to the original jobs. Existing jobs keep their original authorization expiry.
+
+To restore the previous conversion release, stop API admission and wait for queued, running and retryable jobs with the 2.5 MiB grant to reach a terminal state while the updated Worker and Maintenance services are running. Stop processing and restore the previous Compose overlay and image tags, then recreate the services in the same project. Keep migration 015 and the existing volumes. The previous API can issue 1.25 MiB grants against the widened schema, and terminal jobs and their result URLs remain available subject to the existing retention policy.
 
 ## Verify changes
 

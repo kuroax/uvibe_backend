@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Never
@@ -60,9 +61,27 @@ _PLAYBACK_FAILURES = {
 
 
 class PlayerResponseDenied(Denied):
-    def __init__(self, code: PlayerResponseCode) -> None:
+    def __init__(self, code: PlayerResponseCode, format_summary: str | None = None) -> None:
         self.code = code
+        self.format_summary = format_summary
         super().__init__(code.value)
+
+
+class FormatRejection(StrEnum):
+    UNSUPPORTED_CONTAINER_OR_CODEC = "unsupported_container_or_codec"
+    MISSING_DIRECT_URL = "missing_direct_url"
+    MISSING_OR_INCONSISTENT_SIZE = "missing_or_inconsistent_size"
+    SIZE_ABOVE_PROFILE_LIMIT = "size_above_profile_limit"
+    INVALID_RESOURCE_METADATA = "invalid_resource_metadata"
+
+
+FORMAT_SUMMARY = "format_selection "
+
+
+class ResourceDenied(Denied):
+    def __init__(self, reason: FormatRejection) -> None:
+        self.reason = reason
+        super().__init__(reason.value)
 
 
 def _fields(query: str | None) -> dict[str, str]:
@@ -128,6 +147,8 @@ def _resource(entry: dict[str, Any], grant: AttemptGrant) -> AudioResource:
     signature = None
     fingerprint = None
     if grant.discover_cdn:
+        if url is None or url == "":
+            raise ResourceDenied(FormatRejection.MISSING_DIRECT_URL)
         if not isinstance(url, str) or entry.get("signatureCipher") or entry.get("drmFamilies"):
             raise Denied("discovery requires a direct non-DRM audio URL")
         fingerprint = discovered_resource(url)
@@ -142,12 +163,14 @@ def _resource(entry: dict[str, Any], grant: AttemptGrant) -> AudioResource:
             raise Denied("invalid signature descriptor")
     candidate = validate_source_url(url)
     fields = _fields(candidate.query)
-    raw_size = entry["contentLength"]
+    raw_size = entry.get("contentLength")
     if type(raw_size) is not int and (
         not isinstance(raw_size, str) or not re.fullmatch(r"[0-9]{1,8}", raw_size)
     ):
-        raise Denied("invalid audio byte count")
+        raise ResourceDenied(FormatRejection.MISSING_OR_INCONSISTENT_SIZE)
     size = int(raw_size)
+    if size <= 0 or fields.get("clen") != str(size):
+        raise ResourceDenied(FormatRejection.MISSING_OR_INCONSISTENT_SIZE)
     raw_itag = entry["itag"]
     if type(raw_itag) is not int and not isinstance(raw_itag, str):
         raise Denied("invalid audio format identifier")
@@ -160,12 +183,12 @@ def _resource(entry: dict[str, Any], grant: AttemptGrant) -> AudioResource:
         or not (signature or fields.get("sig") or fields.get("signature"))
         or not re.fullmatch(r"[0-9]{1,9}", itag)
         or fields.get("itag") != itag
-        or fields.get("clen") != str(size)
-        or not 0 < size <= grant.max_bytes
         or (not grant.discover_cdn and candidate.hostname not in grant.hosts)
         or (signature and signature in fields)
     ):
         raise Denied("invalid audio resource")
+    if size > grant.max_bytes:
+        raise ResourceDenied(FormatRejection.SIZE_ABOVE_PROFILE_LIMIT)
     return AudioResource(candidate.hostname, size, fields, signature, fingerprint)
 
 
@@ -217,22 +240,39 @@ def _validated_resources(body: bytes, grant: AttemptGrant) -> tuple[AudioResourc
     if not isinstance(formats, list) or len(formats) > MAX_FORMATS:
         raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS)
     resources = []
+    audio_candidates = 0
+    rejections: Counter[FormatRejection] = Counter()
     for entry in formats:
-        mime_type = entry.get("mimeType") if isinstance(entry, dict) else None
+        if not isinstance(entry, dict):
+            raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS)
+        mime_type = entry.get("mimeType")
         if not isinstance(mime_type, str) or not mime_type:
             raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS)
-        if mime_type == 'audio/webm; codecs="opus"':
-            try:
-                resources.append(_resource(entry, grant))
-            except KeyError, TypeError, ValueError:
-                if not grant.discover_cdn:
-                    raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS) from None
+        if not mime_type.lstrip().lower().startswith("audio/"):
+            continue
+        audio_candidates += 1
+        if mime_type != 'audio/webm; codecs="opus"':
+            rejections[FormatRejection.UNSUPPORTED_CONTAINER_OR_CODEC] += 1
+            continue
+        try:
+            resources.append(_resource(entry, grant))
+        except (KeyError, TypeError, ValueError) as failure:
+            if not grant.discover_cdn:
+                raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS) from None
+            reason = (
+                failure.reason
+                if isinstance(failure, ResourceDenied)
+                else FormatRejection.INVALID_RESOURCE_METADATA
+            )
+            rejections[reason] += 1
     if grant.discover_cdn and not resources:
-        raise PlayerResponseDenied(
-            PlayerResponseCode.NO_ELIGIBLE_AUDIO
-            if grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM
-            else PlayerResponseCode.INVALID_FORMATS
-        )
+        if grant.processing_profile is PilotProcessingProfile.YOUTUBE_WEBM:
+            counts = " ".join(f"{reason}={rejections[reason]}" for reason in FormatRejection)
+            raise PlayerResponseDenied(
+                PlayerResponseCode.NO_ELIGIBLE_AUDIO,
+                f"{FORMAT_SUMMARY}audio_candidates={audio_candidates} {counts}",
+            )
+        raise PlayerResponseDenied(PlayerResponseCode.INVALID_FORMATS)
     return tuple(resources)
 
 

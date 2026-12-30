@@ -396,6 +396,8 @@ class Proxy:
                 self.trace(self.policy.observe_player(response.content or b"").value)
         except PlayerResponseDenied as failure:
             self.record_failure(failure.code.value, terminal=True)
+            if failure.format_summary is not None:
+                self.trace(failure.format_summary)
             self.reject(flow)
             self.close_attempt()
             self.trace(failure.code.value)

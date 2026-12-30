@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -12,6 +13,7 @@ from uvibe.bootstrap.youtube_pilot import GuestStopped
 from uvibe.features.media_sources.pilot_attempt import AttemptGrant, Outcome, frame
 from uvibe.features.media_sources.youtube import YouTubeVideo
 from uvibe.features.media_sources.youtube_pilot import SYNTHETIC_PILOT_HOST, PilotNetworkGrant
+from uvibe.pilot_media import PilotProcessingProfile
 
 
 @pytest.fixture
@@ -96,3 +98,39 @@ def test_local_guest_requires_a_complete_bounded_handoff(
         assert exc.value.outcome == Outcome.FAILED
     else:
         assert asyncio.run(download()) == payload
+
+
+@pytest.mark.parametrize("size", [1_310_720, 2_621_440])
+def test_direct_player_sends_the_issued_grant_limit(
+    monkeypatch: pytest.MonkeyPatch, grant: PilotNetworkGrant, size: int
+) -> None:
+    profile = PilotProcessingProfile.YOUTUBE_WEBM
+    grant = replace(
+        grant,
+        processing_profile=profile,
+        max_bytes=size,
+        review_id=grant.acquisition_id,
+        destination_hosts=(),
+        discover_cdn=True,
+    )
+
+    @asynccontextmanager
+    async def connection(self: LocalGuest, request: bytes) -> AsyncIterator[asyncio.StreamReader]:
+        attempt = AttemptGrant.decode(request)
+        assert attempt.max_bytes == size
+        assert attempt.max_seconds == 285
+        reader = asyncio.StreamReader()
+        reader.feed_data(frame({"outcome": Outcome.DENIED, "boundary_id": attempt.boundary_id}))
+        reader.feed_eof()
+        yield reader
+
+    monkeypatch.setattr(LocalGuest, "connection", connection)
+
+    async def download() -> None:
+        guest = LocalGuest(grant.review_id, live=True, processing_profile=profile)
+        with pytest.raises(GuestStopped) as exc:
+            async with guest.download(grant, uuid4(), uuid4(), job_id=uuid4()):
+                pytest.fail("unexpected producer success")
+        assert exc.value.outcome is Outcome.DENIED
+
+    asyncio.run(download())

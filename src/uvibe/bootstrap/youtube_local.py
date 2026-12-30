@@ -178,7 +178,7 @@ class LocalGuest:
             str(boundary_id),
             grant.video.video_id,
             grant.destination_hosts,
-            self.limits.input_bytes,
+            grant.max_bytes,
             self.limits.media_seconds,
             grant.processing_profile,
             grant.discover_cdn,

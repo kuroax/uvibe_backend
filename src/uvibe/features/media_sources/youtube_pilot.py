@@ -81,7 +81,7 @@ class PilotNetworkGrant:
             or (
                 self.processing_profile
                 in {PilotProcessingProfile.LOCAL_WEBM_4S, PilotProcessingProfile.YOUTUBE_WEBM}
-                and self.max_bytes != input_limit
+                and not self.processing_profile.permits_grant_size(self.max_bytes)
             )
             or (
                 self.processing_profile == PilotProcessingProfile.YOUTUBE_WEBM

@@ -256,6 +256,80 @@ def test_direct_player_first_get_uses_the_exact_resource_without_a_range(
     assert downloader_options == {"http_chunk_size": 10 << 20, "other_option": True}
 
 
+def test_direct_player_reports_bounded_rejections_without_provider_values() -> None:
+    grant = discovery_grant(PilotProcessingProfile.YOUTUBE_WEBM)
+    policy = PilotPolicy(grant)
+    oversized = grant.max_bytes + 1
+    direct = audio_format(signatureCipher=None, url=address(sig="private-token"))
+    formats = [
+        {"mimeType": "video/webm"},
+        {"mimeType": 'audio/mp4; codecs="mp4a.40.2"'},
+        audio_format(),
+        direct | {"contentLength": None},
+        direct | {"contentLength": "121"},
+        direct | {"contentLength": str(oversized), "url": address(clen=str(oversized), sig="ok")},
+        direct | {"itag": 250},
+    ]
+    with pytest.raises(PlayerResponseDenied, match="^no_eligible_audio$") as rejected:
+        policy.observe_player(
+            player(
+                videoDetails={
+                    "videoId": VIDEO.video_id,
+                    "isLiveContent": False,
+                    "lengthSeconds": "1",
+                },
+                streamingData={"adaptiveFormats": formats},
+            )
+        )
+    assert rejected.value.format_summary == (
+        "format_selection audio_candidates=6 unsupported_container_or_codec=1 "
+        "missing_direct_url=1 missing_or_inconsistent_size=2 size_above_profile_limit=1 "
+        "invalid_resource_metadata=1"
+    )
+    assert policy.closed and not policy.resources
+
+
+def test_direct_player_rejects_all_observed_tracks_above_the_webm_profile_limit() -> None:
+    grant = discovery_grant(PilotProcessingProfile.YOUTUBE_WEBM)
+    legacy_policy = PilotPolicy(replace(grant, max_bytes=1_310_720))
+    formats = [
+        audio_format(
+            mimeType=mime_type,
+            signatureCipher=None,
+            itag=itag,
+            contentLength=size,
+            url=address(itag=str(itag), clen=size, sig="synthetic"),
+        )
+        for itag, mime_type, size in (
+            (139, 'audio/mp4; codecs="mp4a.40.5"', "1726815"),
+            (140, 'audio/mp4; codecs="mp4a.40.2"', "4580196"),
+            (249, 'audio/webm; codecs="opus"', "1685502"),
+            (250, 'audio/webm; codecs="opus"', "2210419"),
+            (251, 'audio/webm; codecs="opus"', "4376376"),
+        )
+    ]
+    body = player(
+        videoDetails={
+            "videoId": VIDEO.video_id,
+            "isLiveContent": False,
+            "lengthSeconds": "283",
+        },
+        streamingData={"adaptiveFormats": formats},
+    )
+    with pytest.raises(PlayerResponseDenied, match="^no_eligible_audio$") as rejected:
+        legacy_policy.observe_player(body)
+    assert rejected.value.format_summary == (
+        "format_selection audio_candidates=5 unsupported_container_or_codec=2 "
+        "missing_direct_url=0 missing_or_inconsistent_size=0 size_above_profile_limit=3 "
+        "invalid_resource_metadata=0"
+    )
+    assert not legacy_policy.permits_host(CDN)
+
+    policy = PilotPolicy(grant)
+    assert policy.observe_player(body) is PlayerResponseCode.OK
+    assert tuple(resource.byte_count for resource in policy.resources) == (1_685_502, 2_210_419)
+
+
 def test_cdn_request_requires_matching_provider_resource_and_range() -> None:
     policy = PilotPolicy(attempt_grant())
     with pytest.raises(Denied):

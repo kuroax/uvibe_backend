@@ -258,7 +258,8 @@ def test_youtube_policy_submission_creates_one_job_authority(tmp_path: Path) -> 
                 service.submit(jobs, key, video), service.submit(jobs, key, same_video)
             )
             assert first.id == replay.id
-            async with cancel_test_job(jobs, first.id):
+            async with AsyncExitStack() as cleanup:
+                await cleanup.enter_async_context(cancel_test_job(jobs, first.id))
                 with pytest.raises(IdempotencyConflict):
                     await service.submit(jobs, key, other_video)
                 other_config = config.model_copy(update={"youtube_principal": uuid4()})
@@ -282,7 +283,7 @@ def test_youtube_policy_submission_creates_one_job_authority(tmp_path: Path) -> 
                 assert (grant.principal_id, grant.video) == (config.youtube_principal, video)
                 assert grant.discover_cdn and grant.destination_hosts == ()
                 assert grant.processing_profile == profile
-                assert grant.max_bytes == profile.limits.input_bytes
+                assert grant.max_bytes == profile.limits.input_bytes == 2_621_440
                 boundary, producer = uuid4(), uuid4()
                 assert not await ledger.admit(
                     grant, boundary, fetch_boundary_id=producer, conversion_token=uuid4()
@@ -290,9 +291,52 @@ def test_youtube_policy_submission_creates_one_job_authority(tmp_path: Path) -> 
                 assert await ledger.admit(
                     grant, boundary, fetch_boundary_id=producer, conversion_token=attempt.token
                 )
+
+                second = await service.submit(jobs, str(uuid4()), other_video)
+                await cleanup.enter_async_context(cancel_test_job(jobs, second.id))
+                async with jobs.transaction() as conn:
+                    row = await one(
+                        conn,
+                        "SELECT generation, dispatch_id FROM uvibe.attempts WHERE job_id = %s",
+                        second.id,
+                    )
+                assert row is not None
+                second_attempt = await worker_jobs.claim(
+                    Dispatch(second.id, row["generation"], row["dispatch_id"]), uuid4()
+                )
+                assert second_attempt is not None
+                assert isinstance(second_attempt.workload, SealedMediaRequest)
+                second_grant = await ledger.pilot_grant(second_attempt.workload.acquisition_id)
+                assert second_grant is not None
+                second_boundary, second_producer = uuid4(), uuid4()
+                assert not await ledger.admit(
+                    second_grant,
+                    second_boundary,
+                    fetch_boundary_id=second_producer,
+                    conversion_token=second_attempt.token,
+                )
+                async with worker_pool.connection() as conn:
+                    rows = await conn.execute(
+                        """SELECT state, reserved_bytes, fetch_reserved_bytes
+                           FROM uvibe.acquisitions WHERE id IN (%s, %s) ORDER BY state""",
+                        (grant.acquisition_id, second_grant.acquisition_id),
+                    )
+                    assert await rows.fetchall() == [
+                        ("granted", 0, 0),
+                        ("pending", 5_242_880, 2_621_440),
+                    ]
                 assert await ledger.confirm_fetch_exit(producer)
                 await ledger.prepare_cleanup(boundary)
                 await ledger.release(grant.acquisition_id)
+                assert await ledger.admit(
+                    second_grant,
+                    second_boundary,
+                    fetch_boundary_id=second_producer,
+                    conversion_token=second_attempt.token,
+                )
+                assert await ledger.confirm_fetch_exit(second_producer)
+                await ledger.prepare_cleanup(second_boundary)
+                await ledger.release(second_grant.acquisition_id)
 
     asyncio.run(run())
 

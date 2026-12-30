@@ -26,9 +26,9 @@ services:
   youtube-producer:
     environment: *profile
     tmpfs: !override
-      - "/scratch:size=2m,nr_inodes=64,mode=0711,nosuid,nodev,noexec"
+      - "/scratch:size=3m,nr_inodes=64,mode=0711,nosuid,nodev,noexec"
     ulimits:
-      fsize: 1310720
+      fsize: 2621440
 
   youtube-egress:
     environment: *profile
@@ -37,4 +37,4 @@ services:
     command: [/usr/local/bin/python, -m, uvibe.infrastructure.multimedia.executor,
               --processing-profile, youtube-webm]
     tmpfs: !override
-      - "/scratch:size=2490368,nr_inodes=64,mode=0700,uid=10003,gid=10001,nosuid,nodev,noexec"
+      - "/scratch:size=3801088,nr_inodes=64,mode=0700,uid=10003,gid=10001,nosuid,nodev,noexec"

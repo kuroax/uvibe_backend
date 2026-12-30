@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from policy import PlayerResponseCode
+from policy import FORMAT_SUMMARY, PlayerResponseCode
 from proxy_channel import CONTROL, PROXY_HOST, PROXY_PORT, STREAM, relay
 
 from uvibe.features.media_sources.pilot_attempt import (
@@ -149,6 +149,13 @@ async def run_attempt(
         if failure.is_file():
             code = failure.read_text(encoding="ascii").strip()
             print(f"pilot_egress {code}", flush=True)
+            if code == PlayerResponseCode.NO_ELIGIBLE_AUDIO:
+                events = root / "events"
+                if events.is_file():
+                    for event in events.read_text(encoding="ascii").splitlines():
+                        if event.startswith(FORMAT_SUMMARY):
+                            print(f"pilot_egress {event}", flush=True)
+                            break
         if finished:
             claim = root / "proxy.json"
             fields = read_frame(claim.read_bytes() + b"\n") if claim.is_file() else {}

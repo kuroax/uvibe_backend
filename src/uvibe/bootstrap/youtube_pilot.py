@@ -82,7 +82,8 @@ class PilotLimits:
             limits = grant.processing_profile.limits
             return (
                 (self.container, self.codec) == ("webm", "opus")
-                and self.input_bytes == limits.input_bytes == grant.max_bytes
+                and self.input_bytes == limits.input_bytes
+                and grant.processing_profile.permits_grant_size(grant.max_bytes)
                 and self.output_bytes == limits.output_bytes
                 and self.media_seconds == limits.media_seconds
                 and 0 < self.download_seconds < 20
@@ -471,7 +472,7 @@ class YouTubePilot:
                     received.video != grant.video
                     or not grant.permits_origin(received.origin, received.resource_sha256)
                     or not 0 < received.duration <= limits.media_seconds
-                    or not 0 < received.size <= limits.input_bytes
+                    or not 0 < received.size <= min(grant.max_bytes, limits.input_bytes)
                     or not re.fullmatch(r"[0-9a-f]{64}", received.sha256)
                 ):
                     return Outcome.FAILED
