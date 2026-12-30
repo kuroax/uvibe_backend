@@ -372,6 +372,8 @@ class Proxy:
         ):
             return False
 
+        self.timing(flow, "expected_bytes", resource.byte_count)
+
         def forward(chunk: bytes) -> bytes | tuple[()]:
             # Mitmproxy calls the stream callback with empty bytes at end of message.
             if not chunk:

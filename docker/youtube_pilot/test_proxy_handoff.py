@@ -2,14 +2,13 @@ import asyncio
 import hashlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 import service
-from test_policy import CDN, attempt_grant
+from test_policy import CDN, discovery_grant
 
 from uvibe.features.media_sources.pilot_attempt import Outcome, frame
 from uvibe.pilot_media import PilotProcessingProfile
@@ -18,15 +17,13 @@ from uvibe.pilot_media import PilotProcessingProfile
 @pytest.mark.parametrize(
     "egress", ["matching", "missing", "wrong_boundary", "wrong_digest", "wrong_resource"]
 )
+@pytest.mark.parametrize(
+    "profile", (PilotProcessingProfile.LOCAL_WEBM_4S, PilotProcessingProfile.YOUTUBE_WEBM)
+)
 def test_live_producer_requires_egress_claim_after_child_exit(
-    egress: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    egress: str, profile: PilotProcessingProfile, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    grant = replace(
-        attempt_grant(CDN),
-        hosts=(),
-        processing_profile=PilotProcessingProfile.LOCAL_WEBM_4S,
-        discover_cdn=True,
-    )
+    grant = discovery_grant(profile)
     audio = b"audio from the reviewed attempt"
     digest = hashlib.sha256(audio).hexdigest()
     claim: dict[str, object] = {

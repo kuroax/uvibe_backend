@@ -27,8 +27,9 @@ from uvibe.pilot_media import PilotProcessingProfile
 # Allow for proxy startup, child execution and both exits, with time left for Worker validation.
 _YOUTUBE_WEBM_SESSION_SECONDS = YOUTUBE_WEBM_HANDOFF_SECONDS - 2
 _TIMING = re.compile(
-    r"timing (watch|player|media) (request|headers|body_complete|client_closed|transport_error"
-    r"|(?:first|last)_chunk_(?:received|forwarded))"
+    r"timing (?:(?:watch|player|media) "
+    r"(?:request|headers|body_complete|client_closed|transport_error"
+    r"|(?:first|last)_chunk_(?:received|forwarded))|media expected_bytes)"
     r" [0-9]{1,20} [0-9]{1,8}"
 )
 

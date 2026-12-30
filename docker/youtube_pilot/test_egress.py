@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from policy import MAX_METADATA_BYTES, WEB_HOST, AudioResource
+from proxy_service import report_timing
 from test_policy import (
     CDN,
     VIDEO,
@@ -235,8 +236,14 @@ def direct_media(proxy: Any, headers: dict[str, str]) -> SimpleNamespace:
 def test_direct_media_claim_requires_complete_bounded_stream(
     direct_egress: tuple[Any, list[str], Path], framing: dict[str, str]
 ) -> None:
-    proxy, _, claim = direct_egress
+    proxy, events, claim = direct_egress
     media = direct_media(proxy, framing)
+    timing = [event.split() for event in events if event.startswith("timing media ")]
+    assert [(event[2], event[4]) for event in timing] == [
+        ("request", "0"),
+        ("headers", "200"),
+        ("expected_bytes", "120"),
+    ]
     chunks = (b"a" * 60, b"b" * 60)
     for chunk in chunks:
         assert media.response.stream(chunk) == chunk
@@ -248,23 +255,29 @@ def test_direct_media_claim_requires_complete_bounded_stream(
     receipt = json.loads(claim.read_bytes())
     assert receipt["size"] == 120
     assert receipt["sha256"] == hashlib.sha256(b"".join(chunks)).hexdigest()
+    assert sum(event.startswith("timing media expected_bytes ") for event in events) == 1
 
 
 @pytest.mark.parametrize(
     "fault", ("oversized", "truncated", "disconnect", "trailers", "header_length")
 )
 def test_failed_media_stream_cannot_claim_input(
-    direct_egress: tuple[Any, list[str], Path], monkeypatch: pytest.MonkeyPatch, fault: str
+    direct_egress: tuple[Any, list[str], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fault: str,
 ) -> None:
     proxy, events, claim = direct_egress
     ctx = SimpleNamespace(master=SimpleNamespace(shutdown=lambda: events.append("shutdown")))
     monkeypatch.setitem(proxy.close_attempt.__globals__, "ctx", ctx)
+    monkeypatch.setitem(proxy.timing.__globals__, "monotonic_ns", lambda: 123)
     media = direct_media(
         proxy,
         {"content-length": "121"} if fault == "header_length" else {"transfer-encoding": "chunked"},
     )
     if fault == "header_length":
         assert not media.response.stream and not media.killable
+        assert not any(event.startswith("timing media expected_bytes ") for event in events)
     else:
         assert media.response.stream(b"a") == b"a"
         if fault == "oversized":
@@ -273,8 +286,31 @@ def test_failed_media_stream_cannot_claim_input(
         elif fault == "disconnect":
             media.error = SimpleNamespace(msg="Client disconnected.")
             proxy.error(media)
-            progress = [event.split()[-1] for event in events if "last_chunk_forwarded" in event]
-            assert progress == ["1"]
+            (claim.parent / "events").write_text(
+                "\n".join(
+                    [
+                        *events,
+                        "timing media expected_bytes 123 nonnumeric",
+                        "timing media expected_bytes nonnumeric 120",
+                        "timing watch expected_bytes 123 120",
+                    ]
+                )
+            )
+            grant = proxy.policy.grant
+            report_timing(claim.parent, grant)
+            assert capsys.readouterr().out.splitlines() == [
+                f"pilot_egress_timing media {phase} 123 {value} boundary_id={grant.boundary_id}"
+                for phase, value in (
+                    ("request", 0),
+                    ("headers", 200),
+                    ("expected_bytes", 120),
+                    ("first_chunk_received", 1),
+                    ("first_chunk_forwarded", 1),
+                    ("last_chunk_received", 1),
+                    ("last_chunk_forwarded", 1),
+                    ("client_closed", 0),
+                )
+            ]
         else:
             if fault == "trailers":
                 assert media.response.stream(b"b" * 119) == b"b" * 119
